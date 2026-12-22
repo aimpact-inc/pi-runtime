@@ -421,6 +421,7 @@ mod tests {
     fn signed_native_result() -> AgentToolResult {
         use rpi_agent::types::TextContentOrImage;
         AgentToolResult {
+            structured_content: None,
             content: vec![
                 TextContentOrImage::Text(
                     serde_json::from_value(serde_json::json!({

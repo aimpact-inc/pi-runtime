@@ -9,3 +9,15 @@ The initial import keeps the provider and agent source trees and their tests. Th
 Compare a pinned release to the previous source revision. Review the change in the owning module and its callers before applying a targeted patch. Keep the existing copyright notices. Record the upstream revision, included paths and local differences in the pull request.
 
 Keep dependencies within [the existing license allowlist](deny.toml). Changes must support commercial use and closed-source distribution. For excluded dependencies use a permitted implementation or implement the public behavior independently. Verify the locked graph, all retained tests and the host contract before advancing the source revision. Never merge an upstream release branch wholesale.
+
+### Structured tool results
+
+The first selective update takes only the six files under `crates/rpi-agent/` changed by [bigfish1913/pi-rust#732](https://github.com/bigfish1913/pi-rust/commit/a9b37b2f2db101ebd4af238d98e216aa61419dad). It carries structured results through the agent hooks and accounts for their memory usage. No upstream CLI, plugin or distribution changes are included. The RPC adapter retains the structured object alongside the explicit model-facing content.
+
+To review this update with a local checkout of the reference repository, set `REFERENCE` to its absolute path. These commands only display the selected patch and check for drift against the upstream files.
+
+```sh
+revision=a9b37b2f2db101ebd4af238d98e216aa61419dad
+git -C "$REFERENCE" diff "$revision^" "$revision" -- crates/rpi-agent/
+git -C "$REFERENCE" diff "$revision^" "$revision" -- crates/rpi-agent/ | git apply --reverse --check
+```

@@ -164,6 +164,7 @@ pub(crate) fn decode_result(raw: Value) -> Result<AgentToolResult, AgentError> {
         }
     }
     Ok(AgentToolResult {
+        structured_content: raw.get("structuredContent").cloned(),
         content,
         details: json!({"externalToolResult":raw}),
         ..Default::default()
