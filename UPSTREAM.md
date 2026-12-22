@@ -14,10 +14,15 @@ Keep dependencies within [the existing license allowlist](deny.toml). Changes mu
 
 The first selective update takes only the six files under `crates/rpi-agent/` changed by [bigfish1913/pi-rust#732](https://github.com/bigfish1913/pi-rust/commit/a9b37b2f2db101ebd4af238d98e216aa61419dad). It carries structured results through the agent hooks and accounts for their memory usage. No upstream CLI, plugin or distribution changes are included. The RPC adapter retains the structured object alongside the explicit model-facing content.
 
-To review this update with a local checkout of the reference repository, set `REFERENCE` to its absolute path. These commands only display the selected patch and check for drift against the upstream files.
+The local Rust type stores structured output in an `Arc` so that each tool event can share the same value. The RPC field remains `structuredContent`. Omitting the field and recording an explicit JSON null remain distinct in the agent codec. RPC tool replies require an object when the field is present.
+
+Set `REFERENCE` to the absolute path of an upstream checkout. Compare the original import by patch ID, then inspect local adaptations separately.
 
 ```sh
 revision=a9b37b2f2db101ebd4af238d98e216aa61419dad
-git -C "$REFERENCE" diff "$revision^" "$revision" -- crates/rpi-agent/
-git -C "$REFERENCE" diff "$revision^" "$revision" -- crates/rpi-agent/ | git apply --reverse --check
+import=f30bc474704b4c4938e2dbb4fd3820579a1b5099
+source_id=$(git -C "$REFERENCE" diff "$revision^" "$revision" -- crates/rpi-agent/ | git patch-id --stable | cut -d' ' -f1)
+import_id=$(git diff "$import^" "$import" -- crates/rpi-agent/ | git patch-id --stable | cut -d' ' -f1)
+test -n "$source_id" && test "$source_id" = "$import_id" || exit 1
+git diff "$import" HEAD -- crates/rpi-agent/
 ```

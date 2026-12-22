@@ -1,6 +1,6 @@
 # pi-runtime 验收记录
 
-2026-12-23（UTC+8）。运行时源码为 [c4e78f1](https://github.com/aimpact-inc/pi-runtime/commit/c4e78f1bcc2e0f7ac568e7143ca25775f3c70eb2)，Git tree 为 `4a883420475c8631ab54ec0bd88addf931beb6c1`。本文区分本地测试、真实模型观测和待验收的产品目标。
+2026-12-23（UTC+8）。运行时源码为 [00d3eb3](https://github.com/aimpact-inc/pi-runtime/commit/00d3eb3e215e0de053ab7d3c1df078bfb8965ee6)，Git tree 为 `ad003426163e0815f407345dadc42f7595d28c84`。本文区分本地测试、真实模型观测和待验收的产品目标。
 
 ## 构建与许可
 
@@ -25,10 +25,12 @@ wc -c target/release/pi-runtime
 gzip -n -9 -c target/release/pi-runtime | wc -c
 ```
 
+额外的严格 Clippy 检查未通过。Rust 1.100.1 下，`cargo clippy --workspace --all-targets --locked -- -D warnings` 在 `rpi-ai` 停止，lib test 报 59 条。另跑 `cargo clippy -p rpi-agent --all-targets --no-deps --locked -- -D warnings`，lib test 报 2 条。对照基线 [04f0f0b](https://github.com/aimpact-inc/pi-runtime/commit/04f0f0becb08b506ea3a6c9d3c633bd2448c30a6)，按文件、规则、诊断和对应源码逐项核对，均无新增。没有关闭任何 lint。
+
 - 依赖检查输出 `bans ok, licenses ok, sources ok`。三条警告来自当前未用到的许可白名单项。没有新增例外。`ryu 1.0.23` 的声明为 `Apache-2.0 OR BSL-1.0`，本项目选用 Apache-2.0。
-- R16 按[选择性同步步骤](../UPSTREAM.md#structured-tool-results)核对六个文件。反向补丁检查通过，工具结构化结果和原有测试均保留。
-- macOS arm64 可执行文件为 7,563,328 字节，单独 gzip 压缩后为 3,491,160 字节。该数字只包含运行时，模型、宿主及其余组件单独计量。
-- 启动测量使用全新会话目录，从创建进程前计时至读到 `ready`，随后发送 `ping` 和 `stop`。预热一次后测量 20 次，中位数 9.123 毫秒，子进程峰值 RSS 的最大值为 9,682,944 字节。没有发送推理请求。尚未做完整上游 CLI 的同机性能对照。
+- R16 按[选择性同步步骤](../UPSTREAM.md#structured-tool-results)核对六个文件。导入与上游的 patch ID 一致。后续在本地共享结构化输出，原有 JSON 字段与断言语义保持不变。
+- macOS arm64 可执行文件为 7,563,328 字节，单独 gzip 压缩后为 3,493,011 字节。该数字只包含运行时，模型、宿主及其余组件单独计量。
+- 启动测量使用全新会话目录，从创建进程前计时至读到 `ready`，随后发送 `ping` 和 `stop`。预热一次后测量 20 次，中位数 9.199 毫秒，子进程峰值 RSS 的最大值为 9,748,480 字节。没有发送推理请求。尚未做完整上游 CLI 的同机性能对照。
 
 ## 模型与搜索
 
@@ -41,7 +43,7 @@ gzip -n -9 -c target/release/pi-runtime | wc -c
 | Chat Completions，`deepseek-v4.1-flash` | 通过，开启思考模式 | 未通过。模型回复中没有可核对的搜索执行记录或来源。不能据此推断其他端点不支持搜索 |
 | Z.ai | 真实模型验收暂缓 | 仅有本地协议测试 |
 
-网关实测分阶段完成。常规工具任务在开发过程中运行。Anthropic 共用测试使用 [3ab54bf](https://github.com/aimpact-inc/pi-runtime/commit/3ab54bfb3f12e458252fa1f21b210e39651e8f68)，OpenAI 共用测试在最终源码上复验。该 Responses 网关对带 `max_tool_calls` 的请求返回 HTTP 400。成功样本单独配置为不设搜索硬上限，运行时没有自动取消限额重试。
+网关实测分阶段完成。常规工具任务在开发过程中运行。Anthropic 共用测试使用 [3ab54bf](https://github.com/aimpact-inc/pi-runtime/commit/3ab54bfb3f12e458252fa1f21b210e39651e8f68)，OpenAI 共用测试在修复搜索终态的 [c4e78f1](https://github.com/aimpact-inc/pi-runtime/commit/c4e78f1bcc2e0f7ac568e7143ca25775f3c70eb2) 上复验。此后结构化输出改为共享存储，未重复调用付费网关。该 Responses 网关对带 `max_tool_calls` 的请求返回 HTTP 400。成功样本单独配置为不设搜索硬上限，运行时没有自动取消限额重试。
 
 以下为共用测试的脱敏字段摘录，省略来源正文、凭据、调用标识和随机数。两项任务各搜索一次。来源条数不能证明检索内容正确或所有正文引用均已验证。
 
