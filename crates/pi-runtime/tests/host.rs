@@ -735,3 +735,223 @@ async fn declared_not_executed_reissues_only_after_authorization_with_the_same_i
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     p.stop().await;
 }
+
+#[tokio::test]
+async fn timed_out_write_pauses_until_confirmed_and_rejects_late_reply() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.ok(json!({"type":"configure_external_tools","tools":[{"name":"apply","description":"host mutation",
+        "inputSchema":{"type":"object"},"timeoutMs":80}]})).await;
+    p.prompt("save").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![tool()]).await;
+    let op = p.wait("external_tool_request").await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(
+        end["pendingOperations"][0]["operationId"],
+        op["operationId"]
+    );
+    let result = json!({"content":[{"type":"text","text":"receipt"}]});
+    assert_eq!(
+        p.ok(json!({"type":"external_tool_response","requestId":op["requestId"],"result":result}))
+            .await["accepted"],
+        false
+    );
+    assert_eq!(
+        p.command(json!({"type":"prompt","message":"retry"})).await["success"],
+        false
+    );
+    let resolution = json!({"type":"resolve_external_tool","operationId":op["operationId"],"toolName":"apply",
+        "argumentsSha256":op["argumentsSha256"],"status":"completed","result":result});
+    p.ok(resolution).await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let (socket, _, body) = f.request().await;
+    assert!(body.to_string().contains("receipt"));
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn anonymous_gateway_responses_delivers_function_result_to_the_same_model() {
+    let f = Fixture::new("openai-responses", "openai").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("use apply").await;
+    let (socket, headers, body) = f.request().await;
+    assert!(!headers.to_lowercase().contains("authorization:"));
+    assert_eq!(body["tools"][0]["name"], "apply");
+    let item = json!({"type":"function_call","name":"apply","id":"fc_1","call_id":"call_A","arguments":"{\"n\":7}","status":"completed"});
+    events(socket,vec![json!({"type":"response.completed","response":{"id":"resp_A","status":"completed","output":[item]}})]).await;
+    let tool = p.wait("external_tool_request").await;
+    p.ok(json!({"type":"external_tool_response","requestId":tool["requestId"],"result":{"content":[{"type":"text","text":"stored"}]}})).await;
+    let (socket, _, body) = f.request().await;
+    assert!(body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["type"] == "function_call_output"
+            && m["call_id"] == "call_A"
+            && m.to_string().contains("stored")));
+    events(socket,vec![json!({"type":"response.completed","response":{"id":"resp_B","status":"completed","output":[
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}})]).await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn anonymous_anthropic_server_only_pause_keeps_encrypted_result_before_continuation() {
+    let mut f = Fixture::new("anthropic-messages", "anthropic").await;
+    f.config["baseUrl"] = json!(format!("http://{}", f.listener.local_addr().unwrap()));
+    f.config["search"] = json!({"provider":"anthropic","mode":"native"});
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("search and save").await;
+    let (socket, headers, _) = f.request().await;
+    assert!(!headers.to_lowercase().contains("x-api-key:"));
+    let mut frames = vec![];
+    let build = |blocks: Vec<Value>, stop: &str| {
+        let mut data = vec![
+            json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}}),
+        ];
+        for (index, block) in blocks.into_iter().enumerate() {
+            data.push(json!({"type":"content_block_start","index":index,"content_block":block}));
+            data.push(json!({"type":"content_block_stop","index":index}));
+        }
+        data.push(json!({"type":"message_delta","delta":{"stop_reason":stop}}));
+        data.push(json!({"type":"message_stop"}));
+        data
+    };
+    frames.extend(build(vec![
+        json!({"type":"server_tool_use","name":"web_search","id":"srv_1","input":{"query":"source"}}),
+        json!({"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","title":"source","url":"https://example.org","encrypted_content":"opaque-1"}]}),
+    ],"pause_turn"));
+    events(socket, frames).await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(
+        body["messages"][1]["content"][1]["content"][0]["encrypted_content"],
+        "opaque-1"
+    );
+    events(
+        socket,
+        build(
+            vec![json!({"type":"tool_use","id":"toolu_A","name":"apply","input":{"n":7}})],
+            "tool_use",
+        ),
+    )
+    .await;
+    let tool = p.wait("external_tool_request").await;
+    p.ok(json!({"type":"external_tool_response","requestId":tool["requestId"],"result":{"content":[{"type":"text","text":"saved"}]}})).await;
+    let (socket, _, body) = f.request().await;
+    assert!(body.to_string().contains("opaque-1") && body.to_string().contains("saved"));
+    events(
+        socket,
+        build(vec![json!({"type":"text","text":"done"})], "end_turn"),
+    )
+    .await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn provider_quota_is_terminal_even_when_429_and_no_auth_is_inherited() {
+    let f = Fixture::new("openai-completions", "zai").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("hi").await;
+    let (socket, _, _) = f.request().await;
+    reply(
+        socket,
+        429,
+        r#"{"error":{"type":"1113","message":"not forwarded to the RPC user"}}"#,
+    )
+    .await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed");
+    assert!(!p.seen.iter().any(|e| e["type"] == "retry_scheduled"));
+    assert!(!end.to_string().contains("not forwarded"));
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn provider_echo_across_two_chunks_is_refused_before_commit() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("check").await;
+    chat(
+        f.request().await.0,
+        vec![
+            chunk(json!({"content":&KEY[..8]}), Value::Null),
+            chunk(json!({"content":&KEY[8..]}), json!("stop")),
+        ],
+    )
+    .await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "failed");
+    assert_eq!(
+        p.ok(json!({"type":"get_messages"})).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    p.stop().await;
+    f.clean();
+}
+
+#[tokio::test]
+async fn large_first_tool_result_compacts_without_forwarding_private_metadata_or_repeating_it() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["compactAt"] = json!(500);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("run exactly one edit").await;
+    chat(f.request().await.0, vec![tool()]).await;
+    let op = p.wait("external_tool_request").await;
+    p.ok(json!({"type":"external_tool_response","requestId":op["requestId"],
+        "result":{"content":[{"type":"text","text":"processed ".repeat(350)}],"_meta":{"internal":"host-private-data"}}})).await;
+    let (socket, _, summary) = f.request().await;
+    assert!(!summary.to_string().contains("host-private-data"));
+    assert!(summary.get("tools").is_none());
+    finish(socket, "one completed edit").await;
+    let (socket, _, next) = f.request().await;
+    assert!(!next.to_string().contains("host-private-data"));
+    assert!(next.to_string().contains("repeated-id"));
+    assert!(next.to_string().contains("one completed edit"));
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|v| v["type"] == "external_tool_request")
+            .count(),
+        1
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn single_writer_and_model_binding_protect_a_reopened_session() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    let refusal = |config: PathBuf| async move {
+        let out = timeout(
+            WAIT,
+            Command::new(env!("CARGO_BIN_EXE_pi-runtime"))
+                .args(["--mode", "rpc", "--host-config"])
+                .arg(config)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    };
+    refusal(f.path()).await;
+    p.stop().await;
+    f.config["model"] = json!("different");
+    refusal(f.path()).await;
+    f.config["model"] = json!("fixture");
+    let mut p = Peer::spawn(&f, false).await;
+    p.stop().await;
+}

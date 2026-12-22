@@ -304,6 +304,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
     }
     let mut pending_tool_images = Vec::new();
     let mut last_was_tool_result = false;
+    let mut assistant_ordinal = 0;
     for message in &ctx.messages {
         if !matches!(message, Message::ToolResult(_)) {
             flush_tool_result_images(model, &mut messages, &mut pending_tool_images);
@@ -323,6 +324,11 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                 last_was_tool_result = false;
             }
             Message::Assistant(message) => {
+                let retained = opts
+                    .exchange
+                    .as_ref()
+                    .is_some_and(|e| e.retains_assistant(assistant_ordinal));
+                assistant_ordinal += 1;
                 let assistant_content = if requires_thinking_as_text(model) {
                     let parts: Vec<Value> = message
                         .content
@@ -369,7 +375,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                 // assistant message that has neither `content` nor
                 // `tool_calls`. An aborted/empty turn yields exactly that, so
                 // drop it rather than sending an invalid request.
-                if assistant_content.is_null() && tool_calls.is_empty() {
+                if !retained && assistant_content.is_null() && tool_calls.is_empty() {
                     last_was_tool_result = false;
                     continue;
                 }

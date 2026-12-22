@@ -116,7 +116,23 @@ impl Turn {
             interrupted: AtomicBool::new(false),
         })
     }
-    fn fail(&self, error: &str) {
+    fn search_state(&self) -> Result<Value> {
+        let enabled = self.search().is_some_and(|c| c.max_searches != Some(0));
+        let mut sources = 0usize;
+        let mut executed = false;
+        if enabled {
+            for r in self.shared.journal.history()? {
+                if r.metadata["turnId"] != self.id {
+                    continue;
+                }
+                let evidence = &r.metadata["search"];
+                executed |= evidence["searches"].as_u64().is_some_and(|n| n > 0);
+                sources += evidence["sources"].as_array().map_or(0, Vec::len);
+            }
+        }
+        Ok(json!({"enabled":enabled,"executed":executed,"sourceCount":sources}))
+    }
+    pub(crate) fn fail(&self, error: &str) {
         if let Ok(mut f) = self.failure.lock() {
             f.get_or_insert_with(|| error.to_owned());
         }
@@ -220,6 +236,10 @@ impl Host {
         };
         let turn = Turn::new(self.shared.clone(), self.registry.clone(), turn_id.clone());
         let resume = matches!(action, Action::Resume);
+        if resume && turn.search_state()?["executed"] == true {
+            turn.searched
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.answer(
             msg,
             Ok(json!({"accepted":true,"turnId":turn_id,"resumed":resume})),
@@ -322,6 +342,7 @@ impl Host {
             .await;
         }
         let totals = db.usage(&turn.id)?;
+        let search = turn.search_state()?;
         write_line(
             &self.shared.writer,
             &json!({"type":"turn_usage","turnId":turn.id,"usage":totals}),
@@ -330,7 +351,7 @@ impl Host {
         write_line(
             &self.shared.writer,
             &json!({"type":"agent_settled","turnId":turn.id,"outcome":result,
-            "error":error,"queuePaused":db.paused()?,"pendingOperations":pending}),
+            "error":error,"queuePaused":db.paused()?,"pendingOperations":pending,"search":search}),
         )
         .await;
         if result == "completed" && !db.paused()? {
@@ -435,8 +456,9 @@ async fn serve(args: &[String]) -> Result<()> {
                     let Ok(msg)=serde_json::from_slice::<Value>(&raw) else {
                         host.answer(&Value::Null,Err("invalid JSON".into())).await;continue;
                     };
-                    if let Some(secret)=&host.shared.target.key{
-                        if String::from_utf8_lossy(&raw).contains(secret){host.answer(&Value::Null,Err("credential material rejected".into())).await;continue;}
+                    if host.shared.target.contains_secret(&msg){
+                        host.answer(&Value::Null,Err("credential material rejected".into())).await;
+                        continue;
                     }
                     match msg["type"].as_str(){
                         Some("stop")=>{host.answer(&msg,Ok(json!({"stopping":true}))).await;break;}
