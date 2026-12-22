@@ -1,0 +1,72 @@
+# Host RPC
+
+## Startup
+
+The host launches `pi-runtime --mode rpc --host-config /absolute/path/to/config.json` with its own stdin and stdout pipes. The process accepts a single host and session. It never scans working directories for instructions, provider files, credentials or tools. The host controls the storage directory and access to the process.
+
+For authenticated requests, append `--rpc-startup-credential`. The first line on stdout is `{"type":"startup_credential_request","protocol":"rpi","version":1}`. Write the length of the UTF-8 API key as an unsigned four-byte big-endian integer, then the key bytes, with no newline. The accepted length is 1 through 65,536 bytes. The key stays in process memory and is not an RPC command, CLI argument or configuration field. Do not log the stdin stream.
+
+The next line is `ready`. A local anonymous Chat Completions endpoint skips the credential handshake. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
+
+### Configuration
+
+| Field | Meaning |
+| --- | --- |
+| `api` | `openai-completions`, `openai-responses` or `anthropic-messages` |
+| `provider`, `model` | Explicit stable provider ID and endpoint model ID |
+| `baseUrl` | Base before `/chat/completions`, `/responses` or `/v1/messages`. Use HTTPS for remote APIs. No credentials, query, fragment or redirects |
+| `local` | Explicitly permits local HTTP. Anonymous access is available for local Chat Completions |
+| `contextWindow`, `maxTokens` | Positive model context and output limits. Reserve the output space before sending |
+| `compactAt` | Optional estimated input threshold, capped at the available input window |
+| `sessionDir`, `sessionId` | Absolute host state directory and identifier using 1–128 ASCII letters, digits, underscores or hyphens |
+| `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
+| `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
+| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two |
+| `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
+| `search` | Optional [provider search contract](search.md) |
+
+Use a fresh session for a different model or endpoint. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
+
+## Turn lifecycle
+
+1. Register authorized tools while idle. Validation covers the whole registration batch. Set `appendSystemPrompt` on the same command if needed.
+2. Submit `prompt` with a string `message`. The runtime emits ordered events including `message_update` deltas for text, available reasoning summaries and tool parameters. Incomplete parameters are previews. Only `external_tool_request` authorizes the host to consider execution.
+3. The host validates arguments and current authorization before execution. On each write, it stores the operation identity and outcome durably with its business mutation. It must retain the outcome for later recovery.
+4. During a run, `queue_message` with `deliverAs: "steer"` adds an instruction at a tool boundary. A late instruction is refused or reported as `steering_unapplied`. With `"followUp"`, each item starts a separate turn in FIFO order. Use `cancel_queued` with `entryId` to withdraw it.
+5. `abort` and `stop_run` stop dispatch and pause queued work. The host can issue `resume_queue` after resolving any interrupted turn. `compact` requests a summary while idle. `stop` exits the process. EOF cancels active work.
+
+```json
+{"id":"config","type":"configure_external_tools","tools":[{"name":"save","description":"Commit a reviewed change","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"}},"required":["revision"],"additionalProperties":false},"timeoutMs":120000}]}
+{"id":"start","type":"prompt","message":"Save the approved change."}
+```
+
+`external_tool_request` carries `requestId`, `operationId`, `toolCallId`, `toolName`, `arguments` and `argumentsSha256`. The transport request ID expires with its waiter. The model's tool call ID may repeat. The runtime reserves its own operation ID before execution. The digest covers the JSON argument value with object keys sorted recursively. Store both runtime fields verbatim.
+
+```json
+{"id":3,"type":"external_tool_progress","requestId":"<requestId>","progress":{"rows":10}}
+{"id":4,"type":"external_tool_response","requestId":"<requestId>","result":{"content":[{"type":"text","text":"committed"}]}}
+```
+
+Use exactly one outcome per reply, either `result`, `error`, or `cancelled: true`. A valid response is accepted once. Late or duplicate replies return `accepted: false`. The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1 through 86,400,000. Treat writes with an unknown outcome as unresolved even after a timeout.
+
+## Restart and write reconciliation
+
+Reopen the same session and register the current authorized tools. Check `ready.pendingOperations` or call `get_pending_operations`. Resolve in returned order. Bind each receipt to the original operation ID, tool name and argument digest. Do not infer success from a missing record.
+
+```json
+{"id":5,"type":"resolve_external_tool","operationId":"<operationId>","toolName":"save","argumentsSha256":"<argumentsSha256>","status":"completed","result":{"content":[{"type":"text","text":"committed"}]}}
+{"id":6,"type":"resume_pending"}
+```
+
+| Host evidence | Action |
+| --- | --- |
+| `completed` | Commit the returned result once. A subsequent resume uses it without dispatching the write |
+| `running` or `unknown` | Keep the operation pending. Another prompt and a dependent continuation stay blocked |
+| `notExecuted` | The host affirmatively confirms that execution did not occur. A resume may reissue the authorized operation with the same operation ID and a fresh request ID |
+| `replaySafe` | Permitted only for tools declared `replaySafe: true` before the original call and again at recovery |
+
+The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
+
+## Usage
+
+`request_usage` identifies a physical attempt by `turnId` and `attemptId`. Missing vendor fields are null. Each cumulative stream update replaces the prior value for that field. Cache and reasoning counters preserve the vendor's inclusion rules. The runtime never adds them blindly to a reported total. `turn_usage` and `get_usage` report each known subtotal and the number of contributing requests with an unknown value. Use `get_state` and `get_messages` to inspect the current session. Current text deltas and history projections exclude private replay signatures.
