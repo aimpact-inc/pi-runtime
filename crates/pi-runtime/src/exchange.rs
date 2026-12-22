@@ -160,20 +160,22 @@ impl Exchange {
         let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
         if let Some(search) = state.search.as_mut() {
             paused = search.paused;
-            if success && search.searches > 0 && !search.failed {
-                self.turn.searched.store(true, Ordering::Release);
+            let result = search.close(success);
+            if success && result.is_ok() {
+                if search.searches > 0 {
+                    self.turn.searched.store(true, Ordering::Release);
+                }
+                if self
+                    .turn
+                    .search()
+                    .is_some_and(|c| c.provider == Vendor::Openai)
+                {
+                    // Count completed Responses calls only after validating the stream.
+                    state.counts.searches = Some(search.searches);
+                    state.counts.page_reads = Some(search.reads);
+                }
             }
-            if self
-                .turn
-                .search()
-                .is_some_and(|c| c.provider == Vendor::Openai)
-                && success
-            {
-                // Responses returns executed built-in calls, not token counts for web search.
-                state.counts.searches = Some(search.searches);
-                state.counts.page_reads = Some(search.reads);
-            }
-            match search.close(success) {
+            match result {
                 Ok(value) => metadata["search"] = value,
                 Err(err) => state.reason = Some(err.to_string()),
             }

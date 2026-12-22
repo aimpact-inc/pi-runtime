@@ -981,6 +981,79 @@ async fn ordinary_answer_is_not_search_evidence_and_explicit_requirement_is_enfo
 }
 
 #[tokio::test]
+async fn responses_search_needs_a_terminal_call_even_when_the_model_finishes() {
+    for (status, expected) in [
+        (None, false),
+        (Some("in_progress"), false),
+        (Some("completed"), true),
+    ] {
+        let mut f = Fixture::new("openai-responses", "openai").await;
+        f.config["search"] = json!({"provider":"openai","mode":"native","required":true});
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("require one search").await;
+        let (socket, _, _) = f.request().await;
+        let mut call = json!({"type":"web_search_call","id":"ws_pending","status":"in_progress",
+            "action":{"type":"search","query":"facts","sources":[]}});
+        let start = json!({"type":"response.output_item.added","output_index":0,"item":call});
+        let mut output = vec![];
+        if let Some(status) = status {
+            call["status"] = json!(status);
+            output.push(call);
+        }
+        output.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply"}]}));
+        events(
+            socket,
+            vec![
+                start,
+                json!({"type":"response.completed","response":{
+                    "id":"resp_A","status":"completed","output":output
+                }}),
+            ],
+        )
+        .await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(
+            end["outcome"],
+            if expected { "completed" } else { "failed" }
+        );
+        assert_eq!(
+            end["search"],
+            json!({"enabled":true,"executed":expected,"sourceCount":0})
+        );
+        let terminal = p
+            .seen
+            .iter()
+            .filter(|v| {
+                v["callId"] == "ws_pending"
+                    && matches!(
+                        v["type"].as_str(),
+                        Some("search_failed" | "search_completed")
+                    )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(
+            terminal[0]["type"],
+            if expected {
+                "search_completed"
+            } else {
+                "search_failed"
+            }
+        );
+        let usage = p
+            .seen
+            .iter()
+            .find(|v| v["type"] == "request_usage")
+            .unwrap();
+        assert_eq!(
+            usage["usage"]["searches"],
+            if expected { json!(1) } else { Value::Null }
+        );
+        p.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn ungranted_or_unsupported_search_rejected_before_contacting_provider() {
     let mut f = Fixture::new("openai-completions", "deepseek").await;
     let endpoint = format!(
