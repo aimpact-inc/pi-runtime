@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! Mirrors `packages/ai/src/models.ts::Provider` — the trait every concrete
 //! provider (faux, anthropic, …) implements. The agent loop never touches a
 //! provider's wire format directly; it calls `stream_simple` and consumes the
@@ -29,11 +30,20 @@ pub enum CacheRetention {
     Long,
 }
 
+/// Per-request host integration at the decoded protocol boundary. It never
+/// receives transport credentials, headers, or a mutable URL.
+pub trait ProviderExchange: Send + Sync {
+    fn prepare(&self, body: &mut serde_json::Value) -> Result<(), String>;
+    fn observe(&self, kind: &str, frame: &serde_json::Value);
+    fn failed(&self, error: &crate::AiError);
+}
+
 /// Options for a "simple" (non-agent) stream call — what compaction / smoke
 /// tests / bare provider usage pass. The agent loop wraps this with its richer
 /// equivalent when it drives a real turn (M2).
 #[derive(Clone)]
 pub struct SimpleStreamOptions {
+    pub exchange: Option<std::sync::Arc<dyn ProviderExchange>>,
     /// API key. A provider may fall back to an env var when `None` (M3 anthropic
     /// reads `ANTHROPIC_API_KEY`); faux ignores it.
     pub api_key: Option<String>,
@@ -83,6 +93,7 @@ pub struct SimpleStreamOptions {
 impl Default for SimpleStreamOptions {
     fn default() -> Self {
         Self {
+            exchange: None,
             api_key: None,
             timeout: Some(DEFAULT_LLM_API_TIMEOUT),
             stream_idle_timeout: Some(DEFAULT_STREAM_IDLE_TIMEOUT),
@@ -108,6 +119,7 @@ impl Default for SimpleStreamOptions {
 impl fmt::Debug for SimpleStreamOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            exchange,
             api_key,
             timeout,
             stream_idle_timeout,
@@ -124,6 +136,7 @@ impl fmt::Debug for SimpleStreamOptions {
             thinking_budgets,
         } = self;
         f.debug_struct("SimpleStreamOptions")
+            .field("exchange", &exchange.is_some())
             .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout", timeout)
             .field("stream_idle_timeout", stream_idle_timeout)

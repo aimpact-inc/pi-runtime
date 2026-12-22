@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! Mirrors `packages/ai/src/api/anthropic-messages.ts` + `providers/anthropic.ts`
 //! — the Anthropic Messages-API provider: request building, SSE decoding,
 //! event mapping, retry, and cost. The crate-level [`Provider`] impl lives here.
@@ -346,7 +347,8 @@ fn prepare_params(
             ctx,
             false,
             opts,
-            std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() != Some("1"),
+            opts.exchange.is_none()
+                && std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() != Some("1"),
         ),
         api_key_for_header,
     })
@@ -387,7 +389,10 @@ async fn run_anthropic_stream(
         diagnostics.preencoded_json_ns = built.diagnostics.preencoded_json_ns;
         diagnostics.build_total_ns = built.diagnostics.total_ns;
     }
-    let non_stream = std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() == Some("1");
+    state.exchange = opts.exchange.clone();
+    state.flush_first_text = opts.exchange.is_some();
+    let non_stream = opts.exchange.is_none()
+        && std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() == Some("1");
     if diagnostics.detail {
         diagnostics.messages_bytes = serde_json::to_vec(&built.request.messages)
             .map(|value| value.len())
@@ -435,7 +440,14 @@ async fn run_anthropic_stream(
     // a mutable JSON tree before the single encoding.
     let encode_started = diagnostics.enabled.then(Instant::now);
     let mut request_parts = super::request::PreparedJsonRequestDiagnostics::default();
-    let prepared = if let Some(body) = preencoded_body {
+    let prepared = if let Some(exchange) = &opts.exchange {
+        serde_json::to_value(&built.request)
+            .map_err(|e| e.to_string())
+            .and_then(|mut body| {
+                exchange.prepare(&mut body)?;
+                super::request::PreparedJsonRequest::new(builder, &body).map_err(|e| e.to_string())
+            })
+    } else if let Some(body) = preencoded_body {
         super::request::PreparedJsonRequest::new_body(builder, body, !has_content_type)
             .map_err(|error| error.to_string())
     } else if non_stream {
@@ -500,6 +512,9 @@ async fn run_anthropic_stream(
     let response = match response_result {
         Ok(r) => r,
         Err(err) => {
+            if let Some(exchange) = &opts.exchange {
+                exchange.failed(&err);
+            }
             let aborted = err.is_abort();
             // Deliberately NO eprintln! here: in fullscreen TUI mode a raw
             // stderr write lands at the cursor (the input editor row), corrupting

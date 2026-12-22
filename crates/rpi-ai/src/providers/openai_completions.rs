@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! OpenAI-compatible Chat Completions provider.
 //!
 //! The `openai-completions` API name used by pi maps to the streaming
@@ -125,10 +126,11 @@ where
     // Do not build the wire body until the original auth/header checks pass.
     // The resulting Value is owned, so the spawned request need not retain the
     // caller's Context or any of its history.
-    Ok(PreparedRequest {
-        headers,
-        body: build_body(model, ctx, opts),
-    })
+    let mut body = build_body(model, ctx, opts);
+    if let Some(exchange) = &opts.exchange {
+        exchange.prepare(&mut body)?;
+    }
+    Ok(PreparedRequest { headers, body })
 }
 
 #[async_trait]
@@ -185,6 +187,7 @@ async fn run_stream(
     opts: &SimpleStreamOptions,
 ) {
     let mut state = StreamState::new(model);
+    state.flush_first_text = opts.exchange.is_some();
     let PreparedRequest { headers, body } = match preparation {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -227,6 +230,9 @@ async fn run_stream(
     let response = match response {
         Ok(response) => response,
         Err(error) => {
+            if let Some(exchange) = &opts.exchange {
+                exchange.failed(&error);
+            }
             state
                 .error(producer, error.to_string(), error.is_abort())
                 .await;
@@ -248,6 +254,9 @@ async fn run_stream(
             Ok(Some(event)) if event.data.trim().is_empty() => continue,
             Ok(Some(event)) => match serde_json::from_str::<Value>(&event.data) {
                 Ok(chunk) => {
+                    if let Some(exchange) = &opts.exchange {
+                        exchange.observe("chunk", &chunk);
+                    }
                     if let Some(message) = chunk
                         .get("error")
                         .and_then(|v| v.get("message"))
@@ -732,6 +741,7 @@ struct StreamState {
     finish_error: Option<String>,
     started: bool,
     /// Text/thinking deltas accumulated but not yet emitted as one event.
+    flush_first_text: bool,
     pending_text: String,
     pending_thinking: String,
     /// When a batched delta was last emitted, for [`DELTA_FLUSH_INTERVAL`].
@@ -753,6 +763,7 @@ impl StreamState {
             finish_reason: None,
             finish_error: None,
             started: false,
+            flush_first_text: false,
             pending_text: String::new(),
             pending_thinking: String::new(),
             last_flush: Instant::now(),
@@ -909,7 +920,9 @@ impl StreamState {
         // Batch: `partial` is a full message clone per event, so one event per
         // SSE chunk makes a long stream quadratic. See `DELTA_FLUSH_BYTES`.
         self.pending_text.push_str(delta);
-        if self.should_flush(&self.pending_text) {
+        if (!self.pending_text.is_empty() && std::mem::take(&mut self.flush_first_text))
+            || self.should_flush(&self.pending_text)
+        {
             self.flush_text(producer).await;
         }
     }

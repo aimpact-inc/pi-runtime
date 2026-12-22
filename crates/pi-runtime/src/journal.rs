@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One host-selected database per conversation. A committed assistant message and
+//! its operation reservations are indivisible, including across process death.
+use fs2::FileExt;
+use rpi_agent::AgentMessage;
+use rpi_ai::{Content, StopReason};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+use crate::Result;
+
+pub(crate) fn id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+pub(crate) fn digest(args: &Value) -> String {
+    let mut value = args.clone();
+    value.sort_all_objects();
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Operation {
+    pub operation_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub arguments_sha256: String,
+    pub replay_safe: bool,
+    pub dispatched: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Record {
+    pub seq: i64,
+    pub message: AgentMessage,
+    pub metadata: Value,
+}
+
+pub(crate) struct Journal {
+    db: Mutex<Connection>,
+    _lock: File,
+}
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = DELETE;
+PRAGMA synchronous = EXTRA;
+PRAGMA trusted_schema = OFF;
+PRAGMA temp_store = MEMORY;
+CREATE TABLE IF NOT EXISTS binding (id INTEGER PRIMARY KEY CHECK(id = 1), identity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (
+  seq INTEGER PRIMARY KEY, body TEXT NOT NULL, metadata TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS summaries (
+  seq INTEGER PRIMARY KEY, body TEXT NOT NULL, metadata TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS operations (
+  ordinal INTEGER PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, tool_call TEXT UNIQUE NOT NULL,
+  tool TEXT NOT NULL, args TEXT NOT NULL, digest TEXT NOT NULL, safe INTEGER NOT NULL,
+  dispatched INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS requests (
+  id TEXT PRIMARY KEY, turn TEXT NOT NULL, kind TEXT NOT NULL, usage TEXT
+);
+CREATE INDEX IF NOT EXISTS by_turn ON requests(turn);
+CREATE TABLE IF NOT EXISTS queue (
+  seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turn_state (
+  id INTEGER PRIMARY KEY CHECK(id=1), turn TEXT, paused INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO turn_state (id) VALUES (1);
+";
+
+fn db_error(_: rusqlite::Error) -> String {
+    "session transaction failed; operation state not confirmed".into()
+}
+
+impl Journal {
+    pub(crate) fn open(dir: &Path, session: &str, binding: &str) -> Result<Self> {
+        if !dir.is_absolute()
+            || session.is_empty()
+            || session.len() > 128
+            || !session
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(
+                "sessionDir must be absolute and sessionId must be a plain identifier".into(),
+            );
+        }
+        std::fs::create_dir_all(dir).map_err(|_| "cannot create sessionDir")?;
+        let root = dir
+            .canonicalize()
+            .map_err(|_| "cannot resolve sessionDir")?;
+        let lock_path = root.join(format!("session-{session}.lock"));
+        if lock_path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Err("invalid session lock".into());
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(&lock_path)
+            .map_err(|_| "cannot open session lock")?;
+        FileExt::try_lock_exclusive(&lock).map_err(|_| "session already in use")?;
+        let path = root.join(format!("session-{session}.sqlite3"));
+        if !path.exists() {
+            options
+                .create_new(true)
+                .open(&path)
+                .map_err(|_| "cannot create session")?;
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db_error)?;
+        db.execute_batch(SCHEMA).map_err(db_error)?;
+        db.execute("INSERT OR IGNORE INTO binding VALUES (1,?1)", [binding])
+            .map_err(db_error)?;
+        let prior: String = db
+            .query_row("SELECT identity FROM binding WHERE id=1", [], |r| r.get(0))
+            .map_err(db_error)?;
+        if prior != binding {
+            return Err("session belongs to a different host or model endpoint".into());
+        }
+        Ok(Self {
+            db: Mutex::new(db),
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn transaction<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = self.db.lock().map_err(|_| "session writer unavailable")?;
+        let tx = db.transaction().map_err(db_error)?;
+        let value = f(&tx)?;
+        tx.commit().map_err(db_error)?;
+        Ok(value)
+    }
+
+    pub(crate) fn history(&self) -> Result<Vec<Record>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.prepare("SELECT seq, body, metadata FROM messages WHERE active=1 UNION ALL SELECT seq,body,metadata FROM summaries ORDER BY seq")?;
+            let mut rows = stmt.query([])?;
+            let mut history = Vec::new();
+            while let Some(r) = rows.next()? {
+                history.push(Record {
+                    seq: r.get(0)?,
+                    message: serde_json::from_str(&r.get::<_,String>(1)?)?,
+                    metadata: serde_json::from_str(&r.get::<_,String>(2)?)?,
+                });
+            }
+            Ok(history)
+        })
+    }
+
+    pub(crate) fn pending(&self) -> Result<Vec<Operation>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT operation_id, tool_call, tool, args, digest, safe, dispatched FROM operations ORDER BY ordinal"
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut ops = Vec::new();
+            while let Some(row) = rows.next()? {
+                let op = Operation {
+                    operation_id: row.get(0)?, tool_call_id: row.get(1)?, tool_name: row.get(2)?,
+                    arguments: serde_json::from_str(&row.get::<_,String>(3)?)?,
+                    arguments_sha256: row.get(4)?, replay_safe: row.get(5)?, dispatched: row.get(6)?,
+                };
+                if digest(&op.arguments) != op.arguments_sha256 {
+                    return Err("operation argument digest mismatch".into());
+                }
+                ops.push(op);
+            }
+            Ok(ops)
+        })
+    }
+
+    pub(crate) fn reserve_dispatch(&self, op: &Operation) -> Result<()> {
+        self.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE operations SET dispatched=1 WHERE operation_id=? AND tool=? AND digest=? AND dispatched=0 AND ordinal=(SELECT min(ordinal) FROM operations)",
+                params![op.operation_id, op.tool_name, op.arguments_sha256],
+            )?;
+            if changed != 1 {return Err("operation is not authorized for dispatch".into());}
+            Ok(())
+        })
+    }
+
+    pub(crate) fn authorize_replay(&self, op: &Operation) -> Result<()> {
+        self.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE operations SET dispatched=0 WHERE operation_id=? AND tool=? AND digest=? AND ordinal=(SELECT min(ordinal) FROM operations)",
+                params![op.operation_id, op.tool_name, op.arguments_sha256],
+            )?;
+            if changed != 1 {return Err("no matching pending operation".into());}
+            Ok(())
+        })
+    }
+
+    pub(crate) fn append(
+        &self,
+        message: &AgentMessage,
+        metadata: &Value,
+        safe: impl Fn(&str) -> bool,
+        queued_id: Option<&str>,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            if let Some(qid) = queued_id {
+                if tx.execute("DELETE FROM queue WHERE id=?", [qid])? != 1 {
+                    return Err("queued input already consumed".into());
+                }
+            }
+            match message {
+                AgentMessage::Assistant(a) if !matches!(a.stop_reason, StopReason::Aborted|StopReason::Error|StopReason::Length) => {
+                    if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
+                        return Err("unresolved tool operation".into());
+                    }
+                    for block in &a.content {
+                        if let Content::ToolCall(call) = block {
+                            tx.execute("INSERT INTO operations(operation_id, tool_call, tool, args, digest, safe) VALUES (?,?,?,?,?,?)",
+                                params![id(),call.id,call.name,serde_json::to_string(&call.arguments)?,digest(&call.arguments),safe(&call.name)])?;
+                        }
+                    }
+                }
+                AgentMessage::ToolResult(r) => {
+                    let changed = tx.execute("DELETE FROM operations WHERE tool_call=? AND tool=? AND ordinal=(SELECT min(ordinal) FROM operations)",
+                        params![r.tool_call_id,r.tool_name])?;
+                    if changed != 1 {
+                        return Err("unexpected or out-of-order tool result".into());
+                    }
+                }
+                _ => {}
+            }
+            tx.execute("INSERT INTO messages(body,metadata) VALUES (?,?)",
+                params![serde_json::to_string(message)?,serde_json::to_string(metadata)?])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn compact(
+        &self,
+        from: i64,
+        through: i64,
+        summary: &AgentMessage,
+        metadata: &Value,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
+                return Err("cannot compact unresolved operations".into());
+            }
+            let changed = tx.execute(
+                "UPDATE messages SET active=0 WHERE active=1 AND seq BETWEEN ? AND ?",
+                [from, through],
+            )?;
+            tx.execute(
+                "DELETE FROM summaries WHERE seq BETWEEN ? AND ?",
+                [from, through],
+            )?;
+            if changed == 0 {
+                return Err("no history to compact".into());
+            }
+            tx.execute(
+                "INSERT INTO summaries(body,metadata,seq) VALUES (?,?,?)",
+                params![
+                    serde_json::to_string(summary)?,
+                    serde_json::to_string(metadata)?,
+                    through
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn active_turn(&self) -> Result<Option<String>> {
+        self.transaction(|tx| {
+            Ok(tx.query_row("SELECT turn FROM turn_state WHERE id=1", [], |r| r.get(0))?)
+        })
+    }
+
+    // Commit the opening input with its turn before the controller receives
+    // acceptance. A queued prompt can never disappear between these writes.
+    pub(crate) fn begin_prompt(
+        &self,
+        turn: &str,
+        text: String,
+        queued: Option<&str>,
+    ) -> Result<()> {
+        let user = AgentMessage::User(rpi_ai::UserMessage::new(text, crate::now_ms()));
+        self.transaction(|tx| {
+            if tx.execute(
+                "UPDATE turn_state SET turn=? WHERE id=1 AND turn IS NULL",
+                [turn],
+            )? != 1
+            {
+                return Err("another turn is pending".into());
+            }
+            if let Some(qid) = queued {
+                if tx.execute("DELETE FROM queue WHERE id=? AND kind='followUp'", [qid])? != 1 {
+                    return Err("follow-up is no longer queued".into());
+                }
+            }
+            tx.execute(
+                "INSERT INTO messages(body,metadata) VALUES (?,?)",
+                params![
+                    serde_json::to_string(&user)?,
+                    serde_json::json!({"turnId":turn}).to_string()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn settle(&self, turn: &str, paused: bool) -> Result<()> {
+        self.transaction(|tx| {
+            tx.execute("UPDATE turn_state SET paused=paused OR ?, turn=CASE WHEN NOT EXISTS(SELECT 1 FROM operations) THEN NULL ELSE turn END WHERE turn=?",
+                params![paused,turn])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pause(&self, paused: bool) -> Result<()> {
+        self.transaction(|tx| {
+            tx.execute("UPDATE turn_state SET paused=?", [paused])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn paused(&self) -> Result<bool> {
+        self.transaction(|tx| Ok(tx.query_row("SELECT paused FROM turn_state", [], |r| r.get(0))?))
+    }
+
+    pub(crate) fn enqueue(&self, kind: &str, text: &str) -> Result<String> {
+        self.transaction(|tx| {
+            let entry = id();
+            tx.execute(
+                "INSERT INTO queue(id,kind,body) VALUES(?,?,?)",
+                params![entry, kind, text],
+            )?;
+            Ok(entry)
+        })
+    }
+
+    pub(crate) fn next_queued(&self, kind: &str) -> Result<Option<(String, String)>> {
+        self.transaction(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT id,body FROM queue WHERE kind=? ORDER BY seq LIMIT 1",
+                    [kind],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    pub(crate) fn cancel_queued(&self, entry: &str) -> Result<bool> {
+        self.transaction(|tx| Ok(tx.execute("DELETE FROM queue WHERE id=?", [entry])? == 1))
+    }
+}

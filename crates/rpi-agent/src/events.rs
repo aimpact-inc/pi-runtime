@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! Mirrors `packages/agent/src/types.ts::AgentEvent` — the lifecycle events the
 //! agent loop emits. Carried over a `broadcast::Sender<AgentEvent>` so multiple
 //! subscribers each get their own copy; payloads are `Arc`-wrapped where they
@@ -14,6 +15,15 @@ use std::sync::Arc;
 
 use crate::message::AgentMessage;
 use crate::types::AgentToolResult;
+
+/// The notification levels supported by Pi's `ctx.ui.notify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiNotificationLevel {
+    Info,
+    Warning,
+    Error,
+}
 
 /// An event emitted by the agent loop. Mirrors TS `AgentEvent` (tagged on
 /// `type`). `AgentMessage` payloads are owned (cloned) so broadcast subscribers

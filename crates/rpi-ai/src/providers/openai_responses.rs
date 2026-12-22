@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! OpenAI Responses API provider (`/v1/responses`).
 
 use crate::event_stream::{
@@ -130,9 +131,13 @@ where
 
     // Keep the original auth/header ordering: only after it succeeds do we
     // convert history and retain the minimal tool metadata needed by SSE.
+    let mut body = build_body(model, ctx, opts);
+    if let Some(exchange) = &opts.exchange {
+        exchange.prepare(&mut body)?;
+    }
     Ok(PreparedRequest {
         headers,
-        body: build_body(model, ctx, opts),
+        body,
         custom_tool_properties: grammar_tool_properties(model, &ctx.tools),
     })
 }
@@ -228,6 +233,7 @@ struct ResponsesStreamState {
     /// they belong to. Every event carries a full `partial: Arc<AssistantMessage>`
     /// snapshot, so one event per wire delta made a long stream quadratic in the
     /// message length — see [`DELTA_FLUSH_BYTES`] for the measured numbers.
+    flush_first_text: bool,
     pending_text: String,
     pending_text_index: Option<usize>,
     pending_thinking: String,
@@ -246,6 +252,7 @@ impl Default for ResponsesStreamState {
             sequence_numbers_reliable: false,
             sequence_numbers_unreliable: false,
             terminal: false,
+            flush_first_text: false,
             pending_text: String::new(),
             pending_text_index: None,
             pending_thinking: String::new(),
@@ -682,7 +689,9 @@ impl ResponsesStreamState {
             // Batch: `partial` is a full message clone per event.
             self.pending_text_index = Some(slot.content_index);
             self.pending_text.push_str(delta);
-            if self.should_flush(&self.pending_text) {
+            if (!self.pending_text.is_empty() && std::mem::take(&mut self.flush_first_text))
+                || self.should_flush(&self.pending_text)
+            {
                 self.flush_text(out, p).await;
             }
         }
@@ -1322,6 +1331,9 @@ async fn run_stream(
     let response = match response {
         Ok(r) => r,
         Err(e) => {
+            if let Some(exchange) = &opts.exchange {
+                exchange.failed(&e);
+            }
             emit_error(p, &mut out, e.to_string(), e.is_abort()).await;
             return;
         }
@@ -1329,6 +1341,7 @@ async fn run_stream(
     let mut events =
         SseEventStream::new(response, opts.signal.clone()).with_idle_timeout(idle_timeout);
     let mut state = ResponsesStreamState::with_tools(custom_tool_properties);
+    state.flush_first_text = opts.exchange.is_some();
     // The stream contract exposes a pending assistant message immediately after
     // the HTTP response is accepted, before the first output item arrives.
     p.push(AssistantMessageEvent::Start {
@@ -1377,6 +1390,9 @@ async fn run_stream(
                 // Preserve the wire event name when present, and use the
                 // payload type as a fallback for those gateways.
                 let kind = response_event_kind(ev.event.as_deref(), &value);
+                if let Some(exchange) = &opts.exchange {
+                    exchange.observe(kind, &value);
+                }
                 match kind {
                     "response.created" => {
                         if let Some(response) = value.get("response") {

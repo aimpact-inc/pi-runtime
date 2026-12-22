@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! Mirrors `packages/ai/src/api/anthropic-messages.ts` — the SSE →
 //! `AssistantMessageEvent` mapper (`content_block_*` → text/thinking/toolcall
 //! start/delta/end, `message_start`/`message_delta` → usage + stop_reason) and
@@ -58,6 +59,7 @@ enum BlockKind {
 /// The mutable state the mapper advances per SSE event. Mirrors the TS `output`
 /// + `blocks` pair.
 pub struct MapperState {
+    pub(super) exchange: Option<Arc<dyn crate::provider::ProviderExchange>>,
     pub output: AssistantMessage,
     blocks: Vec<BlockScratch>,
     /// Marker that the mapper has emitted `start` for the stream. The TS
@@ -75,6 +77,7 @@ pub struct MapperState {
     /// they belong to. Every event carries a full `partial: Arc<AssistantMessage>`
     /// snapshot, so one event per wire delta made a long stream quadratic in the
     /// message length — see [`DELTA_FLUSH_BYTES`] for the measured numbers.
+    pub(super) flush_first_text: bool,
     pending_text: String,
     pending_text_index: Option<usize>,
     pending_thinking: String,
@@ -93,10 +96,12 @@ impl MapperState {
         timestamp: i64,
     ) -> Self {
         Self {
+            exchange: None,
             output: AssistantMessage::empty(api, provider, model, timestamp),
             blocks: Vec::new(),
             started: false,
             saw_message_end: false,
+            flush_first_text: false,
             pending_text: String::new(),
             pending_text_index: None,
             pending_thinking: String::new(),
@@ -193,6 +198,9 @@ impl MapperState {
         // The TS loop only enters the match arms for event names it recognizes;
         // `iterate_anthropic_events` already filtered to ANTHROPIC_MESSAGE_EVENTS,
         // so we dispatch on the payload `type` (which equals the SSE event name).
+        if let Some(exchange) = &self.exchange {
+            exchange.observe(event_type, payload);
+        }
         let checkpoint_metadata = matches!(event_type.as_str(), "message_start" | "message_delta");
         match event_type.as_str() {
             "message_start" => self.apply_message_start(payload, prod).await,
@@ -451,7 +459,9 @@ impl MapperState {
                 // Batch: `partial` is a full message clone per event.
                 self.pending_text_index = Some(content_index);
                 self.pending_text.push_str(&text);
-                if self.should_flush(&self.pending_text) {
+                if (!self.pending_text.is_empty() && std::mem::take(&mut self.flush_first_text))
+                    || self.should_flush(&self.pending_text)
+                {
                     self.flush_text(prod).await;
                 }
             }
@@ -812,6 +822,9 @@ async fn run_mapper_impl<F>(
                         Err(err) => {
                             if let Some(diagnostics) = diagnostics.as_deref_mut() {
                                 diagnostics.parse_ns += elapsed_ns(parse_started);
+                            }
+                            if let Some(exchange) = &state.exchange {
+                                exchange.failed(&err);
                             }
                             emit_terminal_error(prod, state, err.to_string(), false).await;
                             return;

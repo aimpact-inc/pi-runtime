@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Host profile shared by the standalone binary and the full CLI.
+use crate::external::{
+    create_external_tool, validate_external_tool_definitions, ExternalToolDefinition,
+};
+use crate::{
+    config::{Config, Target},
+    external_tools::ExternalTools,
+    framing::read_frame,
+    journal::{id, Journal},
+    protocol::{response, MAX_CLIENT_PROMPT_BYTES, MAX_FRAME_BYTES},
+    search::SearchConfig,
+    writer::{start_rpc_writer, write_line, RpcWriter},
+    Result, RpcMessageUpdates,
+};
+use rpi_agent::AgentTool;
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{atomic::AtomicBool, Arc, Mutex},
+};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+mod drive;
+mod model;
+mod recovery;
+
+pub(crate) struct Shared {
+    pub target: Target,
+    pub journal: Journal,
+    pub writer: RpcWriter,
+    external: Arc<ExternalTools>,
+}
+
+#[derive(Clone, Default)]
+struct Registry {
+    definitions: Vec<ExternalToolDefinition>,
+    safe: HashSet<String>,
+    prompt: Option<String>,
+}
+
+impl Registry {
+    fn configure(msg: &Value) -> Result<Self> {
+        let mut safe = HashSet::new();
+        let mut definitions = Vec::new();
+        for mut raw in msg["tools"]
+            .as_array()
+            .ok_or("expected tools array")?
+            .iter()
+            .cloned()
+        {
+            let replay = raw
+                .as_object_mut()
+                .ok_or("invalid tool definition")?
+                .remove("replaySafe")
+                .map(serde_json::from_value::<bool>)
+                .transpose()?
+                .unwrap_or(false);
+            let definition: ExternalToolDefinition = serde_json::from_value(raw)?;
+            if replay {
+                safe.insert(definition.name.clone());
+            }
+            definitions.push(definition);
+        }
+        let reserved = vec!["web_search".to_owned(), "web_read".to_owned()];
+        validate_external_tool_definitions(&definitions, &reserved).map_err(|e| e.to_string())?;
+        let prompt = msg
+            .get("appendSystemPrompt")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty() && s.len() <= MAX_CLIENT_PROMPT_BYTES)
+                    .map(str::to_owned)
+                    .ok_or("invalid appendSystemPrompt")
+            })
+            .transpose()?;
+        Ok(Self {
+            definitions,
+            safe,
+            prompt,
+        })
+    }
+
+    fn names(&self) -> Vec<&str> {
+        self.definitions.iter().map(|d| d.name.as_str()).collect()
+    }
+}
+
+pub(crate) struct Turn {
+    pub shared: Arc<Shared>,
+    pub id: String,
+    pub signal: CancellationToken,
+    pub searched: AtomicBool,
+    registry: Registry,
+    metadata: Mutex<Value>,
+    failure: Mutex<Option<String>>,
+    injecting: Mutex<Option<String>>,
+    interrupted: AtomicBool,
+}
+
+impl Turn {
+    pub fn search(&self) -> Option<&SearchConfig> {
+        self.shared.target.config.search.as_ref()
+    }
+    fn new(shared: Arc<Shared>, registry: Registry, id: String) -> Arc<Self> {
+        Arc::new(Self {
+            shared,
+            registry,
+            id,
+            signal: CancellationToken::new(),
+            searched: AtomicBool::new(false),
+            metadata: Mutex::new(Value::Null),
+            failure: Mutex::new(None),
+            injecting: Mutex::new(None),
+            interrupted: AtomicBool::new(false),
+        })
+    }
+    fn fail(&self, error: &str) {
+        if let Ok(mut f) = self.failure.lock() {
+            f.get_or_insert_with(|| error.to_owned());
+        }
+        self.signal.cancel();
+    }
+    fn tools(self: &Arc<Self>) -> Result<Vec<Arc<dyn AgentTool>>> {
+        let mut tools = crate::search::tools(self)?;
+        tools.extend(
+            self.registry
+                .definitions
+                .iter()
+                .cloned()
+                .map(|def| create_external_tool(def, self.clone())),
+        );
+        Ok(tools)
+    }
+}
+
+struct Active {
+    turn: Arc<Turn>,
+    job: JoinHandle<Result<&'static str>>,
+}
+struct Host {
+    shared: Arc<Shared>,
+    registry: Registry,
+    active: Option<Active>,
+}
+
+fn text_field<'a>(msg: &'a Value, key: &str) -> Result<&'a str> {
+    msg[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("invalid {key}").into())
+}
+
+impl Host {
+    async fn answer(&self, msg: &Value, result: Result<Value>) {
+        let mut value = response(
+            msg.get("id").cloned(),
+            msg["type"].as_str().unwrap_or("invalid"),
+            result.map(Some).map_err(|e| e.to_string()),
+        );
+        if let Some(key) = &self.shared.target.key {
+            if value.to_string().contains(key) {
+                value = response(None, "invalid", Err("credential material rejected".into()));
+            }
+        }
+        write_line(&self.shared.writer, &value).await;
+    }
+
+    fn begin(&mut self, turn: Arc<Turn>, action: drive::Action) {
+        let task = turn.clone();
+        self.active = Some(Active {
+            turn,
+            job: tokio::spawn(async move { task.drive(action).await }),
+        });
+    }
+
+    async fn launch(&mut self, msg: &Value) -> Result<()> {
+        use drive::Action;
+        let db = &self.shared.journal;
+        if self.active.is_some() {
+            return Err("a run is already active".into());
+        }
+        let pending = db.active_turn()?;
+        let mut turn_id = id();
+        let action = match msg["type"].as_str() {
+            Some("resume_pending") => {
+                let Some(saved) = pending else {
+                    self.answer(msg, Ok(json!({"resumed":false}))).await;
+                    return Ok(());
+                };
+                if db.pending()?.iter().any(|op| op.dispatched) {
+                    return Err("resolve pending operations before resuming".into());
+                }
+                turn_id = saved;
+                Action::Resume
+            }
+            Some("resume_queue") => {
+                if pending.is_some() {
+                    return Err("interrupted turn must be resolved first".into());
+                }
+                let (qid, text) = db.next_queued("followUp")?.ok_or("no follow-up queued")?;
+                db.begin_prompt(&turn_id, text, Some(&qid))?;
+                db.pause(false)?;
+                Action::Prompt
+            }
+            Some("compact") => {
+                if pending.is_some() {
+                    return Err("finish interrupted turn before compaction".into());
+                }
+                Action::Compact
+            }
+            _ => {
+                if pending.is_some() {
+                    return Err("interrupted turn must be resolved first".into());
+                }
+                db.begin_prompt(&turn_id, text_field(msg, "message")?.into(), None)?;
+                Action::Prompt
+            }
+        };
+        let turn = Turn::new(self.shared.clone(), self.registry.clone(), turn_id.clone());
+        let resume = matches!(action, Action::Resume);
+        self.answer(
+            msg,
+            Ok(json!({"accepted":true,"turnId":turn_id,"resumed":resume})),
+        )
+        .await;
+        self.begin(turn, action);
+        Ok(())
+    }
+
+    fn command(&mut self, msg: &Value) -> Result<Value> {
+        let db = &self.shared.journal;
+        let idle = self.active.is_none();
+        match text_field(msg, "type")? {
+            "ping" => Ok(json!({"pong":true})),
+            "get_state" => Ok(json!({"sessionId":self.shared.target.config.session_id,
+                "running":!idle,"turnId":db.active_turn()?,"pendingOperations":db.pending()?,"queuePaused":db.paused()?,
+                "tools":self.registry.names()})),
+            "get_messages" => Ok(
+                json!({"messages":db.history()?.into_iter().map(|r|drive::project_record(&r)).collect::<Vec<_>>()}),
+            ),
+            "get_usage" => {
+                Ok(json!({"turnId":msg["turnId"],"usage":db.usage(text_field(msg,"turnId")?)?}))
+            }
+            "get_pending_operations" => Ok(json!({"operations":db.pending()?})),
+            "resolve_external_tool" if idle => recovery::resolve(&self.shared, &self.registry, msg),
+            "configure_external_tools" if idle => {
+                let registry = Registry::configure(msg)?;
+                self.registry = registry;
+                Ok(json!({"tools":self.registry.names(),"activeTools":self.registry.names()}))
+            }
+            "external_tool_progress" => {
+                let request = text_field(msg, "requestId")?;
+                let value = msg.get("progress").ok_or("missing progress")?;
+                let Some(active) = &self.active else {
+                    return Ok(json!({"accepted":false}));
+                };
+                if !self.shared.external.broker.is_waiting(request) {
+                    return Ok(json!({"accepted":false}));
+                }
+                let op = db.pending()?.into_iter().next().ok_or("no pending tool")?;
+                self.shared.writer.try_write_line(&json!({"type":"tool_execution_update","turnId":active.turn.id,
+                    "operationId":op.operation_id,"toolName":op.tool_name,"toolCallId":op.tool_call_id,"partialResult":value}));
+                Ok(json!({"accepted":true}))
+            }
+            "external_tool_response" => Ok(json!({"accepted":self.shared.external.respond(msg)?})),
+            "abort" | "stop_run" => {
+                db.pause(true)?;
+                if let Some(active) = self.active.as_ref() {
+                    active.turn.signal.cancel();
+                    self.shared.external.abort();
+                }
+                Ok(json!({"aborted":!idle,"queuePaused":true}))
+            }
+            "queue_message" => {
+                let kind = match msg
+                    .get("deliverAs")
+                    .and_then(Value::as_str)
+                    .unwrap_or("followUp")
+                {
+                    "steer"
+                        if self.active.as_ref().is_some_and(|a| {
+                            !a.job.is_finished() && !a.turn.signal.is_cancelled()
+                        }) =>
+                    {
+                        "steer"
+                    }
+                    "steer" => return Err("no active run to steer".into()),
+                    "followUp" => "followUp",
+                    _ => return Err("invalid queue".into()),
+                };
+                let qid = db.enqueue(kind, text_field(msg, "message")?)?;
+                Ok(json!({"accepted":true,"entryId":qid,"queue":kind}))
+            }
+            "cancel_queued" => {
+                Ok(json!({"cancelled":db.cancel_queued(text_field(msg,"entryId")?)?}))
+            }
+            "configure_external_tools" | "resolve_external_tool" => {
+                Err("not permitted during a run".into())
+            }
+            _ => Err("unsupported host command".into()),
+        }
+    }
+
+    async fn finish(&mut self, outcome: Result<&'static str>) -> Result<()> {
+        let active = self.active.take().ok_or("missing active turn")?;
+        let turn = &active.turn;
+        let db = &self.shared.journal;
+        let (result, error) = match outcome {
+            Ok(status) => (status, None),
+            Err(error) => ("failed", Some(error.to_string())),
+        };
+        let pending = db.pending()?;
+        db.settle(&turn.id, !pending.is_empty() || result != "completed")?;
+        while let Some((qid, _)) = db.next_queued("steer")? {
+            db.cancel_queued(&qid)?;
+            write_line(
+                &self.shared.writer,
+                &json!({"type":"steering_unapplied","entryId":qid,"turnId":turn.id}),
+            )
+            .await;
+        }
+        let totals = db.usage(&turn.id)?;
+        write_line(
+            &self.shared.writer,
+            &json!({"type":"turn_usage","turnId":turn.id,"usage":totals}),
+        )
+        .await;
+        write_line(
+            &self.shared.writer,
+            &json!({"type":"agent_settled","turnId":turn.id,"outcome":result,
+            "error":error,"queuePaused":db.paused()?,"pendingOperations":pending}),
+        )
+        .await;
+        if result == "completed" && !db.paused()? {
+            if let Some((qid, text)) = db.next_queued("followUp")? {
+                let next = id();
+                db.begin_prompt(&next, text, Some(&qid))?;
+                self.begin(
+                    Turn::new(self.shared.clone(), self.registry.clone(), next),
+                    drive::Action::Prompt,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn run(args: &[String]) -> i32 {
+    match serve(args).await {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("pi-runtime: {error}");
+            1
+        }
+    }
+}
+
+async fn serve(args: &[String]) -> Result<()> {
+    let mut path = None;
+    let mut handoff = false;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--mode" if args.next().map(String::as_str) == Some("rpc") => {}
+            "--host-config" if path.is_none() => path = args.next(),
+            "--rpc-startup-credential" if !handoff => handoff = true,
+            _ => {
+                return Err(
+                    "expected --mode rpc --host-config <absolute path> [--rpc-startup-credential]"
+                        .into(),
+                )
+            }
+        }
+    }
+    let config = Config::load(Path::new(path.ok_or("--host-config is required")?))?;
+    let key = if handoff {
+        Some(crate::read_credential().ok_or("invalid startup credential")?)
+    } else {
+        None
+    };
+    let binding = json!([config.provider, config.api, config.model, config.base_url]).to_string();
+    let target = config.bind(key)?;
+    let journal = Journal::open(
+        &target.config.session_dir,
+        &target.config.session_id,
+        &binding,
+    )?;
+    let (writer, task, failed) =
+        start_rpc_writer(std::io::stdout(), RpcMessageUpdates::CompactDeltas);
+    let external = ExternalTools::new(writer.clone());
+    let shared = Arc::new(Shared {
+        target,
+        journal,
+        writer: writer.clone(),
+        external,
+    });
+    let ready = json!({"type":"ready","protocol":"rpi","profile":"host","version":1,
+        "sessionId":shared.target.config.session_id,"pendingOperations":shared.journal.pending()?,
+        "pendingResume":shared.journal.active_turn()?.is_some(),"queuePaused":shared.journal.paused()?,
+        "externalTools":{"operationId":true,"defaultTimeoutMs":crate::external::DEFAULT_EXTERNAL_TOOL_TIMEOUT_MS,
+            "maxTimeoutMs":crate::external::MAX_EXTERNAL_TOOL_TIMEOUT_MS,"maxAppendSystemPromptBytes":MAX_CLIENT_PROMPT_BYTES},
+        "limits":{"frameBytes":MAX_FRAME_BYTES,"maxConcurrentPrompts":1},
+        "supportedCommands":["ping","get_state","get_messages","prompt","resume_pending","compact","queue_message","resume_queue",
+            "cancel_queued","configure_external_tools","external_tool_response","external_tool_progress","get_pending_operations","resolve_external_tool","get_usage","abort","stop_run","stop"]});
+    write_line(&writer, &ready).await;
+    let mut host = Host {
+        shared,
+        registry: Registry::default(),
+        active: None,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    // Keep an in-progress frame alive across a run-completion notification.
+    let reader = tokio::spawn(async move {
+        let mut input = tokio::io::BufReader::new(tokio::io::stdin());
+        loop {
+            let frame = read_frame(&mut input).await;
+            let end = !matches!(frame, Ok(Some(_)));
+            if tx.send(frame).await.is_err() || end {
+                break;
+            }
+        }
+    });
+    let result=async {
+        loop{
+            tokio::select!{
+                biased;
+                _=failed.cancelled()=>return Err("stdout transport failed".into()),
+                settled=async {match &mut host.active {Some(active)=>(&mut active.job).await,None=>std::future::pending().await}}=>{
+                    host.finish(settled.map_err(|_|"turn task failed")?).await?;
+                }
+                frame=rx.recv()=>{
+                    let Some(raw)=frame.ok_or("stdin reader stopped")?.map_err(|_|"invalid RPC frame")? else {break;};
+                    let Ok(msg)=serde_json::from_slice::<Value>(&raw) else {
+                        host.answer(&Value::Null,Err("invalid JSON".into())).await;continue;
+                    };
+                    if let Some(secret)=&host.shared.target.key{
+                        if String::from_utf8_lossy(&raw).contains(secret){host.answer(&Value::Null,Err("credential material rejected".into())).await;continue;}
+                    }
+                    match msg["type"].as_str(){
+                        Some("stop")=>{host.answer(&msg,Ok(json!({"stopping":true}))).await;break;}
+                        Some("prompt"|"resume_pending"|"resume_queue"|"compact")=>{
+                            if let Err(e)=host.launch(&msg).await{host.answer(&msg,Err(e)).await;}
+                        }
+                        _=>{let answer=host.command(&msg);host.answer(&msg,answer).await;}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }.await;
+    reader.abort();
+    if let Some(active) = host.active.take() {
+        active.turn.signal.cancel();
+        host.shared.external.abort();
+        let _ = active.job.await;
+    }
+    host.shared.external.shutdown();
+    drop(host);
+    drop(writer);
+    task.await
+        .map_err(|_| "writer stopped")?
+        .map_err(|_| "stdout transport failed")?;
+    result
+}
