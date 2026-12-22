@@ -13,17 +13,17 @@ Set `provider` on the model and inside `search` to the same value. The host must
 | `deepseek` | [Chat Completions](https://api-docs.deepseek.com/guides/web_tools/) with `deepseek_web_search` | `readPages` enables `deepseek_read_url`. Forced search and positive hard limits are unavailable on this route |
 | `zai` | [Chat Completions](https://docs.z.ai/api-reference/llm/chat-completion) with `web_search` | Set `engine` explicitly for this endpoint. `required` asks for search and the runtime checks for evidence. A positive hard limit is unavailable |
 
-Example search section for an OpenAI Responses session:
+This example requests one required search and allows at most two built-in calls on an OpenAI Responses endpoint that supports `max_tool_calls`.
 
 ```json
 {"search":{"provider":"openai","mode":"native","required":true,"maxSearches":2}}
 ```
 
-Setting `maxSearches` to zero disables exposure. A positive hard limit must be enforceable before making a request. Search attempts with missing usage can leave the remaining allowance unknown. The runtime refuses another limited search in that case. The host may supply a token stop threshold separately.
+A gateway may reject `max_tool_calls` even when it supports search. The runtime reports the error and preserves the requested limit. It never resubmits a rejected request with the limit removed. Setting `maxSearches` to zero disables exposure. A positive hard limit must be enforceable before making a request. Search attempts with missing usage can leave the remaining allowance unknown. The runtime refuses another limited search in that case. The host may supply a token stop threshold separately.
 
 ## Independent endpoints
 
-Use this route only when the host has established that the built-in tool is unavailable or incompatible with the task's host tools. Specify `independentReason` as `notSupported` or `incompatibleWithHostTools`. The configured search origin must be identical to the model origin. The example grants use of the same API key for DeepSeek's [Search and Fetch](https://api-docs.deepseek.com/guides/search/) endpoints.
+Use this route only when the host has established that the built-in tool is unavailable or incompatible with the task's host tools. Specify `independentReason` as `notSupported` or `incompatibleWithHostTools`. Independent tools require Chat Completions, `shareCredential: true` and a credential delivered at startup. Anonymous local gateways can use native search but cannot forward a key to an independent endpoint. The configured search origin must be identical to the model origin. The example grants use of the same API key for DeepSeek's [Search and Fetch](https://api-docs.deepseek.com/guides/search/) endpoints.
 
 ```json
 {
@@ -46,7 +46,7 @@ The host profile registers `web_search` with a `query` parameter and, when allow
 
 ## Evidence
 
-Consume `search_started`, `search_sources`, `search_completed`, `search_failed` and `search_citations` events. Correlate requests by turn, attempt and call. A configured tool is not proof of execution. Empty source lists and failed requests are different outcomes.
+Consume `search_started`, `search_sources`, `search_completed`, `search_failed` and `search_citations` events. Correlate requests by turn, attempt and call. A configured tool is not proof of execution. A completed call can yield zero results. On the Responses protocol a search call must itself reach `completed`. If only the assistant finishes, the runtime emits `search_failed` for the unfinished call and leaves its unreported usage unknown. See the [turn summary](rpc.md#search-outcome) and [tested combinations](verification.md#模型与搜索).
 
 Sources include the provider, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. Plain text URLs are not evidence. The host owns final display and review.
 
