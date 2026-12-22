@@ -1,0 +1,12 @@
+pi-runtime
+
+Original contributions to pi-runtime are licensed under Apache-2.0.
+The Rust provider, agent loop, RPC transport, and external tool validation
+include material adapted from the MIT-licensed pi-rust project.
+
+Copyright (c) 2025 Mario Zechner (https://github.com/earendil-works/pi)
+Copyright (c) 2026 pi-rust contributors
+
+The original permission notice is included in LICENSES/MIT.txt. The upstream
+attribution is preserved in LICENSES/NOTICE-upstream.txt. See UPSTREAM.md for
+the source revision and the scope of the import.
