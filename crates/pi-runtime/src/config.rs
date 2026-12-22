@@ -148,6 +148,13 @@ impl Config {
     }
 
     pub(crate) fn bind(self, key: Option<String>) -> Result<Target> {
+        if key.is_none()
+            && self.search.as_ref().is_some_and(|config| {
+                config.mode != crate::search::Mode::Native && config.max_searches != Some(0)
+            })
+        {
+            return Err("independent search needs an explicitly supplied credential".into());
+        }
         if key.is_none() && !self.local {
             return Err("use --rpc-startup-credential for this endpoint".into());
         }

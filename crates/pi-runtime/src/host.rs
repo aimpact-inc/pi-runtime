@@ -417,14 +417,29 @@ async fn serve(args: &[String]) -> Result<()> {
         writer: writer.clone(),
         external,
     });
-    let ready = json!({"type":"ready","protocol":"rpi","profile":"host","version":1,
-        "sessionId":shared.target.config.session_id,"pendingOperations":shared.journal.pending()?,
-        "pendingResume":shared.journal.active_turn()?.is_some(),"queuePaused":shared.journal.paused()?,
-        "externalTools":{"operationId":true,"defaultTimeoutMs":crate::external::DEFAULT_EXTERNAL_TOOL_TIMEOUT_MS,
-            "maxTimeoutMs":crate::external::MAX_EXTERNAL_TOOL_TIMEOUT_MS,"maxAppendSystemPromptBytes":MAX_CLIENT_PROMPT_BYTES},
-        "limits":{"frameBytes":MAX_FRAME_BYTES,"maxConcurrentPrompts":1},
-        "supportedCommands":["ping","get_state","get_messages","prompt","resume_pending","compact","queue_message","resume_queue",
-            "cancel_queued","configure_external_tools","external_tool_response","external_tool_progress","get_pending_operations","resolve_external_tool","get_usage","abort","stop_run","stop"]});
+    let ready = json!({
+        "type": "ready",
+        "protocol": "rpi",
+        "profile": "host",
+        "version": 1,
+        "sessionId": shared.target.config.session_id,
+        "pendingOperations": shared.journal.pending()?,
+        "pendingResume": shared.journal.active_turn()?.is_some(),
+        "queuePaused": shared.journal.paused()?,
+        "externalTools": {
+            "operationId": true,
+            "defaultTimeoutMs": crate::external::DEFAULT_EXTERNAL_TOOL_TIMEOUT_MS,
+            "maxTimeoutMs": crate::external::MAX_EXTERNAL_TOOL_TIMEOUT_MS,
+            "maxAppendSystemPromptBytes": MAX_CLIENT_PROMPT_BYTES
+        },
+        "limits": {"frameBytes": MAX_FRAME_BYTES, "maxConcurrentPrompts": 1},
+        "supportedCommands": [
+            "ping", "get_state", "get_messages", "prompt", "resume_pending", "compact",
+            "queue_message", "resume_queue", "cancel_queued", "configure_external_tools",
+            "external_tool_response", "external_tool_progress", "get_pending_operations",
+            "resolve_external_tool", "get_usage", "abort", "stop_run", "stop"
+        ]
+    });
     write_line(&writer, &ready).await;
     let mut host = Host {
         shared,
@@ -443,35 +458,51 @@ async fn serve(args: &[String]) -> Result<()> {
             }
         }
     });
-    let result=async {
-        loop{
-            tokio::select!{
+    let result = async {
+        loop {
+            tokio::select! {
                 biased;
-                _=failed.cancelled()=>return Err("stdout transport failed".into()),
-                settled=async {match &mut host.active {Some(active)=>(&mut active.job).await,None=>std::future::pending().await}}=>{
-                    host.finish(settled.map_err(|_|"turn task failed")?).await?;
+                _ = failed.cancelled() => return Err("stdout transport failed".into()),
+                settled = async {
+                    match &mut host.active {
+                        Some(active) => (&mut active.job).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    host.finish(settled.map_err(|_| "turn task failed")?).await?;
                 }
-                frame=rx.recv()=>{
-                    let Some(raw)=frame.ok_or("stdin reader stopped")?.map_err(|_|"invalid RPC frame")? else {break;};
-                    let Ok(msg)=serde_json::from_slice::<Value>(&raw) else {
-                        host.answer(&Value::Null,Err("invalid JSON".into())).await;continue;
+                frame = rx.recv() => {
+                    let Some(raw) = frame.ok_or("stdin reader stopped")?
+                        .map_err(|_| "invalid RPC frame")? else { break };
+                    let Ok(msg) = serde_json::from_slice::<Value>(&raw) else {
+                        host.answer(&Value::Null, Err("invalid JSON".into())).await;
+                        continue;
                     };
-                    if host.shared.target.contains_secret(&msg){
-                        host.answer(&Value::Null,Err("credential material rejected".into())).await;
+                    if host.shared.target.contains_secret(&msg) {
+                        host.answer(&Value::Null, Err("credential material rejected".into())).await;
                         continue;
                     }
-                    match msg["type"].as_str(){
-                        Some("stop")=>{host.answer(&msg,Ok(json!({"stopping":true}))).await;break;}
-                        Some("prompt"|"resume_pending"|"resume_queue"|"compact")=>{
-                            if let Err(e)=host.launch(&msg).await{host.answer(&msg,Err(e)).await;}
+                    match msg["type"].as_str() {
+                        Some("stop") => {
+                            host.answer(&msg, Ok(json!({"stopping":true}))).await;
+                            break;
                         }
-                        _=>{let answer=host.command(&msg);host.answer(&msg,answer).await;}
+                        Some("prompt" | "resume_pending" | "resume_queue" | "compact") => {
+                            if let Err(e) = host.launch(&msg).await {
+                                host.answer(&msg, Err(e)).await;
+                            }
+                        }
+                        _ => {
+                            let answer = host.command(&msg);
+                            host.answer(&msg, answer).await;
+                        }
                     }
                 }
             }
         }
         Ok(())
-    }.await;
+    }
+    .await;
     reader.abort();
     if let Some(active) = host.active.take() {
         active.turn.signal.cancel();

@@ -955,3 +955,112 @@ async fn single_writer_and_model_binding_protect_a_reopened_session() {
     let mut p = Peer::spawn(&f, false).await;
     p.stop().await;
 }
+
+#[tokio::test]
+async fn ordinary_answer_is_not_search_evidence_and_explicit_requirement_is_enforced() {
+    for required in [false, true] {
+        let mut f = Fixture::new("openai-responses", "openai").await;
+        f.config["search"] = json!({"provider":"openai","mode":"native","required":required});
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("search for verification").await;
+        let (socket, _, _) = f.request().await;
+        events(socket,vec![json!({"type":"response.completed","response":{"id":"resp_A","status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"A plausible answer https://example.org"}]}]}})]).await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(
+            end["search"],
+            json!({"enabled":true,"executed":false,"sourceCount":0})
+        );
+        assert_eq!(
+            end["outcome"],
+            if required { "failed" } else { "completed" }
+        );
+        assert!(!p.seen.iter().any(|v| v["type"] == "search_started"));
+        p.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn ungranted_or_unsupported_search_rejected_before_contacting_provider() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    let endpoint = format!(
+        "http://{}/v1/tools/search",
+        f.listener.local_addr().unwrap()
+    );
+    for search in [
+        json!({"mode":"native","provider":"openai"}),
+        json!({"mode":"native","provider":"deepseek","required":true}),
+        json!({"mode":"native","provider":"deepseek","maxSearches":1}),
+        json!({"mode":"independent","provider":"deepseek","independentReason":"notSupported","endpoint":endpoint}),
+        json!({"mode":"independent","provider":"deepseek","shareCredential":true,"endpoint":endpoint}),
+        json!({"mode":"independent","provider":"deepseek","shareCredential":true,"independentReason":"notSupported","endpoint":"https://unrelated.invalid/search"}),
+    ] {
+        f.config["search"] = search;
+        let out = timeout(
+            WAIT,
+            Command::new(env!("CARGO_BIN_EXE_pi-runtime"))
+                .args(["--mode", "rpc", "--host-config"])
+                .arg(f.path())
+                .arg("--rpc-startup-credential")
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    assert!(timeout(Duration::from_millis(100), f.listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn independent_search_and_page_read_use_only_explicit_vendor_endpoints() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    let origin = format!("http://{}", f.listener.local_addr().unwrap());
+    f.config["search"] = json!({"provider":"deepseek","mode":"independent","required":true,
+        "independentReason":"notSupported","shareCredential":true,"endpoint":format!("{origin}/v1/tools/search"),
+        "readPages":true,"readEndpoint":format!("{origin}/v1/tools/fetch"),"maxSearches":2});
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("research").await;
+    for (name, args, path, response) in [
+        (
+            "web_search",
+            json!({"query":"evidence"}),
+            "/v1/tools/search",
+            json!({"results":[{"url":"https://example.org/report","title":"listed","snippet":"a summary"}]}),
+        ),
+        (
+            "web_read",
+            json!({"url":"https://example.org/report"}),
+            "/v1/tools/fetch",
+            json!({"url":"https://example.org/report","title":"read","content":"document body"}),
+        ),
+    ] {
+        let (socket, _, body) = f.request().await;
+        if name == "web_search" {
+            assert_eq!(body["tool_choice"]["function"]["name"], "web_search");
+        } else {
+            assert_ne!(body["tool_choice"]["function"]["name"], "web_search");
+        }
+        chat(socket,vec![chunk(json!({"tool_calls":[{"index":0,"type":"function","id":name,"function":{"name":name,"arguments":args.to_string()}}]}),json!("tool_calls"))]).await;
+        let (vendor, headers, submitted) = f.request().await;
+        assert!(headers.starts_with(&format!("POST {path} ")));
+        assert!(headers.contains(KEY));
+        assert_eq!(submitted, args);
+        reply(vendor, 200, &response.to_string()).await;
+    }
+    let (socket, _, body) = f.request().await;
+    assert!(body.to_string().contains("document body"));
+    finish(socket, "source confirmed").await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed");
+    assert_eq!(settled["search"]["executed"], true);
+    assert_eq!(settled["search"]["sourceCount"], 2);
+    assert!(!p.seen.iter().any(|e| e["type"] == "external_tool_request"));
+    let sums = &p.seen.iter().find(|e| e["type"] == "turn_usage").unwrap()["usage"];
+    assert_eq!(sums["searches"]["known"], 1);
+    assert_eq!(sums["pageReads"]["known"], 1);
+    p.stop().await;
+}
