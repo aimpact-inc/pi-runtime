@@ -1556,7 +1556,7 @@ fn finalized_json(result: &AgentToolResult) -> Value {
         .collect();
     let mut expected = json!({"content":content, "details":result.details, "usage":result.usage,
         "addedToolNames":result.added_tool_names, "terminate":result.terminate});
-    if let Some(output) = &result.structured_content {
+    if let Some(output) = result.structured_content.as_deref() {
         expected["structuredContent"] = output.clone();
     }
     expected
@@ -1895,7 +1895,7 @@ async fn reference_large_finalized_unicode_receipt_reads_losslessly_and_dispose_
     native.content.push(rpi_agent::TextContentOrImage::text(
         "界😀\"\\n".repeat(150_000),
     ));
-    native.structured_content = Some(json!({"rows":[1,2,null],"label":"界"}));
+    native.structured_content = Some(json!({"rows":[1,2,null],"label":"界"}).into());
     native.details["large"] = json!("é😀\"\\n".repeat(150_000));
     let encoded = serde_json::to_string(&native).unwrap();
     assert!(encoded.len() > 1024 * 1024);

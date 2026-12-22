@@ -328,8 +328,8 @@ async fn after_tool_call_overrides_usage() {
     }) = end
     {
         assert_eq!(
-            result.structured_content,
-            Some(serde_json::json!({"structured_only":42}))
+            result.structured_content.as_deref(),
+            Some(&serde_json::json!({"structured_only":42}))
         );
         assert!(!*is_error, "tool_execution_end should not be an error");
         assert_eq!(

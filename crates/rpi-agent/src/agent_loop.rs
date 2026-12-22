@@ -1566,7 +1566,7 @@ pub fn recorded_tool_result(
         .collect::<Result<Vec<_>, _>>()?;
     let result = AgentToolResult {
         content,
-        structured_content: recording_result,
+        structured_content: recording_result.map(Arc::new),
         details: result.details,
         usage: None,
         added_tool_names: Vec::new(),
@@ -1766,7 +1766,7 @@ async fn finalize_tool_call(
         };
         if let Some(after_result) = after(ctx, config.signal.clone()).await {
             if after_result.content.is_some() || after_result.structured_content.is_some() {
-                result.structured_content = after_result.structured_content;
+                result.structured_content = after_result.structured_content.map(Arc::new);
             }
             if let Some(c) = after_result.content {
                 result.content = c;

@@ -41,9 +41,9 @@ pub enum QueueMode {
 #[serde(rename_all = "camelCase")]
 pub struct AgentToolResult {
     pub content: Vec<TextContentOrImage>,
-    /// Machine-readable output. Omission and an explicit JSON null are distinct.
+    /// Shared across tool events and hooks. Omission and an explicit JSON null are distinct.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub structured_content: Option<serde_json::Value>,
+    pub structured_content: Option<Arc<serde_json::Value>>,
     pub details: serde_json::Value,
     pub usage: Option<Usage>,
     pub added_tool_names: Vec<String>,
@@ -350,7 +350,7 @@ mod result_codec_tests {
                 data: "AAEC+/==".into(),
                 mime_type: "image/png".into(),
             })],
-            structured_content: Some(serde_json::Value::Null),
+            structured_content: Some(Arc::new(serde_json::Value::Null)),
             details: details.clone(),
             usage: Some(usage),
             added_tool_names: vec!["read".into(), "read".into(), "写".into()],

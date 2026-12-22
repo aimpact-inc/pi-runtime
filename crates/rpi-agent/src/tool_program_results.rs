@@ -45,7 +45,7 @@ impl ToolProgram {
                 n.checked_add(
                     native
                         .structured_content
-                        .as_ref()
+                        .as_deref()
                         .map_or(Some(0), value_overhead)?,
                 )
             })
