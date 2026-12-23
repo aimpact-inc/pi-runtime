@@ -98,6 +98,27 @@ impl Activity {
 }
 
 impl Route {
+    pub fn model(
+        config: &Config,
+        protocol_provider: Option<Vendor>,
+        max_searches: Option<u32>,
+    ) -> Self {
+        let gateway = (config.access() == Access::Gateway).then(|| config.provider.clone());
+        Self {
+            route: if gateway.is_some() {
+                Mode::Gateway
+            } else {
+                Mode::Native
+            },
+            transport: Transport::Model,
+            gateway,
+            protocol_provider,
+            reason: None,
+            max_searches,
+            max_calls: None,
+        }
+    }
+
     pub fn direct_executor(&self) -> Option<String> {
         self.protocol_provider
             .filter(|_| self.gateway.is_none())
@@ -247,16 +268,11 @@ impl SearchConfig {
 
     pub fn route(&self, config: &Config) -> Route {
         let (route, transport, gateway) = match self.mode {
-            Mode::Native if config.access() == Access::Gateway => (
-                Mode::Gateway,
-                Transport::Model,
-                Some(config.provider.clone()),
-            ),
+            Mode::Native => return Route::model(config, self.provider, self.max_searches),
             Mode::Gateway => (Mode::Gateway, Transport::Mcp, Some("magpie".into())),
             Mode::Host => (Mode::Host, Transport::Rpc, None),
             Mode::CodingPlan => (Mode::CodingPlan, Transport::Mcp, None),
             Mode::Independent => (Mode::Independent, Transport::Http, None),
-            Mode::Native => (Mode::Native, Transport::Model, None),
             Mode::Auto => unreachable!("policy resolved before binding"),
         };
         Route {

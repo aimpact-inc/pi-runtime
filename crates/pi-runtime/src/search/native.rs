@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, HashSet};
 /// Keeps opaque wire material separate from the UI projection. In particular,
 /// streaming search progress is not the signed history required on the next turn.
 pub(crate) struct Collector {
-    vendor: Vendor,
     pub route: Route,
     api: Api,
     grounding: google::Grounding,
@@ -33,9 +32,8 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    pub fn new(vendor: Vendor, api: Api, turn: &str, attempt: &str, route: Route) -> Self {
+    pub fn new(api: Api, turn: &str, attempt: &str, route: Route) -> Self {
         Self {
-            vendor,
             route,
             api,
             grounding: google::Grounding::default(),
@@ -100,22 +98,22 @@ impl Collector {
         }
         let sources = items
             .iter()
-            .map(|item| self.source(id, self.queries.get(id), item))
+            .filter_map(|item| self.source(id, self.queries.get(id), item))
             .collect::<Vec<_>>();
         self.event("search_sources", id, json!({"sources":sources}));
         self.event("search_completed", id, json!({"count":sources.len()}));
         self.sources.extend(sources);
     }
 
-    fn source(&self, id: &str, terms: Option<&SearchTerms>, item: &Value) -> Source {
-        Source::from_item(
-            self.vendor,
+    fn source(&self, id: &str, terms: Option<&SearchTerms>, item: &Value) -> Option<Source> {
+        Some(Source::from_item(
+            self.route.protocol_provider?,
             self.route.route,
             &self.attempt,
             id,
             terms,
             item,
-        )
+        ))
     }
 
     fn action(&mut self, item: &Value, terminal: bool) {
@@ -184,13 +182,13 @@ impl Collector {
             }
         }
         if kind == "response.completed" {
-            if self.vendor == Vendor::Xai {
+            if self.route.protocol_provider == Some(Vendor::Xai) {
                 if let Some(urls) = v["response"]["citations"].as_array() {
                     // xAI's response-wide list is not tied to any one search call.
                     let sources = urls
                         .iter()
                         .filter_map(Value::as_str)
-                        .map(|url| self.source(&self.attempt, None, &json!({"url":url})))
+                        .filter_map(|url| self.source(&self.attempt, None, &json!({"url":url})))
                         .filter(|s| s.url.is_some())
                         .collect::<Vec<_>>();
                     if !sources.is_empty() {
@@ -205,13 +203,17 @@ impl Collector {
                 }
             }
             if let Some(items) = v["response"]["output"].as_array() {
-                if matches!(self.vendor, Vendor::Deepseek | Vendor::Xai)
-                    && items.iter().any(|i| i["type"] == "web_search_call")
+                if matches!(
+                    self.route.protocol_provider,
+                    Some(Vendor::Deepseek | Vendor::Xai)
+                ) && items.iter().any(|i| i["type"] == "web_search_call")
                 {
                     self.replay = v["response"]["output"].clone();
                 }
                 for (index, item) in items.iter().enumerate() {
-                    if self.vendor == Vendor::Perplexity && item["type"] == "search_results" {
+                    if self.route.protocol_provider == Some(Vendor::Perplexity)
+                        && item["type"] == "search_results"
+                    {
                         self.perplexity_results(item, index);
                     }
                     if item["type"] == "web_search_call" {
@@ -407,7 +409,9 @@ impl Collector {
         match self.api {
             Api::OpenaiResponses => self.responses(kind, v),
             Api::AnthropicMessages => self.anthropic(kind, v),
-            Api::OpenaiCompletions if self.vendor == Vendor::Deepseek => self.deepseek(v),
+            Api::OpenaiCompletions if self.route.protocol_provider == Some(Vendor::Deepseek) => {
+                self.deepseek(v)
+            }
             Api::OpenaiCompletions => self.compatible(v),
             Api::GoogleGenerativeAi => self.google(v),
             _ => self.failed = true,
@@ -436,7 +440,7 @@ impl Collector {
             return Err("provider search failed or returned an invalid result".into());
         }
         if let Some(message) = reply.filter(|_| {
-            self.vendor == Vendor::Deepseek
+            self.route.protocol_provider == Some(Vendor::Deepseek)
                 && self.api == Api::OpenaiCompletions
                 && !self.started.is_empty()
         }) {

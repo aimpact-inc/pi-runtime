@@ -2908,9 +2908,22 @@ async fn rejected_coding_plan_handshake_does_not_report_a_search() {
 
 #[tokio::test]
 async fn disabled_provider_search_cannot_hide_reported_usage_or_allow_a_write() {
-    for reported in [true, false] {
+    for (reported, search) in [
+        (
+            true,
+            json!({"mode":"native","provider":"openai","maxSearches":0}),
+        ),
+        (
+            false,
+            json!({"mode":"native","provider":"openai","maxSearches":0}),
+        ),
+        (
+            false,
+            json!({"mode":"auto","fallback":{"type":"host"},"independentReason":"incompatibleWithHostTools","maxSearches":0}),
+        ),
+    ] {
         let mut f = Fixture::new("openai-responses", "openai").await;
-        f.config["search"] = json!({"mode":"native","provider":"openai","maxSearches":0});
+        f.config["search"] = search;
         let mut p = Peer::spawn(&f, false).await;
         p.register().await;
         p.prompt("offline").await;
@@ -2983,5 +2996,73 @@ async fn completed_search_is_readable_when_process_stops_at_the_receipt() {
     let record = &saved["messages"][2]["details"]["search"];
     assert_eq!(record["attemptId"], done["attemptId"]);
     assert_eq!(record["sources"][0]["url"], "https://example.org/saved");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn incomplete_host_receipt_preserves_the_count_without_confirming_execution() {
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"host"},"maxSearches":1});
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("research").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let req = p.wait("external_tool_request").await;
+    p.ok(
+        json!({"type":"external_tool_response","requestId":req["requestId"],"result":{
+        "content":[],"structuredContent":{"searches":1,"sources":[]}}}),
+    )
+    .await;
+    p.wait("search_failed").await;
+    let (socket, _, _) = f.request().await;
+    finish(socket, "unavailable").await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["search"]["executed"], false);
+    let u = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    assert_eq!(
+        u["usage"]["searchActivity"][0]["search"]["reportedSearches"],
+        1
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn exhausted_native_grant_rejects_a_second_search_on_a_tool_continuation() {
+    let mut f = Fixture::new("openai-responses", "openai").await;
+    f.config["search"] = json!({"mode":"native","provider":"openai","maxSearches":1});
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("research").await;
+    for n in 1..=2 {
+        let (socket, _, body) = f.request().await;
+        let offers_search = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "web_search");
+        assert_eq!(offers_search, n == 1);
+        let search = json!({"type":"web_search_call","id":format!("ws_{n}"),"status":"completed","action":{"type":"search","query":"angular","sources":[]}});
+        let call = json!({"id":format!("f_{n}"),"type":"function_call","name":"apply","call_id":format!("a_{n}"),"status":"completed","arguments":"{\"n\":7}"});
+        events(socket,vec![json!({"type":"response.completed","response":{"id":format!("r_{n}"),"status":"completed","output":[search,call]}})]).await;
+        if n == 1 {
+            let req = p.wait("external_tool_request").await;
+            p.ok(json!({"type":"external_tool_response","requestId":req["requestId"],"result":{"content":[]}})).await;
+        }
+    }
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed");
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|e| e["type"] == "external_tool_request")
+            .count(),
+        1
+    );
+    let usage = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    assert_eq!(usage["usage"]["searches"]["known"], 2);
     p.stop().await;
 }

@@ -417,7 +417,7 @@ impl Host {
         let mut search = turn.search_state()?;
         // Provider-reported execution survives even when an over-limit
         // response cannot be committed as assistant history.
-        if totals.searches.known > 0 {
+        if totals.execution_reported {
             search["executed"] = json!(true);
         }
         write_line(

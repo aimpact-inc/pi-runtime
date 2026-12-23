@@ -143,6 +143,8 @@ pub(crate) struct Totals {
     pub search_activity: Vec<SearchUsage>,
     #[serde(skip)]
     pub budget_used: u64,
+    #[serde(skip)]
+    pub execution_reported: bool,
 }
 
 impl Totals {
@@ -166,6 +168,10 @@ impl Totals {
         if kind == "web_search" {
             self.search_dispatches += 1;
         }
+        // Keep a rejected host's count for budgeting without treating an
+        // unidentified executor as proof that a search happened.
+        self.execution_reported |= u.searches.is_some_and(|n| n > 0)
+            && (kind != "web_search" || u.search.as_ref().is_some_and(|s| s.executor.is_some()));
         let observed = u
             .search
             .as_ref()

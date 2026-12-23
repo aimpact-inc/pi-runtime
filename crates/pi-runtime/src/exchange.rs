@@ -4,7 +4,7 @@
 use crate::{
     host::Turn,
     journal::Record,
-    search::{Collector, Mode, Vendor},
+    search::{Collector, Mode, Route, Vendor},
     usage::Counts,
     writer::write_line,
     Result,
@@ -136,17 +136,20 @@ impl Exchange {
             shared
                 .journal
                 .start_request(&turn.id, kind, shared.target.config.token_limit)?;
-        let collector = native
-            .map(|s| -> Result<_> {
-                Ok(Collector::new(
-                    s.vendor()?,
-                    shared.target.model.api.clone(),
-                    &turn.id,
-                    &attempt,
-                    s.route(&shared.target.config),
-                ))
-            })
-            .transpose()?;
+        let collector = search.map(|policy| {
+            let config = &shared.target.config;
+            let route = if native.is_some() {
+                policy.route(config)
+            } else {
+                // A client-side grant never authorizes a second search on
+                // the model connection. Monitor its protocol independently.
+                let vendor = crate::catalog::preset(&config.provider, config.plan.as_deref())
+                    .and_then(|p| p.route(Some(&config.api)).ok())
+                    .and_then(|r| r.native_search);
+                Route::model(config, vendor, Some(0))
+            };
+            Collector::new(shared.target.model.api.clone(), &turn.id, &attempt, route)
+        });
         let history = records
             .iter()
             .filter(|r| r.message.is_assistant())
@@ -198,8 +201,12 @@ impl Exchange {
         }
     }
 
+    fn offers_model_search(&self) -> bool {
+        matches!(self.kind, "native_search" | "gateway_search")
+    }
+
     pub(crate) fn drain_events(&self) -> Vec<Value> {
-        if self.remaining == Some(0) {
+        if !self.offers_model_search() {
             return Vec::new();
         }
         let Ok(mut state) = self.state.lock() else {
@@ -227,7 +234,8 @@ impl Exchange {
         let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
         let mut search_events = Vec::new();
         if let Some(search) = state.search.as_mut() {
-            paused = search.paused;
+            let offered = self.offers_model_search();
+            paused = offered && search.paused;
             let result = search.close(reply);
             let reported = state.counts.searches;
             let mut activity = search.route.activity(search.searches, reported);
@@ -249,7 +257,6 @@ impl Exchange {
                     .await;
                 }
             }
-            let offered = self.remaining != Some(0);
             if success
                 && result.is_ok()
                 && (offered || search.searches > 0)
@@ -262,8 +269,8 @@ impl Exchange {
             if offered || search.searches > 0 || reported.is_some_and(|n| n > 0) {
                 state.counts.search = Some(activity);
             }
-            let over_limit = self
-                .remaining
+            let allowance = if offered { self.remaining } else { Some(0) };
+            let over_limit = allowance
                 .is_some_and(|limit| reported.unwrap_or(0).max(search.searches) > u64::from(limit));
             if success && result.is_ok() && search.searches > 0 {
                 self.turn.searched.store(true, Ordering::Release);
@@ -353,7 +360,7 @@ impl Exchange {
             }
         }
         if let Some(search) = self.turn.search() {
-            if matches!(self.kind, "native_search" | "gateway_search") {
+            if self.offers_model_search() {
                 search.add_native(api, body, self.remaining, self.force)?;
             } else if self.force && self.remaining != Some(0) {
                 match api {
@@ -459,6 +466,10 @@ impl ProviderExchange for Exchange {
                 }
             }
         }
+        let vendor = state
+            .search
+            .as_ref()
+            .and_then(|s| s.route.protocol_provider);
         for raw in [
             v.get("usageMetadata"),
             v.get("usage"),
@@ -468,9 +479,7 @@ impl ProviderExchange for Exchange {
         .into_iter()
         .flatten()
         {
-            state
-                .counts
-                .observe(api, raw, self.turn.search().and_then(|s| s.provider));
+            state.counts.observe(api, raw, vendor);
         }
         if let Some(n) = v
             .pointer("/response/tool_usage/web_search/num_requests")
