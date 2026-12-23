@@ -50,6 +50,10 @@ pub(crate) struct Record {
 
 pub(crate) struct Journal {
     db: Mutex<Connection>,
+    /// The last message written before the session changed its model. Provider
+    /// data up to here belongs to another endpoint. Zero without a change.
+    pub carried_through: i64,
+    pub model_changed: bool,
     _lock: File,
 }
 
@@ -59,6 +63,7 @@ PRAGMA synchronous = EXTRA;
 PRAGMA trusted_schema = OFF;
 PRAGMA temp_store = MEMORY;
 CREATE TABLE IF NOT EXISTS binding (id INTEGER PRIMARY KEY CHECK(id = 1), identity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS carried (id INTEGER PRIMARY KEY CHECK(id = 1), through INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY, body TEXT NOT NULL, metadata TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
 );
@@ -105,8 +110,34 @@ fn db_error(_: rusqlite::Error) -> String {
     "session transaction failed; operation state not confirmed".into()
 }
 
+/// Continue the conversation on another endpoint. The messages stay as they
+/// are. Only the place where the previous endpoint ends is recorded.
+fn rebind(db: &mut Connection, binding: &str) -> Result<()> {
+    let tx = db.transaction().map_err(db_error)?;
+    if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
+        return Err("cannot change the model while tool operations are pending; reopen with the previous model and resolve them".into());
+    }
+    let unfinished: bool =
+        tx.query_row("SELECT turn IS NOT NULL FROM turn_state", [], |r| r.get(0))?;
+    if unfinished {
+        return Err("cannot change the model during an unfinished turn; reopen with the previous model and resume it".into());
+    }
+    tx.execute("UPDATE binding SET identity=? WHERE id=1", [binding])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO carried SELECT 1, COALESCE(MAX(seq),0) FROM messages",
+        [],
+    )?;
+    tx.commit().map_err(db_error)?;
+    Ok(())
+}
+
 impl Journal {
-    pub(crate) fn open(dir: &Path, session: &str, binding: &str) -> Result<Self> {
+    pub(crate) fn open(
+        dir: &Path,
+        session: &str,
+        binding: &str,
+        allow_change: bool,
+    ) -> Result<Self> {
         if !dir.is_absolute()
             || session.is_empty()
             || session.len() > 128
@@ -144,7 +175,7 @@ impl Journal {
                 .open(&path)
                 .map_err(|_| "cannot create session")?;
         }
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
@@ -155,9 +186,18 @@ impl Journal {
         let prior: String = db
             .query_row("SELECT identity FROM binding WHERE id=1", [], |r| r.get(0))
             .map_err(db_error)?;
-        if prior != binding {
-            return Err("session belongs to a different host or model endpoint".into());
+        let model_changed = prior != binding;
+        if model_changed {
+            if !allow_change {
+                return Err("session belongs to a different host or model endpoint; set allowModelChange to continue it here".into());
+            }
+            rebind(&mut db, binding)?;
         }
+        let carried_through = db
+            .query_row("SELECT through FROM carried WHERE id=1", [], |r| r.get(0))
+            .optional()
+            .map_err(db_error)?
+            .unwrap_or(0);
         // Sessions from before this column keep NULL for their saved calls.
         let recorded = db
             .prepare("SELECT 1 FROM pragma_table_info('operations') WHERE name='offered'")
@@ -169,6 +209,8 @@ impl Journal {
         }
         Ok(Self {
             db: Mutex::new(db),
+            carried_through,
+            model_changed,
             _lock: lock,
         })
     }

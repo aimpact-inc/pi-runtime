@@ -27,6 +27,7 @@ use std::{
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+mod carry;
 mod drive;
 mod model;
 mod recovery;
@@ -545,6 +546,7 @@ async fn serve(args: &[String]) -> Result<()> {
         &target.config.session_dir,
         &target.config.session_id,
         &binding,
+        target.config.allow_model_change,
     )?;
     let (writer, task, failed) = start_rpc_writer_with_secret(
         std::io::stdout(),
@@ -569,6 +571,7 @@ async fn serve(args: &[String]) -> Result<()> {
         "sessionId": shared.target.config.session_id,
         "route":{"access":shared.target.config.access(),"provider":shared.target.config.provider,"plan":shared.target.config.plan,"api":shared.target.config.api,
             "model":shared.target.config.model,"contextWindow":shared.target.config.context_window,"maxTokens":shared.target.config.max_tokens},
+        "modelChanged": shared.journal.model_changed,
         "searchRoute": shared.target.config.search.as_ref().map(|s| s.route(&shared.target.config)),
         "pendingOperations": shared.journal.pending()?,
         "pendingResume": shared.journal.active_turn()?.is_some(),

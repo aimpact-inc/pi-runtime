@@ -14,7 +14,7 @@ use rpi_ai::{
     AssistantMessageEventStreamProducer as Producer, CacheRetention, Context, ErrorReason,
     SimpleStreamOptions, StopReason, UserMessage,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -81,7 +81,7 @@ fn segment(records: &[Record]) -> Result<(usize, usize)> {
     while i < records.len() {
         let start = i;
         i += 1;
-        while i < records.len() && matches!(records[i].message, AgentMessage::ToolResult(_)) {
+        while i < records.len() && is_result(&records[i]) {
             i += 1;
         }
         let keep = start == newest
@@ -108,6 +108,91 @@ fn segment(records: &[Record]) -> Result<(usize, usize)> {
     best.ok_or_else(|| {
         "no complete history segment can be compacted without losing required context".into()
     })
+}
+
+fn is_result(record: &Record) -> bool {
+    matches!(record.message, AgentMessage::ToolResult(_))
+}
+
+fn shorten(value: &mut Value, limit: usize) {
+    match value {
+        Value::String(s) if s.len() > 2 * limit => {
+            let split = |mut at: usize| {
+                while !s.is_char_boundary(at) {
+                    at -= 1;
+                }
+                at
+            };
+            let (head, tail) = (split(limit), split(s.len() - limit));
+            *s = format!(
+                "{}\n[{} bytes omitted]\n{}",
+                &s[..head],
+                tail - head,
+                &s[tail..]
+            );
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| shorten(v, limit)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| shorten(v, limit)),
+        _ => {}
+    }
+}
+
+/// The text to summarize, and where it ends. A segment larger than the model's
+/// input window, as after a change to a smaller model, is summarized in parts.
+/// A single group that does not fit loses the middle of its long strings.
+fn excerpt(records: &[Record], begin: usize, end: usize, window: u64) -> (usize, String) {
+    let mut history: Vec<Value> = records[begin..end]
+        .iter()
+        .map(|record| {
+            let mut data = super::drive::project_record(record);
+            if let Some(obj) = data.as_object_mut() {
+                for field in [
+                    "details",
+                    "usage",
+                    "responseId",
+                    "responseModel",
+                    "timestamp",
+                ] {
+                    obj.remove(field);
+                }
+            }
+            data
+        })
+        .collect();
+    let whole = json!(history).to_string();
+    if estimate_tokens(&whole) <= window {
+        return (end, whole);
+    }
+    // The estimate is rough. Leave room for denser text and the instructions.
+    let budget = window / 4 * 3;
+    let mut used = 0;
+    let mut cut = begin;
+    // An earlier summary alone cannot get shorter. Take the next group with it.
+    let least = begin + usize::from(records[begin].metadata["summary"] == true);
+    let mut i = begin;
+    while i < end {
+        let start = i;
+        i += 1;
+        while i < end && is_result(&records[i]) {
+            i += 1;
+        }
+        used += estimate_tokens(&json!(history[start - begin..i - begin]).to_string());
+        if used > budget && cut > least {
+            break;
+        }
+        cut = i;
+    }
+    history.truncate(cut - begin);
+    let mut text = json!(history).to_string();
+    let mut limit = 32_768;
+    while estimate_tokens(&text) > budget && limit > 32 {
+        for data in &mut history {
+            shorten(data, limit);
+        }
+        text = json!(history).to_string();
+        limit /= 2;
+    }
+    (cut, text)
 }
 
 impl Turn {
@@ -193,8 +278,9 @@ impl Turn {
         if !s.journal.pending()?.is_empty() {
             return Err("cannot compact pending operations".into());
         }
-        let records = s.journal.history()?;
+        let records = super::carry::visible(s, s.journal.history()?);
         let (begin, end) = segment(&records)?;
+        let (end, history) = excerpt(&records, begin, end, s.target.input_window());
         // Summaries receive only model-visible text and the association between
         // tool calls and committed results. Never send host-private result details.
         let mut receipts = Vec::new();
@@ -203,22 +289,9 @@ impl Turn {
         let mut searches = 0u64;
         let mut page_reads = 0u64;
         let mut uniform_turn = records[begin].metadata["turnId"].as_str();
-        let mut history = Vec::new();
         for record in &records[begin..end] {
             if record.metadata["turnId"].as_str() != uniform_turn {
                 uniform_turn = None;
-            }
-            let mut data = super::drive::project_record(record);
-            if let Some(obj) = data.as_object_mut() {
-                for field in [
-                    "details",
-                    "usage",
-                    "responseId",
-                    "responseModel",
-                    "timestamp",
-                ] {
-                    obj.remove(field);
-                }
             }
             if let AgentMessage::ToolResult(tool) = &record.message {
                 receipts.push(json!({"operationId":record.metadata["operationId"],
@@ -237,9 +310,7 @@ impl Turn {
                     citations.extend_from_slice(items);
                 }
             }
-            history.push(data);
         }
-        let history = serde_json::to_string(&history)?;
         let mut context = Context::new(vec![rpi_ai::Message::User(UserMessage::new(
             history,
             now_ms(),
@@ -347,7 +418,7 @@ impl Turn {
             let records = if summary {
                 Vec::new()
             } else {
-                shared.journal.history()?
+                super::carry::visible(shared, shared.journal.history()?)
             };
             if !summary {
                 if !shared.journal.pending()?.is_empty() {
@@ -356,18 +427,16 @@ impl Turn {
                 let prompt_tokens = ctx.system_prompt.as_deref().map_or(0, estimate_tokens);
                 let extra =
                     prompt_tokens + serde_json::to_vec(&ctx.tools)?.len().div_ceil(4) as u64;
-                let allowed = config.context_window - config.max_tokens;
+                let allowed = shared.target.input_window();
                 let threshold = config.compact_at.unwrap_or(allowed).min(allowed);
                 let tokens = size(&records) + extra;
-                if !compacted && tokens >= threshold {
+                // A history from a larger model can take several summaries.
+                // Each one shortens it, or fails and ends the turn.
+                if tokens > allowed || (!compacted && tokens >= threshold) {
                     self.compact_for_request((tokens > allowed).then(|| Fault::Overflow.into()))
                         .await?;
                     compacted = true;
                     continue;
-                }
-                if tokens > allowed {
-                    self.blame(Fault::Overflow.into());
-                    return Err("required context exceeds model input window".into());
                 }
                 ctx.messages =
                     default_convert_to_llm(records.iter().map(|r| r.message.clone()).collect());

@@ -48,6 +48,8 @@ pub fn read_credential() -> Option<String> {
 pub(crate) struct Config {
     pub session_dir: PathBuf,
     pub session_id: String,
+    #[serde(default)]
+    pub allow_model_change: bool,
     pub provider: String,
     pub plan: Option<String>,
     pub api: Api,
@@ -433,6 +435,11 @@ pub(crate) fn includes_secret(value: &serde_json::Value, secret: &str) -> bool {
 }
 
 impl Target {
+    /// What remains for the input beside the largest reply.
+    pub(crate) fn input_window(&self) -> u64 {
+        self.config.context_window - self.config.max_tokens
+    }
+
     pub(crate) fn contains_secret(&self, value: &serde_json::Value) -> bool {
         self.key
             .as_ref()
