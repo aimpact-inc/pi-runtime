@@ -7,7 +7,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -58,8 +58,66 @@ fn invalid(message: impl Into<String>) -> AgentError {
     AgentError::Validation(message.into())
 }
 
+const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
+fn is_draft_2020_12(schema: &Value) -> bool {
+    schema
+        .get("$schema")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.strip_suffix('#').unwrap_or(s) == DRAFT_2020_12)
+}
+
+/// Refuses keywords that the validator would skip or misread for this dialect.
+fn check_keywords(root: &Value, schemas: &[&Value]) -> Result<(), AgentError> {
+    if root.get("$schema").is_none() {
+        // Read as Draft 7 by our choice, not the author's: say what gets lost.
+        for key in [
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "minContains",
+            "maxContains",
+        ] {
+            if schemas.iter().any(|schema| schema.get(key).is_some()) {
+                return Err(invalid(format!(
+                    "{key} needs a schema that declares $schema {DRAFT_2020_12}"
+                )));
+            }
+        }
+    }
+    if !is_draft_2020_12(root) {
+        return Ok(());
+    }
+    // jsonschema 0.18 skips $dynamicRef, so its own meta-schema check stops at
+    // the root. Checking every node separately restores the full depth.
+    static META: OnceLock<Result<JSONSchema, String>> = OnceLock::new();
+    let meta = META
+        .get_or_init(|| {
+            JSONSchema::options()
+                .should_validate_formats(true)
+                .compile(&serde_json::json!({"$schema": DRAFT_2020_12, "$ref": DRAFT_2020_12}))
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| invalid(format!("JSON Schema 2020-12 is unavailable: {e}")))?;
+    for schema in schemas {
+        if schema.get("unevaluatedItems").is_some() {
+            return Err(invalid("unevaluatedItems is not supported"));
+        }
+        if schema.get("items").is_some_and(Value::is_array) {
+            return Err(invalid(
+                "a 2020-12 schema uses prefixItems, not an items array",
+            ));
+        }
+        if let Err(mut errors) = meta.validate(schema) {
+            let detail = errors.next().map(|e| e.to_string()).unwrap_or_default();
+            return Err(invalid(format!("invalid external tool schema: {detail}")));
+        }
+    }
+    Ok(())
+}
+
 // Only root-local JSON Pointers are supported. Keep the default draft aligned
-// with JSONSchema::compile (Draft 7); newer dialects can add reference semantics
+// with JSONSchema::compile (Draft 7); other dialects can add reference semantics
 // that this guard does not understand. All accepted meta-schemas are built in.
 fn check_refs(root: &Value) -> Result<(), AgentError> {
     const MAX_NODES: usize = 4096;
@@ -83,10 +141,17 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                         "http://json-schema.org/draft-04/schema"
                             | "http://json-schema.org/draft-06/schema"
                             | "http://json-schema.org/draft-07/schema"
+                            | DRAFT_2020_12
                     )
                 }) {
                     return Err(invalid(
                         "external tool schema uses an unsupported $schema dialect",
+                    ));
+                }
+                // The validator applies a nested dialect only behind a $ref.
+                if is_draft_2020_12(schema) != is_draft_2020_12(root) {
+                    return Err(invalid(
+                        "external tool schemas cannot mix 2020-12 with another $schema dialect",
                     ));
                 }
             }
@@ -293,7 +358,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
             *next += 1;
         }
     }
-    Ok(())
+    check_keywords(root, &schemas)
 }
 
 fn compile(definition: &ExternalToolDefinition) -> Result<JSONSchema, AgentError> {
@@ -358,7 +423,13 @@ pub fn validate_external_tool_definitions(
                 definition.name
             )));
         }
-        compile(definition)?;
+        // A batch fails as a whole, so the caller must learn which tool to drop.
+        compile(definition).map_err(|error| match error {
+            AgentError::Validation(message) => {
+                invalid(format!("external tool {:?}: {message}", definition.name))
+            }
+            other => other,
+        })?;
     }
     Ok(())
 }

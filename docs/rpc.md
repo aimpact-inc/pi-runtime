@@ -43,6 +43,20 @@ Use a fresh session for a different model, protocol, provider, plan or endpoint.
 {"id":"start","type":"prompt","message":"Save the approved change."}
 ```
 
+### Input schemas
+
+Arguments are validated by the dialect that the root `$schema` of `inputSchema` names: `https://json-schema.org/draft/2020-12/schema`, or `http://json-schema.org/draft-07/schema`, `draft-06` or `draft-04`. A schema without `$schema` is read as Draft 7. MCP defaults to 2020-12, so a host that forwards an MCP schema without `$schema` adds the 2020-12 URI itself.
+
+Registration refuses what the validator cannot check, instead of ignoring it:
+
+- Any other dialect, and a nested `$schema` that switches between 2020-12 and an older draft.
+- References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
+- `unevaluatedItems`. In a schema without `$schema` also `unevaluatedProperties`, `minContains` and `maxContains`, which Draft 7 does not know.
+
+`format` is an annotation in 2020-12 and is checked in the older drafts. `prefixItems`, `dependentRequired` and `dependentSchemas` apply in every dialect.
+
+When a definition or its schema is refused, no tool of the batch is registered and the error names the first refused tool, for example `external tool "save": ...`.
+
 `external_tool_request` carries `requestId`, `operationId`, `toolCallId`, `toolName`, `arguments` and `argumentsSha256`. The transport request ID expires with its waiter. The model's tool call ID may repeat. The runtime reserves its own operation ID before execution. The digest covers the JSON argument value with object keys sorted recursively. Store both runtime fields verbatim.
 
 ```json

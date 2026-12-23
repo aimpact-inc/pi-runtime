@@ -111,6 +111,19 @@ fn array_item_coercion() {
 }
 
 #[test]
+fn items_do_not_coerce_prefix_entries() {
+    let schema = json!({"type":"object","properties":{"row":{"type":"array",
+        "prefixItems":[{"type":"string"},{"type":"object","properties":{"note":{"type":"string"}}}],
+        "items":{"type":"integer"}}}});
+    let v = validate_tool_arguments(
+        &tool("t", schema),
+        &call("t", json!({"row":["1",{"note":null},"2"]})),
+    )
+    .unwrap();
+    assert_eq!(v, json!({"row":["1",{},2]}));
+}
+
+#[test]
 fn nested_object_array() {
     let v = coerce_with_json_schema(
         json!({"items":[{"n":"1"},{"n":"2"}]}),

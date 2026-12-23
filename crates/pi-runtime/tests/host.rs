@@ -864,6 +864,58 @@ async fn declared_not_executed_reissues_only_after_authorization_with_the_same_i
 }
 
 #[tokio::test]
+async fn tools_follow_their_declared_dialect_and_a_refused_batch_names_the_tool() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    let dialect = "https://json-schema.org/draft/2020-12/schema";
+    let plain = json!({"name":"plain","description":"d","inputSchema":{"type":"object"}});
+    let row = json!({"name":"row","description":"d","inputSchema":{"$schema":dialect,"type":"object",
+        "properties":{"row":{"type":"array","prefixItems":[{"type":"integer"}],"items":false}}}});
+    let mut cyclic = row.clone();
+    cyclic["inputSchema"]["properties"]["row"] = json!({"$ref":"#"});
+    let mut unknown_field = row.clone();
+    unknown_field["annotations"] = json!({});
+    for refused in [cyclic, unknown_field] {
+        let reply = p
+            .command(json!({"type":"configure_external_tools","tools":[plain,refused]}))
+            .await;
+        assert_eq!(reply["success"], false);
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains("external tool \"row\""), "{error}");
+    }
+    let tools = p
+        .ok(json!({"type":"configure_external_tools","tools":[plain,row]}))
+        .await;
+    assert_eq!(tools["tools"], json!(["plain", "row"]));
+
+    p.prompt("go").await;
+    for (name, arguments, accepted) in [
+        ("row", r#"{"row":["one"]}"#, false),
+        ("row", r#"{"row":[1]}"#, true),
+        ("plain", "{}", true),
+    ] {
+        let (socket, _, _) = f.request().await;
+        let call = json!({"role":"assistant","tool_calls":[{"index":0,"type":"function",
+            "id":format!("call-{name}-{accepted}"),"function":{"name":name,"arguments":arguments}}]});
+        chat(socket, vec![chunk(call, json!("tool_calls"))]).await;
+        if accepted {
+            let request = p.wait("external_tool_request").await;
+            assert_eq!(request["toolName"], name);
+            assert_eq!(request["arguments"].to_string(), arguments);
+            p.ok(
+                json!({"type":"external_tool_response","requestId":request["requestId"],
+                "result":{"content":[{"type":"text","text":"done"}]}}),
+            )
+            .await;
+        }
+    }
+    let (socket, _, _) = f.request().await;
+    finish(socket, "settled").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn timed_out_write_pauses_until_confirmed_and_rejects_late_reply() {
     let f = Fixture::new("openai-completions", "local").await;
     let mut p = Peer::spawn(&f, false).await;

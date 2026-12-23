@@ -194,23 +194,24 @@ fn apply_schema_array_coercion(value: &mut Vec<Value>, schema: &Value) {
     let Some(sobj) = schema.as_object() else {
         return;
     };
-    match sobj.get("items") {
-        Some(Value::Array(items)) => {
-            for (i, item_schema) in items.iter().enumerate() {
-                if i >= value.len() {
-                    continue;
-                }
-                let coerced = coerce_with_json_schema(value[i].clone(), item_schema);
-                value[i] = coerced;
-            }
+    for (index, entry) in value.iter_mut().enumerate() {
+        if let Some(item_schema) = array_entry_schema(sobj, index) {
+            *entry = coerce_with_json_schema(entry.clone(), item_schema);
         }
-        Some(items) if items.is_object() => {
-            for entry in value.iter_mut() {
-                let coerced = coerce_with_json_schema(entry.clone(), items);
-                *entry = coerced;
-            }
+    }
+}
+
+/// The schema of one array entry. After `prefixItems`, `items` covers only the
+/// entries behind the prefix.
+fn array_entry_schema(schema: &Map<String, Value>, index: usize) -> Option<&Value> {
+    if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+        if index < prefix.len() {
+            return prefix.get(index);
         }
-        _ => {}
+    }
+    match schema.get("items")? {
+        Value::Array(items) => items.get(index),
+        items => Some(items),
     }
 }
 
@@ -299,21 +300,13 @@ pub fn coerce_with_json_schema(value: Value, schema: &Value) -> Value {
 fn normalize_optional_nulls(value: &mut Value, schema: &Value) {
     match value {
         Value::Array(arr) => {
-            let items = schema.as_object().and_then(|o| o.get("items"));
-            match items {
-                Some(Value::Array(items)) => {
-                    for (i, item_schema) in items.iter().enumerate() {
-                        if i < arr.len() {
-                            normalize_optional_nulls(&mut arr[i], item_schema);
-                        }
-                    }
+            let Some(sobj) = schema.as_object() else {
+                return;
+            };
+            for (index, entry) in arr.iter_mut().enumerate() {
+                if let Some(item_schema) = array_entry_schema(sobj, index) {
+                    normalize_optional_nulls(entry, item_schema);
                 }
-                Some(items) if items.is_object() => {
-                    for entry in arr.iter_mut() {
-                        normalize_optional_nulls(entry, items);
-                    }
-                }
-                _ => {}
             }
             return;
         }
