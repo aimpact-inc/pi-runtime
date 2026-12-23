@@ -936,14 +936,18 @@ async fn tools_follow_their_declared_dialect_and_a_refused_batch_names_the_tool(
     assert_eq!(tools["tools"], json!(["plain", "row"]));
 
     p.prompt("go").await;
-    for (name, arguments, accepted) in [
+    for (index, (name, arguments, accepted)) in [
         ("row", r#"{"row":["one"]}"#, false),
+        ("row", r#"{"row":["5"]}"#, false),
         ("row", r#"{"row":[1]}"#, true),
         ("plain", "{}", true),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (socket, _, _) = f.request().await;
         let call = json!({"role":"assistant","tool_calls":[{"index":0,"type":"function",
-            "id":format!("call-{name}-{accepted}"),"function":{"name":name,"arguments":arguments}}]});
+            "id":format!("call-{index}"),"function":{"name":name,"arguments":arguments}}]});
         chat(socket, vec![chunk(call, json!("tool_calls"))]).await;
         if accepted {
             let request = p.wait("external_tool_request").await;
@@ -959,6 +963,19 @@ async fn tools_follow_their_declared_dialect_and_a_refused_batch_names_the_tool(
     let (socket, _, _) = f.request().await;
     finish(socket, "settled").await;
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|event| event["type"] == "external_tool_request")
+            .count(),
+        2
+    );
+    assert!(
+        p.ok(json!({"type":"get_pending_operations"})).await["operations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     p.stop().await;
 }
 

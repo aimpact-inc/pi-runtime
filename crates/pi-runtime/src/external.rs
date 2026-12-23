@@ -7,12 +7,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::Duration,
 };
 
 use async_trait::async_trait;
-use jsonschema::JSONSchema;
+use jsonschema::Validator;
 use rpi_agent::{
     agent_tool::AgentTool,
     error::AgentError,
@@ -75,6 +75,9 @@ fn check_keywords(root: &Value, schemas: &[&Value]) -> Result<(), AgentError> {
     if root.get("$schema").is_none() {
         // Read as Draft 7 by our choice, not the author's: say what gets lost.
         for key in [
+            "prefixItems",
+            "dependentSchemas",
+            "dependentRequired",
             "unevaluatedProperties",
             "unevaluatedItems",
             "minContains",
@@ -87,41 +90,10 @@ fn check_keywords(root: &Value, schemas: &[&Value]) -> Result<(), AgentError> {
             }
         }
     }
-    if !is_draft_2020_12(root) {
-        return Ok(());
-    }
-    // jsonschema 0.18 skips $dynamicRef, so its own meta-schema check stops at
-    // the root. Checking every node separately restores the full depth.
-    static META: OnceLock<Result<JSONSchema, String>> = OnceLock::new();
-    let meta = META
-        .get_or_init(|| {
-            JSONSchema::options()
-                .should_validate_formats(true)
-                .compile(&serde_json::json!({"$schema": DRAFT_2020_12, "$ref": DRAFT_2020_12}))
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| invalid(format!("JSON Schema 2020-12 is unavailable: {e}")))?;
-    for schema in schemas {
-        if schema.get("unevaluatedItems").is_some() {
-            return Err(invalid("unevaluatedItems is not supported"));
-        }
-        if schema.get("items").is_some_and(Value::is_array) {
-            return Err(invalid(
-                "a 2020-12 schema uses prefixItems, not an items array",
-            ));
-        }
-        if let Err(mut errors) = meta.validate(schema) {
-            let detail = errors.next().map(|e| e.to_string()).unwrap_or_default();
-            return Err(invalid(format!("invalid external tool schema: {detail}")));
-        }
-    }
     Ok(())
 }
 
-// Only root-local JSON Pointers are supported. Keep the default draft aligned
-// with JSONSchema::compile (Draft 7); other dialects can add reference semantics
-// that this guard does not understand. All accepted meta-schemas are built in.
+// Only root-local JSON Pointers in recognized schema positions are supported.
 fn check_refs(root: &Value) -> Result<(), AgentError> {
     const MAX_NODES: usize = 4096;
     const MAX_EXPANDED_NODES: usize = 16384;
@@ -284,7 +256,6 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
         edges[source].push(*index);
     }
 
-    // jsonschema 0.18 also indexes IDs inside annotations (except const/enum).
     // An annotation ID must not shadow one of our root-pointer targets. This is
     // a resolver ambiguity check, not a scan of literal $ref or base-URI data.
     // Without schema IDs, only an ID containing a fragment can shadow a
@@ -367,7 +338,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
     check_keywords(root, &schemas)
 }
 
-fn compile(definition: &ExternalToolDefinition) -> Result<JSONSchema, AgentError> {
+fn compile(definition: &ExternalToolDefinition) -> Result<Validator, AgentError> {
     let name = &definition.name;
     if name.is_empty()
         || name.len() > 64
@@ -398,7 +369,7 @@ fn compile(definition: &ExternalToolDefinition) -> Result<JSONSchema, AgentError
         )));
     }
     check_refs(&definition.input_schema)?;
-    JSONSchema::compile(&definition.input_schema)
+    rpi_ai::schema::compile_tool_schema(&definition.input_schema)
         .map_err(|e| invalid(format!("invalid external tool schema: {e}")))
 }
 
@@ -442,7 +413,7 @@ pub fn validate_external_tool_definitions(
 
 struct ExternalTool {
     schema: Tool,
-    validator: Result<JSONSchema, AgentError>,
+    validator: Result<Validator, AgentError>,
     timeout: Duration,
     parallel: bool,
     backend: Arc<dyn ExternalToolBackend>,
@@ -475,6 +446,16 @@ pub fn create_external_tool(
     })
 }
 
+impl ExternalTool {
+    fn validate_raw(&self, params: &Value) -> Result<(), AgentError> {
+        self.validator
+            .as_ref()
+            .map_err(Clone::clone)?
+            .validate(params)
+            .map_err(|e| invalid(e.to_string()))
+    }
+}
+
 #[async_trait]
 impl AgentTool for ExternalTool {
     fn schema(&self) -> &Tool {
@@ -491,6 +472,17 @@ impl AgentTool for ExternalTool {
         }
     }
 
+    fn validate_arguments(
+        &self,
+        call: &rpi_ai::types::ToolCall,
+    ) -> Result<Value, rpi_ai::error::AiError> {
+        self.validate_raw(&call.arguments)
+            .map_err(|e| rpi_ai::error::AiError::Schema {
+                message: e.to_string(),
+            })?;
+        Ok(call.arguments.clone())
+    }
+
     async fn execute(
         &self,
         tool_call_id: &str,
@@ -501,15 +493,7 @@ impl AgentTool for ExternalTool {
         if signal.is_cancelled() {
             return Err(AgentError::Abort);
         }
-        let validator = self.validator.as_ref().map_err(Clone::clone)?;
-        if let Err(mut errors) = validator.validate(&params) {
-            return Err(invalid(
-                errors
-                    .next()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "invalid external tool arguments".into()),
-            ));
-        }
+        self.validate_raw(&params)?;
         tokio::select! {
             biased;
             _ = signal.cancelled() => Err(AgentError::Abort),
@@ -1014,7 +998,7 @@ mod tests {
             json!({"patternProperties":{"(":{}}}),
             json!({"additionalProperties":3}),
             json!({"unevaluatedProperties":3}),
-            json!({"unevaluatedItems":false}),
+            json!({"unevaluatedItems":3}),
             json!({"items":3}),
             json!({"items":[{}]}),
             json!({"prefixItems":{}}),
@@ -1052,6 +1036,11 @@ mod tests {
                 json!({"prefixItems":[{"type":"string"},{"const":1}],"items":{"type":"integer"}}),
                 vec![json!([]), json!(["1"]), json!(["1", 1, 2])],
                 vec![json!([1]), json!(["1", 2]), json!(["1", 1, "2"])],
+            ),
+            (
+                json!({"prefixItems":[true],"unevaluatedItems":false}),
+                vec![json!([1])],
+                vec![json!([1, 2])],
             ),
             (
                 json!({"prefixItems":[true],"items":false}),
@@ -1131,9 +1120,16 @@ mod tests {
         def.input_schema =
             json!({"type":"object","properties":{"v":{"type":"string","format":"email"}}});
         assert!(!compile(&def).unwrap().is_valid(&json!({"v":"no-email"})));
-        for keyword in ["unevaluatedProperties", "unevaluatedItems", "minContains"] {
+        for keyword in [
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "minContains",
+            "prefixItems",
+        ] {
             def.input_schema = json!({"type":"object",keyword:0});
-            if keyword != "minContains" {
+            if keyword == "prefixItems" {
+                def.input_schema[keyword] = json!([true]);
+            } else if keyword != "minContains" {
                 def.input_schema[keyword] = json!(false);
             }
             let error = validate_external_tool_definitions(&[def.clone()], &[]).unwrap_err();

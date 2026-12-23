@@ -36,7 +36,6 @@ use rpi_ai::types::{
     AssistantMessage, AssistantMessageEvent, Content, Message, StopReason, ToolCall,
     ToolResultMessage, ToolResultRole,
 };
-use rpi_ai::validate_tool_arguments;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1424,7 +1423,7 @@ async fn prepare_tool_call(
     let mut prepared_tool_call = tool_call.clone();
     prepared_tool_call.arguments = prepared_args;
 
-    let validated_args = match validate_tool_arguments(tool.schema(), &prepared_tool_call) {
+    let validated_args = match tool.validate_arguments(&prepared_tool_call) {
         Ok(v) => v,
         Err(e) => {
             return Prepared::Immediate {

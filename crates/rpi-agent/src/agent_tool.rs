@@ -46,6 +46,15 @@ pub trait AgentTool: Send + Sync {
         Ok(args)
     }
 
+    /// Validate the prepared call before hooks can authorize it. Tools whose
+    /// arguments are recorded for recovery can enforce the original JSON types.
+    fn validate_arguments(
+        &self,
+        call: &rpi_ai::types::ToolCall,
+    ) -> Result<serde_json::Value, rpi_ai::error::AiError> {
+        rpi_ai::validate_tool_arguments(self.schema(), call)
+    }
+
     /// Execute the tool call. Throw via `Err(AgentError)` on failure — the loop
     /// encodes the error message into an error `ToolResultMessage`.
     ///

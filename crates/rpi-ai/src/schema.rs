@@ -3,7 +3,7 @@
 //! LLM-sloppy JSON (stringified numbers, `"true"`, null on optional fields, …).
 //!
 //! The TS source uses TypeBox's `Compile`/`Check`/`Value.Convert`; the Rust port
-//! replaces TypeBox with the `jsonschema` crate (`JSONSchema::compile` +
+//! replaces TypeBox with the `jsonschema` crate (`compile_tool_schema` +
 //! `is_valid` + `validate`) and a faithful port of the coercion table. The
 //! public entry point is [`validate_tool_arguments`], which mirrors TS
 //! `validateToolArguments`: `normalize_optional_nulls` → coerce → validate,
@@ -11,8 +11,7 @@
 
 use crate::error::AiError;
 use crate::types::{Tool, ToolCall};
-use jsonschema::paths::PathChunk;
-use jsonschema::JSONSchema;
+use jsonschema::{Draft, ValidationError, Validator};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -49,16 +48,27 @@ fn matches_json_type(value: &Value, ty: &str) -> bool {
 }
 
 // ----------------------------------------------------------------------------
-// Validator cache — one compiled `JSONSchema` per schema, keyed by the
+// Validator cache — one compiled `Validator` per schema, keyed by the
 // serialized schema content. Mirrors the TS `WeakMap<object, Compile>` cache.
 // ----------------------------------------------------------------------------
 
-static VALIDATOR_CACHE: Mutex<Option<std::collections::HashMap<String, Arc<JSONSchema>>>> =
+/// Compile tool parameters consistently for the runtime, the agent and replay.
+/// Keep the historic Draft 7 default when the host supplies no dialect.
+pub fn compile_tool_schema(schema: &Value) -> Result<Validator, ValidationError<'static>> {
+    let options = jsonschema::options();
+    if schema.get("$schema").is_none() {
+        options.with_draft(Draft::Draft7).build(schema)
+    } else {
+        options.build(schema)
+    }
+}
+
+static VALIDATOR_CACHE: Mutex<Option<std::collections::HashMap<String, Arc<Validator>>>> =
     Mutex::new(None);
 
 /// Compile-or-fetch a validator for a schema; `None` if compilation fails
 /// (mirrors TS `getSubSchemaValidator` returning `undefined` on throw).
-fn get_sub_schema_validator(schema: &Value) -> Option<Arc<JSONSchema>> {
+fn get_sub_schema_validator(schema: &Value) -> Option<Arc<Validator>> {
     let key = schema.to_string();
     let mut guard = VALIDATOR_CACHE.lock().unwrap();
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
@@ -68,7 +78,7 @@ fn get_sub_schema_validator(schema: &Value) -> Option<Arc<JSONSchema>> {
     // jsonschema's default resolver handles `$ref` inside self-contained
     // schemas; compilation can fail on malformed input — in that case we cache
     // nothing and return None, matching the TS try/catch → undefined.
-    match JSONSchema::compile(schema) {
+    match compile_tool_schema(schema) {
         Ok(v) => {
             let arc = Arc::new(v);
             map.insert(key, arc.clone());
@@ -366,7 +376,7 @@ fn sub_schema_accepts_null(schema: &Value) -> bool {
 ///
 /// 1. `normalize_optional_nulls` — drop null on non-required props that reject null.
 /// 2. `coerce_with_json_schema` — LLM-sloppy-JSON tolerance.
-/// 3. `JSONSchema::is_valid` — authoritative check.
+/// 3. `Validator::is_valid` — authoritative check.
 ///
 /// Returns the coerced arguments on success, or `AiError::Schema` with a
 /// formatted message (path + message per error + the received JSON) on failure.
@@ -382,18 +392,10 @@ pub fn validate_tool_arguments(tool: &Tool, tool_call: &ToolCall) -> Result<Valu
     let coerced = coerce_with_json_schema(args.clone(), tool.parameters.as_value());
 
     // Step 3: authoritative validate.
-    let validator = match get_sub_schema_validator(tool.parameters.as_value()) {
-        Some(v) => v,
-        None => match JSONSchema::compile(&Value::Bool(true)) {
-            Ok(v) => Arc::new(v),
-            // Truly unreachable: `true` is a valid boolean schema.
-            Err(e) => {
-                return Err(AiError::Schema {
-                    message: format!("could not compile tool schema for {:?}: {e}", tool.name),
-                });
-            }
-        },
-    };
+    let validator =
+        get_sub_schema_validator(tool.parameters.as_value()).ok_or_else(|| AiError::Schema {
+            message: format!("could not compile tool schema for {:?}", tool.name),
+        })?;
 
     let check_value = if coerced != args { &coerced } else { &args };
     if validator.is_valid(check_value) {
@@ -434,24 +436,14 @@ pub fn validate_tool_call(tools: &[Tool], tool_call: &ToolCall) -> Result<Value,
 }
 
 /// Collect human-readable validation errors with JSON-pointer paths, mirroring
-/// the TS `validator.Errors(...).map(formatValidationPath)` output. Uses
-/// `JSONSchema::validate`, whose `Err` variant is an iterator over all errors.
-fn collect_validation_errors(validator: &JSONSchema, value: &Value) -> Vec<String> {
-    let Err(errors) = validator.validate(value) else {
-        return Vec::new();
-    };
+/// the TS `validator.Errors(...).map(formatValidationPath)` output.
+fn collect_validation_errors(validator: &Validator, value: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for error in errors {
-        // Build a dotted path from the JSONPointer chunks (Property/Index),
-        // matching the TS `formatValidationPath` output; root → "root".
-        let dotted: String = error
-            .instance_path
+    for error in validator.iter_errors(value) {
+        let dotted = error
+            .instance_path()
             .iter()
-            .map(|chunk| match chunk {
-                PathChunk::Property(p) => p.as_ref().to_string(),
-                PathChunk::Index(i) => i.to_string(),
-                PathChunk::Keyword(k) => k.to_string(),
-            })
+            .map(|s| s.to_string())
             .collect::<Vec<_>>()
             .join(".");
         let label = if dotted.is_empty() {

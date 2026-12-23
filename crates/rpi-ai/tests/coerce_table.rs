@@ -112,7 +112,7 @@ fn array_item_coercion() {
 
 #[test]
 fn items_do_not_coerce_prefix_entries() {
-    let schema = json!({"type":"object","properties":{"row":{"type":"array",
+    let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"row":{"type":"array",
         "prefixItems":[{"type":"string"},{"type":"object","properties":{"note":{"type":"string"}}}],
         "items":{"type":"integer"}}}});
     let v = validate_tool_arguments(

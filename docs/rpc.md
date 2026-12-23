@@ -108,9 +108,9 @@ Registration refuses what the validator cannot check, instead of ignoring it:
 
 - Any other dialect, and a nested `$schema` that switches between 2020-12 and an older draft.
 - References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
-- `unevaluatedItems`. In a schema without `$schema` also `unevaluatedProperties`, `minContains` and `maxContains`, which Draft 7 does not know.
+- In an undeclared schema, `prefixItems`, `dependentRequired`, `dependentSchemas`, `unevaluatedItems`, `unevaluatedProperties`, `minContains` and `maxContains` require an explicit 2020-12 declaration.
 
-`format` is an annotation in 2020-12 and is checked in the older drafts. `prefixItems`, `dependentRequired` and `dependentSchemas` apply in every dialect.
+`format` is an annotation in 2020-12 and is checked in the older drafts. For 2020-12 tuples use `prefixItems` for the fixed positions, `items` for the remainder and `unevaluatedItems` to restrict entries left over after applying subschemas. External calls use the original JSON values before authorization and again at execution, including recovery. An integer slot rejects a string such as `"5"`. The host only receives a request for valid arguments.
 
 When a definition or its schema is refused, no tool of the batch is registered and the error names the first refused tool, for example `external tool "save": ...`.
 
@@ -126,8 +126,8 @@ When a definition or its schema is refused, no tool of the batch is registered a
 | --- | --- |
 | `kind` | One of the values below. Treat an unknown value as `other` |
 | `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
-| `providerCode` | The provider's own machine-readable code, unchanged. Absent if there was none, or if it contained the credential |
-| `retryable` | The decision behind the runtime's own retry. True means that `maxRetries` was used up, or that part of the answer had already been streamed |
+| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including credential material |
+| `retryable` | True when the runtime classifies the fault as transient. Remaining budget, prior output and an overflow retry also limit automatic attempts |
 
 | `kind` | Cause |
 | --- | --- |

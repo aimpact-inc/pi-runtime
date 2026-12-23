@@ -86,9 +86,11 @@ def third_party(packages):
         root = Path(pkg["manifest_path"]).parent
         files = sorted(p for p in root.iterdir() if p.is_file() and
                        p.name.lower().startswith(("license", "licence", "copying", "notice", "copyright")))
-        if label == "jsonschema-0.18.3":
-            # This release omits the workspace license from the crate archive.
-            files = [ROOT / "LICENSES" / "jsonschema-0.18.3.txt"]
+        # These subcrates omit the workspace license from their crate archives.
+        if label in {"jsonschema-graph-0.65.0", "jsonschema-regex-0.65.0", "jsonschema-value-0.65.0"}:
+            files = [ROOT / "LICENSES" / "jsonschema-0.65.0.txt"]
+        if label in {"uuid-simd-0.8.0", "vsimd-0.8.0"}:
+            files = [ROOT / "LICENSES" / "simd-0.8.0.txt"]
         if pkg["license"] == "Apache-2.0 OR BSL-1.0":
             files = [p for p in files if "apache" in p.name.lower()]
         require(pkg["license"] and files, f"Missing third-party license for {label}")

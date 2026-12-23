@@ -34,8 +34,11 @@ are ineligible.
 Each ZIP contains the executable, the project license and notices, upstream
 attribution, `THIRD-PARTY-NOTICES.txt` and a manifest with the SHA-256 of
 each payload. The inventory uses Cargo artifacts for that build, including
-build dependencies. The MIT license omitted from the jsonschema 0.18.3
-crate archive is retained from [its upstream checkout](https://github.com/Stranger6667/jsonschema/blob/11ebbaaececc1830f093dca229a28c0a5ebdf877/LICENSE).
+build dependencies. For subcrates whose archives omit the
+workspace license, `LICENSES/` retains the MIT texts from the matching
+[jsonschema](https://github.com/Stranger6667/jsonschema/blob/37f9b146aef84fc790b8482a0d24fbeadfe12933/LICENSE)
+and [simd](https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE)
+source commits.
 For dual-licensed Apache-2.0 OR BSL-1.0 packages we select Apache-2.0.
 
 ## Check a complete set
