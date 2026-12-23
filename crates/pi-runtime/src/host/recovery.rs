@@ -2,10 +2,7 @@
 use super::{text_field, Registry, Shared, Turn};
 use crate::external::ExternalToolBackend;
 use crate::{
-    external_tools::decode_result_with_policy,
-    journal::{digest, Operation},
-    writer::write_line,
-    Result,
+    external_tools::decode_result_with_policy, journal::Operation, writer::write_line, Result,
 };
 use rpi_agent::{AgentError, AgentMessage, AgentTool, AgentToolResult};
 use rpi_ai::types::{InputModality, ToolResultMessage, ToolResultRole};
@@ -29,20 +26,14 @@ impl ExternalToolBackend for Turn {
         if cancel.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
         }
-        let reserved = self.shared.journal.pending().and_then(|pending| {
-            let op = pending
-                .into_iter()
-                .next()
-                .ok_or("missing tool reservation")?;
-            if op.tool_call_id != call_id
-                || op.tool_name != name
-                || op.arguments_sha256 != digest(&args)
-            {
-                return Err("tool does not match the pending operation".into());
-            }
-            self.shared.journal.reserve_dispatch(&op)?;
-            Ok(op)
-        });
+        let reserved = self
+            .shared
+            .journal
+            .pending_call(call_id, name, &args)
+            .and_then(|op| {
+                self.shared.journal.reserve_dispatch(&op)?;
+                Ok(op)
+            });
         let op = reserved.map_err(|e| {
             self.fail(&e.to_string());
             AgentError::Abort
@@ -118,6 +109,9 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
     {
         return Err("operation identity mismatch".into());
     }
+    if op.is_search() {
+        return Err("resume built-in search operations without replay".into());
+    }
     let status = text_field(msg, "status")?;
     if status != "completed" && msg.get("result").is_some() {
         return Err("only a completed operation may carry a result".into());
@@ -167,9 +161,42 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
     Ok(json!({"resolved":true,"operationId":op.operation_id}))
 }
 
+// A recorded overrun terminates the whole batch. Run this on settlement,
+// including after a crash between saving the receipt and closing the turn.
+pub(super) fn retire_rejected_batch(
+    turn: &Turn,
+    pending: &[Operation],
+    rejected: &str,
+) -> Result<()> {
+    let journal = &turn.shared.journal;
+    for op in pending {
+        if op.dispatched && (op.operation_id != rejected || !op.is_search()) {
+            return Err("cannot cancel an unconfirmed host write".into());
+        }
+        let reason = if op.operation_id == rejected {
+            "host exceeded the one-search grant"
+        } else {
+            "not dispatched because a prior search exceeded its grant"
+        };
+        let message = tool_result(op, Err(AgentError::Tool(reason.into())));
+        let meta = json!({"operationId":op.operation_id, "turnId":turn.id});
+        journal.append(&message, &meta, |_| false, None)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>]) -> Result<()> {
+    if turn
+        .shared
+        .journal
+        .usage(&turn.id)?
+        .rejected_host_search()
+        .is_some()
+    {
+        return Err("host exceeded the one-search grant".into());
+    }
     for op in turn.shared.journal.pending()? {
-        if op.dispatched {
+        if op.dispatched && !op.is_search() {
             return Err("operation outcome is unknown".into());
         }
         let tool = tools
@@ -190,14 +217,21 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
             }),
         )
         .await;
-        let result = tool
-            .execute(
+        let result = if op.dispatched {
+            // A paid read may have completed before the process died. Preserve
+            // its reservation and let the model know the output is unavailable.
+            Err(AgentError::Tool(
+                "interrupted search was not repeated; result unavailable".into(),
+            ))
+        } else {
+            tool.execute(
                 &op.tool_call_id,
                 op.arguments.clone(),
                 turn.signal.child_token(),
                 Arc::new(|_| {}),
             )
-            .await;
+            .await
+        };
         if turn.signal.is_cancelled() {
             return Err("recovery interrupted".into());
         }
@@ -211,6 +245,7 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
         turn.shared
             .journal
             .append(&message, &meta, |_| false, None)?;
+        turn.publish_committed_search(&meta).await;
         if let AgentMessage::ToolResult(tr) = &message {
             let result_json = serde_json::to_value(tr.as_ref()).unwrap_or(Value::Null);
             write_line(

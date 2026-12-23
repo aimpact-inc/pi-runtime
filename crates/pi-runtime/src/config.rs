@@ -88,7 +88,7 @@ pub(crate) struct Skill {
 pub(crate) struct Target {
     pub model: Model,
     pub provider: Arc<dyn Provider>,
-    pub client: reqwest::Client,
+    pub search_client: reqwest::Client,
     pub config: Config,
     pub key: Option<SecretKey>,
 }
@@ -271,7 +271,10 @@ impl Config {
     pub(crate) fn bind(self, key: Option<SecretKey>) -> Result<Target> {
         if key.is_none()
             && self.search.as_ref().is_some_and(|config| {
-                config.mode != crate::search::Mode::Native && config.max_searches != Some(0)
+                matches!(
+                    config.mode,
+                    crate::search::Mode::Independent | crate::search::Mode::CodingPlan
+                ) && config.max_searches != Some(0)
             })
         {
             return Err("independent search needs an explicitly supplied credential".into());
@@ -386,11 +389,24 @@ impl Config {
             _ => return Err("unsupported provider".into()),
         };
         drop(plain_key);
+        // Loading native roots can outlast a short ledger lookup. Prepare the
+        // client at startup and never route loopback queries via a model proxy.
+        let search_client = if (self.proxy_url.is_some() || self.use_system_proxy)
+            && self
+                .search
+                .as_ref()
+                .and_then(|s| s.magpie_origin(&self))
+                .is_some()
+        {
+            http_client()?
+        } else {
+            client
+        };
         Ok(Target {
             provider,
             model,
             config: self,
-            client,
+            search_client,
             key,
         })
     }

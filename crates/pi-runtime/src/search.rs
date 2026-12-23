@@ -11,9 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod independent;
+mod magpie;
+mod mcp;
 mod native;
-pub(crate) use independent::tools;
+mod routing;
+mod tools;
+
+pub(crate) use magpie::attach_gateway_evidence;
 pub(crate) use native::Collector;
+pub(crate) use routing::{Activity, Route};
+pub(crate) use tools::tools;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,9 +43,16 @@ pub(crate) enum Vendor {
     Perplexity,
 }
 
+impl Vendor {
+    fn label(self) -> Option<String> {
+        json!(self).as_str().map(str::to_owned)
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Reason {
+    NoNativeAdapter,
     NotSupported,
     IncompatibleWithHostTools,
 }
@@ -46,7 +60,8 @@ pub(crate) enum Reason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SearchConfig {
-    pub provider: Vendor,
+    pub provider: Option<Vendor>,
+    pub fallback: Option<routing::Fallback>,
     pub mode: Mode,
     #[serde(default)]
     pub required: bool,
@@ -64,6 +79,9 @@ pub(crate) struct SearchConfig {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Mode {
+    Auto,
+    Gateway,
+    Host,
     Native,
     Independent,
     CodingPlan,
@@ -74,6 +92,10 @@ impl SearchConfig {
         if self.required && self.max_searches == Some(0) {
             return Err("required search cannot have a zero limit".into());
         }
+        if matches!(self.mode, Mode::Gateway | Mode::Host) {
+            return self.validate_delegation();
+        }
+        let vendor = self.vendor()?;
         let preset = crate::catalog::preset(&config.provider, config.plan.as_deref())
             .ok_or("search requires an explicit provider preset")?;
         if preset.access == crate::catalog::Access::Gateway {
@@ -83,11 +105,11 @@ impl SearchConfig {
             if !crate::catalog::PRESETS
                 .iter()
                 .flat_map(|p| p.routes)
-                .any(|r| r.api == config.api && r.native_search == Some(self.provider))
+                .any(|r| r.api == config.api && r.native_search == Some(vendor))
             {
                 return Err("unsupported gateway search protocol".into());
             }
-        } else if preset.route(Some(&config.api))?.native_search != Some(self.provider) {
+        } else if preset.route(Some(&config.api))?.native_search != Some(vendor) {
             return Err("search and model providers must match on this protocol".into());
         }
         if self.mode == Mode::Native {
@@ -99,10 +121,10 @@ impl SearchConfig {
                 return Err("native search only uses the model endpoint".into());
             }
             let capped = matches!(
-                (self.provider, &config.api),
+                (vendor, &config.api),
                 (Vendor::Openai, Api::OpenaiResponses)
                     | (Vendor::Anthropic, Api::AnthropicMessages)
-            ) || (self.provider == Vendor::Deepseek
+            ) || (vendor == Vendor::Deepseek
                 && config.api == Api::AnthropicMessages
                 && !self.read_pages);
             if self.max_searches.is_some_and(|n| n != 0) && !capped {
@@ -110,16 +132,16 @@ impl SearchConfig {
             }
             if self.read_pages
                 && !matches!(
-                    self.provider,
+                    vendor,
                     Vendor::Deepseek | Vendor::Anthropic | Vendor::Google | Vendor::Openai
                 )
             {
                 return Err("native page reading unavailable on this endpoint".into());
             }
-            if self.engine.is_some() && self.provider != Vendor::Zai {
+            if self.engine.is_some() && vendor != Vendor::Zai {
                 return Err("this provider does not accept a search engine selection".into());
             }
-            if self.provider == Vendor::Zai
+            if vendor == Vendor::Zai
                 && self.max_searches != Some(0)
                 && self
                     .engine
@@ -128,12 +150,7 @@ impl SearchConfig {
             {
                 return Err("explicit Z.ai search engine required".into());
             }
-            if self.required
-                && !matches!(
-                    self.provider,
-                    Vendor::Openai | Vendor::Zai | Vendor::Qianfan
-                )
-            {
+            if self.required && !matches!(vendor, Vendor::Openai | Vendor::Zai | Vendor::Qianfan) {
                 return Err("forced search is not supported for this model endpoint".into());
             }
         } else {
@@ -151,16 +168,14 @@ impl SearchConfig {
                 );
             }
             if !matches!(
-                (self.provider, self.mode),
+                (vendor, self.mode),
                 (Vendor::Deepseek | Vendor::Zai, Mode::Independent)
                     | (Vendor::Zai, Mode::CodingPlan)
             ) {
                 return Err("unsupported independent search interface".into());
             }
             if self.read_pages != self.read_endpoint.is_some()
-                || (self.read_pages
-                    && self.mode == Mode::Independent
-                    && self.provider == Vendor::Zai)
+                || (self.read_pages && self.mode == Mode::Independent && vendor == Vendor::Zai)
             {
                 return Err("page reading needs a supported, authorized readEndpoint".into());
             }
@@ -177,13 +192,20 @@ impl SearchConfig {
     }
 
     pub(crate) fn remaining(&self, totals: &Totals) -> Result<Option<u32>> {
+        if self.max_searches != Some(0) {
+            if let Some(n) = self.gateway_calls() {
+                return Ok(Some(n.saturating_sub(
+                    u32::try_from(totals.search_dispatches).unwrap_or(u32::MAX),
+                )));
+            }
+        }
         match self.max_searches {
             Some(0) => Ok(Some(0)),
             Some(_) if totals.searches.unknown_requests > 0 => {
                 Err("unreported search usage prevents a hard limit".into())
             }
             Some(n) => Ok(Some(n.saturating_sub(
-                u32::try_from(totals.searches.known).unwrap_or(u32::MAX),
+                u32::try_from(totals.budget_used).unwrap_or(u32::MAX),
             ))),
             None => Ok(None),
         }
@@ -200,7 +222,8 @@ impl SearchConfig {
             return Ok(());
         }
         use Vendor::*;
-        match (api, self.provider) {
+        let vendor = self.provider.ok_or("missing search protocol")?;
+        match (api, vendor) {
             (Api::OpenaiCompletions, Qwen) => {
                 body["enable_search"] = json!(true);
                 body["include_tool_usage"] = json!(true);
@@ -255,7 +278,7 @@ impl SearchConfig {
                 Openai | Xai | AzureOpenai | Qwen | Moonshot | Minimax | Perplexity | Volcengine
                 | Tokenhub,
             ) => {
-                request_tools(body)?.push(if self.provider == Volcengine {
+                request_tools(body)?.push(if vendor == Volcengine {
                     json!({"type":"web_search","sources":["doubao"]})
                 } else {
                     json!({"type":"web_search"})
@@ -266,7 +289,7 @@ impl SearchConfig {
                 if let Some(n) = remaining {
                     body["max_tool_calls"] = json!(n);
                 }
-                if matches!(self.provider, Openai | AzureOpenai | Moonshot | Qwen | Xai) {
+                if matches!(vendor, Openai | AzureOpenai | Moonshot | Qwen | Xai) {
                     let includes = body
                         .as_object_mut()
                         .ok_or("invalid request body")?
@@ -274,7 +297,7 @@ impl SearchConfig {
                         .or_insert_with(|| json!([]))
                         .as_array_mut()
                         .ok_or("invalid include list")?;
-                    includes.push(if self.provider == Xai {
+                    includes.push(if vendor == Xai {
                         json!("reasoning.encrypted_content")
                     } else {
                         json!("web_search_call.action.sources")
@@ -345,9 +368,21 @@ impl SearchTerms {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "provenance", rename_all = "camelCase")]
+enum SourceEvidence {
+    ProviderResponse,
+    HostReceipt,
+    MagpieMcpText { verified: bool },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Source {
-    pub provider: Vendor,
+    #[serde(flatten)]
+    evidence: SourceEvidence,
+    pub provider: Option<String>,
+    pub route: Mode,
+    pub attempt_id: String,
     pub call_id: String,
     #[serde(flatten)]
     terms: SearchTerms,
@@ -359,7 +394,14 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    fn from_item(provider: Vendor, call: &str, terms: Option<&SearchTerms>, item: &Value) -> Self {
+    fn from_item(
+        provider: Vendor,
+        route: Mode,
+        attempt: &str,
+        call: &str,
+        terms: Option<&SearchTerms>,
+        item: &Value,
+    ) -> Self {
         let text = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_owned);
         let (url, snippet, published_at) = match provider {
             Vendor::Zai => (text("link"), text("content"), text("publish_date")),
@@ -377,7 +419,12 @@ impl Source {
             _ => (text("url"), text("snippet"), text("published_at")),
         };
         Self {
-            provider,
+            evidence: SourceEvidence::ProviderResponse,
+            provider: (route != Mode::Gateway)
+                .then_some(provider)
+                .and_then(Vendor::label),
+            route,
+            attempt_id: attempt.into(),
             call_id: call.into(),
             terms: terms.cloned().unwrap_or_default(),
             url: url.filter(|u| web_url(u)),
@@ -400,4 +447,22 @@ fn web_url(value: &str) -> bool {
             && u.username().is_empty()
             && u.password().is_none()
     })
+}
+
+async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    if !response.status().is_success() {
+        return Err(format!("search provider HTTP {}", response.status().as_u16()).into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "search response interrupted")?
+    {
+        if bytes.len() + chunk.len() > crate::protocol::MAX_FRAME_BYTES {
+            return Err("search result exceeds RPC limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }

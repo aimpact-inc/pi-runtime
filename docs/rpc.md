@@ -72,6 +72,8 @@ Reopen the same session and register the current authorized tools. Check `ready.
 
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
 
+Reserved searches follow a separate rule. A paid read can finish while the runtime is offline. The runtime records the reservation before dispatch and will never replay it automatically. Use `resume_pending` with the same search grant and limit. `resolve_external_tool` cannot replace a reserved search with an invented result. A changed grant is allowed on a new turn. Interrupted searches keep their request ID and unknown usage. A hard limit with unresolved usage stops further capped requests. If the host reports multiple searches on a single grant, the turn fails. The runtime records the overrun and closes the remaining undispatched operations in that batch as errors. Restarting cannot authorize those writes.
+
 ## Search outcome
 
 Every `agent_settled` frame includes a `search` object. Read it together with the turn outcome and [search events](search.md#evidence).
@@ -80,8 +82,45 @@ Every `agent_settled` frame includes a `search` object. Read it together with th
 {"enabled":true,"executed":true,"sourceCount":0}
 ```
 
-This example describes a completed search that returned no sources. `enabled` records the session setting after applying a zero cap. `executed` reflects recorded searches for the turn. `sourceCount` counts source records, including repeats and entries with missing URLs. Verify each displayed link against its source record. A failed or interrupted call cannot substantiate an answer.
+This example describes a completed search without structured results. `enabled` reflects the session setting after applying a zero cap. `executed` records execution evidence, including a provider-reported overrun on a failed turn. A provider that reports a search after its grant is exhausted stops the turn before dependent host calls can run. `sourceCount` counts records, including repeats, missing URLs and unverified Magpie results. It does not count verified citations.
+
+A client-side `search_completed` event is published after the tool result is committed to the session. A cancelled or failed client search ends with `search_failed` and can be paired with its start using `attemptId` and `callId`. MCP initialization and tool discovery consume a reservation but contribute no observed query. If they fail, search usage stays unknown.
+
+The live list is at `search_sources.data.sources`. For Magpie, read the same list from the `web_search` tool result at `get_messages.data.messages[].details.search.sources` after restart. A compacted group preserves its records at `messages[].sources` on the summary. Match the attempt and call IDs to the original search. A result can have the following fields.
+
+```json
+{
+  "provenance": "magpieMcpText",
+  "verified": false,
+  "route": "gateway",
+  "provider": "codex",
+  "attemptId": "<attemptId>",
+  "callId": "<callId>",
+  "query": "Rust 1.85.0 release",
+  "title": "Announcing Rust 1.85.0 and Rust 2024 | Rust Blog",
+  "url": "https://blog.rust-lang.org/releases/1.85.0/",
+  "snippet": null,
+  "publishedAt": null
+}
+```
+
+Show these as gateway search results. Only the separate `search_citations` event carries provider citation positions and matching status. A failed or interrupted call cannot substantiate an answer.
 
 ## Usage
 
 `request_usage` identifies a physical attempt by `turnId` and `attemptId`. Missing vendor fields are null. Each cumulative stream update replaces the prior value for that field. Cache and reasoning counters preserve the vendor's inclusion rules. The runtime never adds them blindly to a reported total. `turn_usage` and `get_usage` report each known subtotal and the number of contributing requests with an unknown value. Use `get_state` and `get_messages` to inspect the current session. Current text deltas and history projections exclude private replay signatures.
+
+For a search-capable request, `usage.search` identifies its route and transport. `turn_usage.usage.searchActivity` and `get_usage` expose the same evidence by attempt ID after compaction or restart. An in-flight or interrupted request keeps its route and null observation counts.
+
+| Field | Meaning |
+| --- | --- |
+| `search.protocolProvider` | The requested model protocol adapter. It does not establish who searched |
+| `search.executor` | The direct provider, the executor in a host receipt, or the sole successful service identified by Magpie. Null if unknown or mixed |
+| `search.observedCalls` | Distinct search operations observed in the model stream or a runtime tool invocation. A single operation can contain several queries |
+| `search.reportedSearches` | Search count explicitly supplied in usage or a host receipt. Missing stays null |
+| `searchAttempts` | [DeepSeek Messages](https://api-docs.deepseek.com/zh-cn/guides/anthropic_api/) `web_search_requests`, which can include refusals, failed searches and empty results. On this route `searches` uses `tool_search`, the count with nonempty results |
+| `searchDispatches` | Per-turn client-side search reservations, including interrupted attempts. This counter enforces Magpie `maxCalls` |
+| `gatewaySearchRequests` | Per-turn subtotal of exactly correlated upstream request rows, including failed requests. A missing or incomplete ledger contributes an unknown request |
+| `search.upstreamRequests` | Individual gateway rows with provider and HTTP status. Model rows can include `model` and Magpie's `ledgerTokens`. `costUsd` appears only for priced rows. These numbers are separate from the primary model totals |
+
+For local Magpie, the runtime sends a fresh attempt ID as `X-Magpie-Session` and queries the same origin's [request ledger](https://github.com/yetone/magpie/blob/v0.1.7041/internal/usage/ledger.go). Only exact session matches for `web_search` count. Tool wrappers, client reports, log imports and unrelated calls are excluded. A missing, partial or inaccessible ledger leaves attribution unknown. No account, credential label, query text or ledger error is copied into usage. One MCP call, one upstream request, one billable query and one returned URL are distinct units.

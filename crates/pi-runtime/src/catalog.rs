@@ -49,7 +49,7 @@ macro_rules! preset {
     (@search) => { None };
 }
 
-const MAGPIE: &str = "http://127.0.0.1:3425";
+pub(crate) const MAGPIE: &str = "http://127.0.0.1:3425";
 const CC_SWITCH: &str = "http://127.0.0.1:15721";
 const CODING: Option<&str> = Some("coding");
 
@@ -546,6 +546,14 @@ pub(crate) async fn resolve(
     handoff: bool,
 ) -> Result<(config::Config, Option<config::SecretKey>)> {
     let mut conn: Connection = serde_json::from_value(doc.clone())?;
+    let search: Option<crate::search::SearchConfig> = serde_json::from_value(
+        doc.get_mut("search")
+            .map(Value::take)
+            .unwrap_or(Value::Null),
+    )?;
+    if let Some(policy) = &search {
+        policy.preflight(conn.selected()?)?;
+    }
     let discover = conn.provider == "magpie"
         && (conn.api.is_none()
             || doc.get("contextWindow").is_none()
@@ -597,7 +605,8 @@ pub(crate) async fn resolve(
     doc["baseUrl"] = json!(base);
     doc["api"] = json!(api);
     doc["local"] = json!(local);
-    let config: config::Config = serde_json::from_value(doc)?;
+    let mut config: config::Config = serde_json::from_value(doc)?;
+    config.search = search.map(|policy| policy.resolve(&config)).transpose()?;
     config.validate()?;
     if !discover {
         key = config::startup_key(handoff)?;

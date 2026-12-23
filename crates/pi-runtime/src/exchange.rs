@@ -4,7 +4,7 @@
 use crate::{
     host::Turn,
     journal::Record,
-    search::{Collector, Mode, Vendor},
+    search::{Collector, Mode, Route, Vendor},
     usage::Counts,
     writer::write_line,
     Result,
@@ -118,11 +118,17 @@ impl Exchange {
         if force && remaining == Some(0) {
             return Err("required search exceeds turn limit".into());
         }
-        let native = search.filter(|s| s.mode == Mode::Native && remaining != Some(0));
+        // Keep observing the declared protocol after exhaustion. The server
+        // may emit a search call without reporting a usage counter.
+        let native = search.filter(|s| s.mode == Mode::Native);
         let kind = if summary {
             "compaction"
-        } else if native.is_some() {
-            "native_search"
+        } else if native.is_some() && remaining != Some(0) {
+            if shared.target.config.access() == crate::catalog::Access::Gateway {
+                "gateway_search"
+            } else {
+                "native_search"
+            }
         } else {
             "model"
         };
@@ -130,13 +136,19 @@ impl Exchange {
             shared
                 .journal
                 .start_request(&turn.id, kind, shared.target.config.token_limit)?;
-        let collector = native.map(|s| {
-            Collector::new(
-                s.provider,
-                shared.target.model.api.clone(),
-                &turn.id,
-                &attempt,
-            )
+        let collector = search.map(|policy| {
+            let config = &shared.target.config;
+            let route = if native.is_some() {
+                policy.route(config)
+            } else {
+                // A client-side grant never authorizes a second search on
+                // the model connection. Monitor its protocol independently.
+                let vendor = crate::catalog::preset(&config.provider, config.plan.as_deref())
+                    .and_then(|p| p.route(Some(&config.api)).ok())
+                    .and_then(|r| r.native_search);
+                Route::model(config, vendor, Some(0))
+            };
+            Collector::new(shared.target.model.api.clone(), &turn.id, &attempt, route)
         });
         let history = records
             .iter()
@@ -167,7 +179,36 @@ impl Exchange {
         }))
     }
 
+    pub(crate) fn prepare_context(
+        &self,
+        ctx: &mut rpi_ai::Context,
+        opts: &mut rpi_ai::SimpleStreamOptions,
+    ) {
+        if self.remaining == Some(0) {
+            ctx.tools
+                .retain(|t| !matches!(t.name.as_str(), "web_search" | "web_read"));
+        }
+        if let Some(search) = self.turn.search() {
+            let cfg = &self.turn.shared.target.config;
+            if search.mode == Mode::Native
+                && search.magpie_origin(cfg).is_some()
+                && self.kind == "gateway_search"
+            {
+                opts.headers
+                    .get_or_insert_with(Default::default)
+                    .insert("X-Magpie-Session".into(), self.attempt.clone());
+            }
+        }
+    }
+
+    fn offers_model_search(&self) -> bool {
+        matches!(self.kind, "native_search" | "gateway_search")
+    }
+
     pub(crate) fn drain_events(&self) -> Vec<Value> {
+        if !self.offers_model_search() {
+            return Vec::new();
+        }
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
@@ -193,27 +234,63 @@ impl Exchange {
         let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
         let mut search_events = Vec::new();
         if let Some(search) = state.search.as_mut() {
-            paused = search.paused;
+            let offered = self.offers_model_search();
+            paused = offered && search.paused;
             let result = search.close(reply);
-            if success && result.is_ok() {
-                if search.searches > 0 {
-                    self.turn.searched.store(true, Ordering::Release);
-                }
-                if self
+            let reported = state.counts.searches;
+            let mut activity = search.route.activity(search.searches, reported);
+            if self.kind == "gateway_search"
+                && (search.searches > 0 || reported.is_some_and(|n| n > 0))
+            {
+                let target = &self.turn.shared.target;
+                if let Some(origin) = self
                     .turn
                     .search()
-                    .is_some_and(|c| c.provider == Vendor::Openai)
+                    .and_then(|s| s.magpie_origin(&target.config))
                 {
-                    // Count completed Responses calls only after validating the stream.
-                    state.counts.searches = Some(search.searches);
-                    state.counts.page_reads = Some(search.reads);
+                    crate::search::attach_gateway_evidence(
+                        target,
+                        &origin,
+                        &self.attempt,
+                        &mut activity,
+                    )
+                    .await;
                 }
             }
-            match result {
-                Ok(value) => metadata["search"] = value,
-                Err(err) => state.reason = Some(err.to_string()),
+            if success
+                && result.is_ok()
+                && (offered || search.searches > 0)
+                && search.route.gateway.is_none()
+                && search.route.protocol_provider == Some(Vendor::Openai)
+            {
+                state.counts.searches.get_or_insert(search.searches);
+                state.counts.page_reads.get_or_insert(search.reads);
             }
-            search_events = search.drain_events();
+            if offered || search.searches > 0 || reported.is_some_and(|n| n > 0) {
+                state.counts.search = Some(activity);
+            }
+            let allowance = if offered { self.remaining } else { Some(0) };
+            let over_limit = allowance
+                .is_some_and(|limit| reported.unwrap_or(0).max(search.searches) > u64::from(limit));
+            if success && result.is_ok() && search.searches > 0 {
+                self.turn.searched.store(true, Ordering::Release);
+            }
+            if offered {
+                match result {
+                    Ok(value) => metadata["search"] = value,
+                    Err(err) => state.reason = Some(err.to_string()),
+                }
+                search_events = search.drain_events();
+            }
+            if over_limit || (!offered && search.reads > 0) {
+                state.reason = Some("provider exceeded the remaining search limit".into());
+                state.fault = Some(Fault::Terminal);
+            }
+        } else if state.counts.searches.is_some_and(|n| n > 0) {
+            // The model can report a server-side search even after the grant
+            // has been exhausted. Never continue with dependent host writes.
+            state.reason = Some("provider reported search without an active grant".into());
+            state.fault = Some(Fault::Terminal);
         }
         if success && !state.model_parts.is_empty() {
             metadata["providerReplay"] = Value::Array(state.model_parts);
@@ -283,26 +360,25 @@ impl Exchange {
             }
         }
         if let Some(search) = self.turn.search() {
-            if self.kind == "native_search" {
+            if self.offers_model_search() {
                 search.add_native(api, body, self.remaining, self.force)?;
-            } else if search.mode != Mode::Native {
-                if self.remaining == Some(0) {
-                    if let Some(tools) = body["tools"].as_array_mut() {
-                        tools.retain(|t| {
-                            !matches!(
-                                t["function"]["name"].as_str(),
-                                Some("web_search" | "web_read")
-                            )
-                        });
-                        if tools.is_empty() {
-                            body.as_object_mut()
-                                .ok_or("invalid request")?
-                                .remove("tools");
-                        }
+            } else if self.force && self.remaining != Some(0) {
+                match api {
+                    Api::OpenaiCompletions => {
+                        body["tool_choice"] =
+                            json!({"type":"function","function":{"name":"web_search"}})
                     }
-                } else if self.force {
-                    body["tool_choice"] =
-                        json!({"type":"function","function":{"name":"web_search"}});
+                    Api::OpenaiResponses => {
+                        body["tool_choice"] = json!({"type":"function","name":"web_search"})
+                    }
+                    Api::AnthropicMessages => {
+                        body["tool_choice"] = json!({"type":"tool","name":"web_search"})
+                    }
+                    Api::GoogleGenerativeAi => {
+                        body["toolConfig"]["functionCallingConfig"] =
+                            json!({"mode":"ANY","allowedFunctionNames":["web_search"]})
+                    }
+                    _ => return Err("unsupported search protocol".into()),
                 }
             }
         }
@@ -360,7 +436,7 @@ impl ProviderExchange for Exchange {
                 || self
                     .turn
                     .search()
-                    .is_some_and(|s| s.provider == Vendor::Openrouter)
+                    .is_some_and(|s| s.provider == Some(Vendor::Openrouter))
             {
                 if let Some(parts) = delta["reasoning_details"].as_array() {
                     let details = state
@@ -390,6 +466,10 @@ impl ProviderExchange for Exchange {
                 }
             }
         }
+        let vendor = state
+            .search
+            .as_ref()
+            .and_then(|s| s.route.protocol_provider);
         for raw in [
             v.get("usageMetadata"),
             v.get("usage"),
@@ -399,7 +479,7 @@ impl ProviderExchange for Exchange {
         .into_iter()
         .flatten()
         {
-            state.counts.observe(api, raw);
+            state.counts.observe(api, raw, vendor);
         }
         if let Some(n) = v
             .pointer("/response/tool_usage/web_search/num_requests")

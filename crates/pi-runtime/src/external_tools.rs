@@ -243,6 +243,9 @@ impl ExternalTools {
             event["operationId"] = json!(op.operation_id);
             event["argumentsSha256"] = json!(op.arguments_sha256);
             event["toolCallId"] = json!(op.tool_call_id);
+            if op.is_search() {
+                event["search"] = json!({"route":"host","maxSearches":1});
+            }
         }
         if event.to_string().len() + 1 > super::protocol::MAX_FRAME_BYTES {
             close.close_async().await;
