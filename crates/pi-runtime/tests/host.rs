@@ -11,6 +11,8 @@ use tokio::{
 
 const KEY: &str = "isolated-fixture-token";
 const WAIT: Duration = Duration::from_secs(10);
+// A loaded runner can take long to start a process.
+const START: Duration = Duration::from_secs(60);
 struct Peer {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
@@ -67,10 +69,13 @@ impl Peer {
             }
             None
         };
-        timeout(WAIT, read)
-            .await
-            .unwrap_or(None)
-            .unwrap_or_else(|| panic!("missing {kind}: {:?}", self.seen))
+        let starting = matches!(kind, "ready" | "startup_credential_request");
+        let limit = if starting { START } else { WAIT };
+        match timeout(limit, read).await {
+            Ok(Some(event)) => event,
+            Ok(None) => panic!("stdout closed before {kind}: {:?}", self.seen),
+            Err(_) => panic!("no {kind} within {limit:?}: {:?}", self.seen),
+        }
     }
 
     // Events can overtake the response to the command that caused them.
@@ -204,6 +209,27 @@ async fn respond(mut socket: TcpStream, status: u16, content_type: &str, body: &
     let data=format!("HTTP/1.1 {status} response\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
     socket.write_all(data.as_bytes()).await.unwrap();
     socket.shutdown().await.unwrap();
+}
+
+// Ends the body without a final event. A clean end is a complete HTTP
+// response, the other one stops inside a chunked body.
+async fn cut(mut socket: TcpStream, body: &str, clean: bool) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+    let data = if clean {
+        format!("{head}Connection: close\r\n\r\n{body}")
+    } else {
+        let size = body.len();
+        format!("{head}Transfer-Encoding: chunked\r\n\r\n{size:x}\r\n{body}\r\n")
+    };
+    socket.write_all(data.as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+fn sse(frames: &[Value]) -> String {
+    frames
+        .iter()
+        .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+        .collect()
 }
 
 fn chunk(delta: Value, reason: Value) -> Value {
@@ -349,11 +375,7 @@ async fn interrupted_write_requires_matching_receipt_and_never_reuses_vendor_id(
 }
 
 async fn events(socket: TcpStream, frames: Vec<Value>) {
-    let data = frames
-        .iter()
-        .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
-        .collect::<String>();
-    reply(socket, 200, &data).await;
+    reply(socket, 200, &sse(&frames)).await;
 }
 
 #[tokio::test]
@@ -2193,6 +2215,179 @@ async fn failed_turns_report_a_typed_reason() {
     p.stop().await;
 }
 
+fn retries(p: &Peer) -> usize {
+    let scheduled = |e: &&Value| e["type"] == "retry_scheduled";
+    p.seen.iter().filter(scheduled).count()
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_early_is_a_connection_failure_on_every_protocol() {
+    let created = json!({"type":"response.created","response":{"id":"r"}});
+    let started = json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}});
+    for (api, body) in [
+        ("openai-completions", ": ping\n\n".to_owned()),
+        ("openai-responses", sse(&[created])),
+        ("anthropic-messages", sse(&[started])),
+        ("google-generative-ai", ": ping\n\n".to_owned()),
+    ] {
+        for clean in [false, true] {
+            let mut f = Fixture::new(api, "local").await;
+            f.config["maxRetries"] = json!(1);
+            let mut p = Peer::spawn(&f, false).await;
+            p.prompt("hi").await;
+            for _ in 0..2 {
+                cut(f.request().await.0, &body, clean).await;
+            }
+            let end = p.wait("agent_settled").await;
+            assert_eq!(
+                end["failure"],
+                json!({"kind":"connection","retryable":true}),
+                "{api} clean={clean}: {end}"
+            );
+            assert_eq!(retries(&p), 1);
+            p.stop().await;
+        }
+    }
+
+    // The provider said why before it closed the stream.
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("hi").await;
+    let body = format!(
+        "data: {}\n\n",
+        json!({"error":{"code":"insufficient_quota"}})
+    );
+    cut(f.request().await.0, &body, true).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(
+        end["failure"],
+        json!({"kind":"quota","providerCode":"insufficient_quota","retryable":false})
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn native_search_is_not_paid_again_and_a_refused_repeat_keeps_its_reason() {
+    let mut f = Fixture::new("anthropic-messages", "anthropic").await;
+    f.config["search"] = json!({"provider":"anthropic","mode":"native"});
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("search").await;
+    let body = sse(&[
+        json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use",
+            "name":"web_search","id":"srv_1","input":{"query":"q"}}}),
+        json!({"type":"content_block_stop","index":0}),
+    ]);
+    cut(f.request().await.0, &body, false).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(
+        end["failure"],
+        json!({"kind":"connection","retryable":true})
+    );
+    assert!(p.seen.iter().any(|e| e["type"] == "search_started"));
+    assert_eq!(retries(&p), 0);
+    p.stop().await;
+
+    // The search count of the failed request is unknown, so the limit forbids
+    // the repeat.
+    f.config["search"]["maxSearches"] = json!(3);
+    f.config["sessionId"] = json!("limited");
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("search").await;
+    let limited = r#"{"type":"error","error":{"type":"rate_limit_error"}}"#;
+    reply(f.request().await.0, 429, limited).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["error"], "provider HTTP 429 (rate_limit_error)");
+    assert_eq!(
+        end["failure"],
+        json!({"kind":"rate_limit","httpStatus":429,"providerCode":"rate_limit_error","retryable":true})
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn an_error_that_repeats_the_key_keeps_its_kind_and_status() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let quoted = format!("Incorrect API key provided: {KEY}");
+    for (status, error, failure) in [
+        (
+            401,
+            json!({"code":"invalid_api_key","message":quoted}),
+            json!({"kind":"auth","httpStatus":401,"retryable":false}),
+        ),
+        (
+            401,
+            json!({"code":&KEY[..12],"message":"rejected"}),
+            json!({"kind":"auth","httpStatus":401,"retryable":false}),
+        ),
+        (
+            200,
+            json!({"code":"insufficient_quota","message":quoted}),
+            json!({"kind":"quota","retryable":false}),
+        ),
+    ] {
+        let mut p = Peer::spawn(&f, true).await;
+        p.prompt("hi").await;
+        let (socket, _, _) = f.request().await;
+        let body = json!({"error":error});
+        if status == 200 {
+            chat(socket, vec![body]).await;
+        } else {
+            reply(socket, status, &body.to_string()).await;
+        }
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["failure"], failure, "{end}");
+        assert!(!end.to_string().contains(&KEY[..12]));
+        p.stop().await;
+    }
+    f.clean();
+}
+
+#[tokio::test]
+async fn stop_reasons_that_name_a_failure_are_classified() {
+    let start = json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}});
+    let text = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"par"}});
+    let stop = json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":1}});
+    let full = json!({"kind":"context_overflow","providerCode":"model_context_window_exceeded","retryable":false});
+    for (api, provider, body, failure) in [
+        (
+            "anthropic-messages",
+            "local",
+            sse(&[start, text, stop, json!({"type":"message_stop"})]),
+            full.clone(),
+        ),
+        (
+            "openai-completions",
+            "zai",
+            format!(
+                "data: {}\n\n",
+                chunk(
+                    json!({"content":"par"}),
+                    json!("model_context_window_exceeded")
+                )
+            ),
+            full,
+        ),
+        (
+            "openai-completions",
+            "zai",
+            format!(
+                "data: {}\n\n",
+                chunk(json!({"content":"par"}), json!("network_error"))
+            ),
+            json!({"kind":"connection","providerCode":"network_error","retryable":true}),
+        ),
+    ] {
+        let f = Fixture::new(api, provider).await;
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("hi").await;
+        reply(f.request().await.0, 200, &body).await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["failure"], failure, "{end}");
+        p.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn a_summary_request_that_fails_is_the_reason_unless_the_turn_goes_on() {
     let mut f = Fixture::new("openai-completions", "local").await;
@@ -2209,6 +2404,8 @@ async fn a_summary_request_that_fails_is_the_reason_unless_the_turn_goes_on() {
     reply(f.request().await.0, 400, overflow).await;
     reply(f.request().await.0, 429, limited).await;
     finish(f.request().await.0, "short summary").await;
+    // The compaction does not use up the retry of the request itself.
+    reply(f.request().await.0, 429, limited).await;
     finish(f.request().await.0, &large).await;
     let settled = p.wait("agent_settled").await;
     assert_eq!(settled["outcome"], "completed", "{settled}");
@@ -2240,24 +2437,28 @@ async fn cli_requires_mode_rpc_idle_timeout_proxy_and_search_compaction() {
         .unwrap();
     assert!(!status.success());
 
-    // streamIdleTimeoutMs aborts a stalled SSE body.
-    f.config["maxRetries"] = json!(0);
+    // streamIdleTimeoutMs aborts a stalled SSE body. A timeout is repeated once.
+    f.config["maxRetries"] = json!(3);
     f.config["streamIdleTimeoutMs"] = json!(150);
     let mut p = Peer::spawn(&f, false).await;
     p.prompt("stall").await;
-    let (mut sock, _, _) = f.request().await;
-    sock.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
-    )
-    .await
-    .unwrap();
+    let mut open = vec![];
+    for _ in 0..2 {
+        let (mut sock, _, _) = f.request().await;
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        open.push(sock);
+    }
     let stalled = p.wait("agent_settled").await;
     assert_eq!(stalled["outcome"], "failed");
     assert_eq!(
         stalled["failure"],
         json!({"kind":"timeout","retryable":true})
     );
-    drop(sock);
+    drop(open);
     p.stop().await;
 
     // proxyUrl routes HTTP request through the explicit loopback proxy.
