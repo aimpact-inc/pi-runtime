@@ -3605,27 +3605,25 @@ async fn unconfirmed_writes_among_parallel_calls_give_one_failure() {
     p.prompt("read and send").await;
     let (socket, _, _) = f.request().await;
     chat(socket, vec![calls(&["send", "look", "send"])]).await;
-    let mut asked = vec![];
-    for _ in 0..3 {
-        asked.push(p.wait("external_tool_request").await);
-    }
-    let read = asked.iter().find(|r| r["toolName"] == "look").unwrap();
-    let writes = asked
-        .iter()
-        .filter(|r| r["toolName"] == "send")
-        .collect::<Vec<_>>();
-    assert_eq!(writes.len(), 2);
-    // Neither write is acknowledged. A cancelled read can also remain pending.
-    p.nth("tool_execution_end", 1).await;
-    p.ok(answer(read)).await;
+    // The first write to run out of time ends the others, asked or not.
     let end = p.wait("agent_settled").await;
     assert_eq!(end["outcome"], "failed", "{end}");
     assert_eq!(end["failure"], json!({"kind":"other","retryable":false}));
     let pending = end["pendingOperations"].as_array().unwrap();
-    for write in writes {
+    assert_eq!(pending.len(), 3);
+    for call_id in ["call-0", "call-2"] {
         assert!(pending
             .iter()
-            .any(|op| op["operationId"] == write["operationId"]));
+            .any(|op| op["toolCallId"] == call_id && op["toolName"] == "send"));
+    }
+    for asked in p
+        .seen
+        .iter()
+        .filter(|ev| ev["type"] == "external_tool_request")
+    {
+        assert!(pending
+            .iter()
+            .any(|op| op["operationId"] == asked["operationId"] && op["dispatched"] == true));
     }
     p.ok(json!({"type":"ping"})).await;
     let settled = |e: &&Value| e["type"] == "agent_settled";
