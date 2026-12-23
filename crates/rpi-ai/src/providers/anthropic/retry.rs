@@ -46,8 +46,9 @@ impl ProviderRequestError {
 }
 
 impl From<&AiError> for ProviderRequestError {
-    /// Best-effort projection from an `AiError`. Only `Http` carries the
-    /// status the retry predicate needs; `Abort` is not retryable.
+    /// Best-effort projection from an `AiError`. `Http` and `HttpRetryAfter`
+    /// carry the status (and server retry delay) the retry predicate needs;
+    /// `Abort` is not retryable.
     fn from(err: &AiError) -> Self {
         match err {
             AiError::Http { status, message } => ProviderRequestError {
@@ -55,6 +56,22 @@ impl From<&AiError> for ProviderRequestError {
                 message: message.clone(),
                 retry_after: None,
                 retry_after_ms: None,
+                x_should_retry: None,
+            },
+            AiError::HttpRetryAfter {
+                status,
+                message,
+                retry_after,
+            } => ProviderRequestError {
+                status: Some(*status),
+                message: message.clone(),
+                retry_after: None,
+                retry_after_ms: Some(
+                    retry_after
+                        .as_millis()
+                        .min(u128::from(u64::MAX))
+                        .to_string(),
+                ),
                 x_should_retry: None,
             },
             AiError::Timeout { message } => ProviderRequestError {
@@ -454,5 +471,71 @@ mod tests {
             retry_delay(&err, 5, None).unwrap(),
             Duration::from_millis(8000)
         );
+    }
+
+    #[tokio::test]
+    async fn http_retry_after_ai_error_is_retryable_and_honors_server_delay_and_cap() {
+        let rate_limited = AiError::HttpRetryAfter {
+            status: 429,
+            message: "rate limited".into(),
+            retry_after: Duration::from_millis(15),
+        };
+        let req_err = ProviderRequestError::from(&rate_limited);
+        assert!(req_err.is_retryable());
+        assert_eq!(
+            retry_delay(&req_err, 0, None).unwrap(),
+            Duration::from_millis(15)
+        );
+
+        let bad_request = AiError::HttpRetryAfter {
+            status: 400,
+            message: "bad".into(),
+            retry_after: Duration::from_secs(1),
+        };
+        assert!(!ProviderRequestError::from(&bad_request).is_retryable());
+
+        let too_long = AiError::HttpRetryAfter {
+            status: 429,
+            message: "rate limited".into(),
+            retry_after: Duration::from_secs(120),
+        };
+        let capped = retry_provider_request::<u32, _, _>(
+            || async { Err(too_long.clone()) },
+            Some(2),
+            Some(Duration::from_secs(60)),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(capped, AiError::Provider { ref code, .. } if code == "retry_after_exceeds_cap"),
+            "{capped:?}"
+        );
+
+        let attempts = Arc::new(AtomicU32::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+        let value = retry_provider_request(
+            move || {
+                let attempts = Arc::clone(&attempts_clone);
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(AiError::HttpRetryAfter {
+                            status: 503,
+                            message: "busy".into(),
+                            retry_after: Duration::from_millis(10),
+                        })
+                    } else {
+                        Ok(99u32)
+                    }
+                }
+            },
+            Some(2),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, 99);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }
