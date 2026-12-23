@@ -338,14 +338,16 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
     check_keywords(root, &schemas)
 }
 
-fn compile(definition: &ExternalToolDefinition) -> Result<Validator, AgentError> {
-    let name = &definition.name;
-    if name.is_empty()
-        || name.len() > 64
-        || !name
+pub(crate) fn valid_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+}
+
+fn compile(definition: &ExternalToolDefinition) -> Result<Validator, AgentError> {
+    let name = &definition.name;
+    if !valid_tool_name(name) {
         return Err(invalid(
             "external tool name must contain 1..64 ASCII letters, digits, '_' or '-'",
         ));

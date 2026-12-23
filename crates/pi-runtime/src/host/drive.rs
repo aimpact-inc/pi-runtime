@@ -120,7 +120,7 @@ impl Turn {
         db.append(
             message,
             &meta,
-            |name| self.registry.safe.contains(name),
+            |name| self.replay_safe(name),
             queued.as_deref(),
         )
     }
@@ -149,7 +149,7 @@ impl Turn {
         db.append(
             &AgentMessage::ToolResult(Box::new(result)),
             &meta,
-            |_| false,
+            |_| None,
             None,
         )?;
         self.publish_committed_search(&meta).await;
@@ -336,6 +336,8 @@ impl Turn {
             return Ok("completed");
         }
         let tools = self.tools()?;
+        self.offered
+            .get_or_init(|| tools.iter().map(|t| t.schema().name.clone()).collect());
         if matches!(action, Action::Resume) {
             recovery::dispatch_reserved(&self, &tools).await?;
         }

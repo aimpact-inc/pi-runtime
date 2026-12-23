@@ -459,7 +459,7 @@ impl Turn {
                 shared.journal.append(
                     &AgentMessage::Assistant(Box::new(message)),
                     &paused_meta,
-                    |_| false,
+                    |name| self.replay_safe(name),
                     None,
                 )?;
                 continue;
