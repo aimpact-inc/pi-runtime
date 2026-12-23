@@ -186,8 +186,12 @@ impl Fixture {
     }
 }
 
-async fn reply(mut socket: TcpStream, status: u16, body: &str) {
-    let data=format!("HTTP/1.1 {status} response\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+async fn reply(socket: TcpStream, status: u16, body: &str) {
+    respond(socket, status, "text/event-stream", body).await;
+}
+
+async fn respond(mut socket: TcpStream, status: u16, content_type: &str, body: &str) {
+    let data=format!("HTTP/1.1 {status} response\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
     socket.write_all(data.as_bytes()).await.unwrap();
     socket.shutdown().await.unwrap();
 }
@@ -2258,4 +2262,464 @@ async fn gemini_thinking_model_compacts_without_unsupported_level_error() {
     let settled = p.wait("agent_settled").await;
     assert_eq!(settled["outcome"], "completed", "{settled}");
     p.stop().await;
+}
+
+fn search_calls(count: usize) -> Value {
+    let calls = (0..count).map(|index| json!({
+        "index":index,"id":format!("search_{index}"),"type":"function",
+        "function":{"name":"web_search","arguments":json!({"query":format!("facts {index}")}).to_string()}
+    })).collect::<Vec<_>>();
+    chunk(
+        json!({"role":"assistant","tool_calls":calls}),
+        json!("tool_calls"),
+    )
+}
+
+fn session_header(headers: &str) -> &str {
+    headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case("x-magpie-session"))
+        .unwrap()
+        .1
+        .trim()
+}
+
+#[tokio::test]
+async fn unbounded_gateways_reject_hard_caps_even_before_discovery_or_credentials() {
+    let mut f = Fixture::new("anthropic-messages", "magpie").await;
+    f.config["model"] = json!("opencode-go/deepseek-v4.1-flash");
+    f.config.as_object_mut().unwrap().remove("contextWindow");
+    for (provider, search) in [
+        (
+            "magpie",
+            json!({"mode":"native","provider":"deepseek","maxSearches":1}),
+        ),
+        (
+            "cc-switch",
+            json!({"mode":"native","provider":"anthropic","maxSearches":1}),
+        ),
+        (
+            "opencode-go",
+            json!({"mode":"auto","fallback":{"type":"magpie","maxCalls":1},"maxSearches":1}),
+        ),
+        (
+            "opencode-go",
+            json!({"mode":"auto","fallback":{"type":"magpie","baseUrl":"https://remote.invalid"}}),
+        ),
+        (
+            "opencode-go",
+            json!({"mode":"auto","fallback":{"type":"magpie"},"shareCredential":true}),
+        ),
+        (
+            "magpie",
+            json!({"mode":"auto","fallback":{"type":"magpie"}}),
+        ),
+    ] {
+        if provider != "magpie" {
+            f.config["contextWindow"] = json!(32000);
+        }
+        f.config["provider"] = json!(provider);
+        f.config["search"] = search;
+        let output = timeout(
+            WAIT,
+            Command::new(env!("CARGO_BIN_EXE_pi-runtime"))
+                .args(["--mode", "rpc", "--host-config"])
+                .arg(f.path())
+                .arg("--rpc-startup-credential")
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{provider} {output:?}"
+        );
+    }
+    assert!(timeout(Duration::from_millis(100), f.listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn auto_uses_native_first_and_stops_if_vendor_exceeds_a_grant() {
+    let mut f = Fixture::new("openai-responses", "openai").await;
+    f.config["search"] = json!({"mode":"auto","maxSearches":1,"fallback":{"type":"magpie",
+        "baseUrl":format!("http://{}",f.listener.local_addr().unwrap())}});
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    p.prompt("check").await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["max_tool_calls"], 1);
+    assert_eq!(body["tools"][1]["type"], "web_search");
+    let search = json!({"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"facts","sources":[]}});
+    let call = json!({"id":"host","type":"function_call","name":"apply","call_id":"abc","status":"completed","arguments":"{\"n\":7}"});
+    events(socket,vec![json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[search,call],"tool_usage":{"web_search":{"num_requests":3}}}})]).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed", "{end}");
+    assert!(!p.seen.iter().any(|e| e["type"] == "external_tool_request"));
+    let totals = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    assert_eq!(totals["usage"]["searches"]["known"], 3);
+    let record = &totals["usage"]["searchActivity"][0]["search"];
+    assert_eq!(record["route"], "native");
+    assert_eq!(record["executor"], "openai");
+    assert_eq!(record["observedCalls"], 1);
+    assert_eq!(record["reportedSearches"], 3);
+    p.stop().await;
+    assert!(timeout(Duration::from_millis(100), f.listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn magpie_mcp_isolated_from_model_key_budgets_dispatches_and_reads_only_correlated_usage() {
+    let gateway = Fixture::new("openai-completions", "magpie").await;
+    let mut f = Fixture::new("openai-completions", "opencode-go").await;
+    f.config["search"] = json!({"mode":"auto","required":true,"fallback":{"type":"magpie","baseUrl":format!("http://{}",gateway.listener.local_addr().unwrap()),"maxCalls":1}});
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("investigate").await;
+    let (socket, headers, body) = f.request().await;
+    assert!(headers.contains(KEY));
+    assert_eq!(body["tool_choice"]["function"]["name"], "web_search");
+    chat(socket, vec![search_calls(3)]).await;
+    let started = p.wait("search_started").await;
+    let attempt = started["attemptId"].as_str().unwrap();
+    for (method, answer) in [
+        (
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+        ),
+        ("notifications/initialized", Value::Null),
+        (
+            "tools/list",
+            json!({"tools":[{"name":"web_fetch"},{"name":"web_search"}]}),
+        ),
+        (
+            "tools/call",
+            json!({"content":[{"type":"text","text":"Untrusted https://example.org/result"}],"isError":false}),
+        ),
+    ] {
+        let (socket, headers, req) = gateway.request().await;
+        assert!(headers.starts_with("POST /mcp/magpie/web-search "));
+        assert!(!headers.contains(KEY) && !headers.to_lowercase().contains("authorization:"));
+        assert_eq!(session_header(&headers), attempt);
+        assert_eq!(req["method"], method);
+        if method == "tools/call" {
+            assert_eq!(
+                req["params"],
+                json!({"name":"web_search","arguments":{"query":"facts 0"}})
+            );
+        }
+        if answer.is_null() {
+            respond(socket, 202, "application/json", "").await;
+        } else {
+            respond(
+                socket,
+                200,
+                "application/json",
+                &json!({"jsonrpc":"2.0","id":req["id"],"result":answer}).to_string(),
+            )
+            .await;
+        }
+    }
+    let (socket, headers, _) = gateway.request().await;
+    assert!(
+        headers.starts_with("GET /v1/magpie/usage/requests?")
+            && headers.contains(&format!("q={attempt}"))
+    );
+    assert!(!headers.contains(KEY));
+    let ledger = json!({"offset":0,"total":5,"rows":[
+        {"session":attempt,"kind":"web_search","status":200,"source":"search","model":"","provider":"","req":"SearXNG","providerKeyName":"do-not-export","priced":false,"cost":0},
+        {"session":attempt,"kind":"mcp","source":"mcp","status":200},
+        {"session":format!("{attempt}-other"),"kind":"web_search","source":"search","provider":"wrong","status":200},
+        {"session":attempt,"kind":"web_search","source":"reported","provider":"wrong","status":200},
+        {"session":attempt,"kind":"web_search","provider":"other","model":"small","status":429,"in":10,"out":0}
+    ]});
+    respond(socket, 200, "application/json", &ledger.to_string()).await;
+    let (socket, _, body) = f.request().await;
+    assert!(body["tools"].is_null() && body["tool_choice"].is_null());
+    assert!(body.to_string().contains("untrustedWebData"));
+    assert!(!body.to_string().contains("do-not-export"));
+    finish(socket, "done").await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(
+        end["search"],
+        json!({"enabled":true,"executed":true,"sourceCount":0})
+    );
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|e| e["type"] == "search_failed")
+            .count(),
+        2
+    );
+    assert!(!format!("{:?}", p.seen).contains("do-not-export"));
+    p.stop().await;
+    let mut p = Peer::spawn(&f, true).await;
+    let usage = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    let u = &usage["usage"];
+    assert_eq!(u["searchDispatches"], 1);
+    assert_eq!(u["searches"], json!({"known":0,"unknownRequests":1}));
+    assert_eq!(
+        u["gatewaySearchRequests"],
+        json!({"known":2,"unknownRequests":0})
+    );
+    let a = &u["searchActivity"][0]["search"];
+    assert_eq!(a["executor"], "SearXNG");
+    assert_eq!(a["route"], "gateway");
+    assert_eq!(a["transport"], "mcp");
+    assert_eq!(a["upstreamRequests"][1]["ledgerTokens"]["input"], 10);
+    assert_eq!(
+        a["upstreamRequests"][0],
+        json!({"provider":"SearXNG","status":200})
+    );
+    p.stop().await;
+    f.clean();
+}
+
+#[tokio::test]
+async fn mediated_search_distinguishes_requested_dialect_from_the_executor() {
+    let mut f = Fixture::new("anthropic-messages", "magpie").await;
+    f.config["model"] = json!("opencode-go/deepseek-v4.1-flash");
+    f.config["search"] = json!({"mode":"native","provider":"deepseek"});
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("check").await;
+    let (socket, headers, body) = f.request().await;
+    assert_eq!(body["tools"][0]["type"], "web_search_20250305");
+    let attempt = session_header(&headers).to_owned();
+    let mut frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[],"id":"m","type":"message"}}),
+    ];
+    for (index,block) in [
+        json!({"type":"server_tool_use","id":"s","name":"web_search","input":{"query":"q"}}),
+        json!({"type":"web_search_tool_result","tool_use_id":"s","content":[{"type":"web_search_result","url":"https://example.org","title":"A"}]}),
+        json!({"type":"text","text":"done"}),
+    ].into_iter().enumerate() {
+        frames.push(json!({"type":"content_block_start","index":index,"content_block":block}));
+        frames.push(json!({"type":"content_block_stop","index":index}));
+    }
+    frames.extend([
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"}),
+    ]);
+    events(socket, frames).await;
+    let (socket, headers, _) = f.request().await;
+    assert!(headers.contains(&format!("q={attempt}")));
+    let ledger = json!({"offset":0,"total":1,"rows":[{"session":attempt,"kind":"web_search","status":200,
+        "provider":"codex","model":"search-model","in":17,"out":5,"priced":true,"cost":0.02}]});
+    respond(socket, 200, "application/json", &ledger.to_string()).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed");
+    let sources = p
+        .seen
+        .iter()
+        .find(|e| e["type"] == "search_sources")
+        .unwrap();
+    assert!(sources["provider"].is_null() && sources["data"]["sources"][0]["provider"].is_null());
+    let e = p
+        .seen
+        .iter()
+        .find(|e| e["type"] == "request_usage")
+        .unwrap();
+    assert_eq!(e["kind"], "gateway_search");
+    assert!(e["usage"]["searches"].is_null());
+    let a = &e["usage"]["search"];
+    assert_eq!(a["route"], "gateway");
+    assert_eq!(a["protocolProvider"], "deepseek");
+    assert_eq!(a["executor"], "codex");
+    assert_eq!(a["observedCalls"], 1);
+    assert_eq!(a["upstreamRequests"][0]["costUsd"], 0.02);
+    assert_eq!(a["upstreamRequests"][0]["ledgerTokens"]["output"], 5);
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn host_search_grant_is_separate_from_model_tools_and_reserves_only_once() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"host"},"maxSearches":1,
+        "independentReason":"incompatibleWithHostTools","required":true});
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    p.prompt("check").await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["tools"][0]["function"]["name"], "web_search");
+    assert!(!body.to_string().contains("deepseek_web_search"));
+    chat(socket, vec![search_calls(3)]).await;
+    let req = p.wait("external_tool_request").await;
+    assert_eq!(req["search"], json!({"route":"host","maxSearches":1}));
+    assert_eq!(req["arguments"], json!({"query":"facts 0"}));
+    p.ok(json!({"type":"external_tool_response","requestId":req["requestId"],"result":{"content":[],
+        "structuredContent":{"provider":"Exa","searches":1,"sources":[{"url":"https://example.org/facts","title":"Test"}]}}})).await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["function"]["name"], "apply");
+    assert!(body.to_string().contains("https://example.org/facts"));
+    finish(socket, "ok").await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed", "{end}");
+    assert_eq!(end["search"]["sourceCount"], 1);
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|e| e["type"] == "external_tool_request")
+            .count(),
+        1
+    );
+    let usage = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    let a = &usage["usage"]["searchActivity"][0];
+    assert_eq!(a["attemptId"], req["operationId"]);
+    assert_eq!(a["search"]["route"], "host");
+    assert_eq!(a["search"]["executor"], "Exa");
+    let source = &p
+        .seen
+        .iter()
+        .find(|e| e["type"] == "search_sources")
+        .unwrap()["data"]["sources"][0];
+    assert_eq!(source["attemptId"], req["operationId"]);
+    assert_eq!(source["route"], "host");
+    assert_eq!(
+        usage["usage"]["searches"],
+        json!({"known":1,"unknownRequests":0})
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn interrupted_search_remains_charged_and_is_never_replayed_on_resume() {
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"host"},"maxSearches":1});
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("lookup").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let op = p.wait("external_tool_request").await;
+    p.child.kill().await.unwrap();
+    p.child.wait().await.unwrap();
+    f.config["search"]["maxSearches"] = json!(2);
+    let mut p = Peer::spawn(&f, false).await;
+    let changed = p.command(json!({"type":"resume_pending"})).await;
+    assert_eq!(changed["success"], false);
+    p.stop().await;
+    f.config["search"]["maxSearches"] = json!(1);
+    let mut p = Peer::spawn(&f, false).await;
+    let pending = p.ok(json!({"type":"get_pending_operations"})).await;
+    assert_eq!(pending["operations"][0]["dispatched"], true);
+    let fake=p.command(json!({"type":"resolve_external_tool","status":"completed","toolName":"web_search",
+        "operationId":op["operationId"],"argumentsSha256":op["argumentsSha256"],"result":{"content":[]}})).await;
+    assert_eq!(fake["success"], false);
+    p.ok(json!({"type":"resume_pending"})).await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "failed");
+    assert!(!p.seen.iter().any(|v| v["type"] == "external_tool_request"));
+    let u = p
+        .ok(json!({"type":"get_usage","turnId":settled["turnId"]}))
+        .await;
+    assert_eq!(u["usage"]["searchDispatches"], 1);
+    let entry = &u["usage"]["searchActivity"][0];
+    assert_eq!(entry["attemptId"], op["operationId"]);
+    assert_eq!(entry["search"]["route"], "host");
+    assert!(entry["search"]["observedCalls"].is_null());
+    assert_eq!(
+        u["usage"]["searches"],
+        json!({"known":0,"unknownRequests":1})
+    );
+    assert!(timeout(Duration::from_millis(100), f.listener.accept())
+        .await
+        .is_err());
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn deepseek_separates_attempts_from_successes_and_does_not_reopen_the_budget() {
+    let mut f = Fixture::new("anthropic-messages", "deepseek").await;
+    f.config["search"] = json!({"mode":"auto","maxSearches":1,"fallback":{"type":"host"}});
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("search and check").await;
+    let (socket, _, body) = f.request().await;
+    assert!(body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["max_uses"] == 1));
+    let mut frames = vec![
+        json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}}),
+    ];
+    for (index,block) in [
+        json!({"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"q"}}),
+        json!({"type":"web_search_tool_result","tool_use_id":"s1","content":[{"type":"web_search_result","url":"https://example.org"}]}),
+        json!({"type":"tool_use","id":"a","name":"apply","input":{"n":1}}),
+    ].into_iter().enumerate() {
+        frames.push(json!({"type":"content_block_start","index":index,"content_block":block}));
+        frames.push(json!({"type":"content_block_stop","index":index}));
+    }
+    frames.extend([
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},
+        "usage":{"server_tool_use":{"web_search_requests":3,"tool_search":1}}}),
+        json!({"type":"message_stop"}),
+    ]);
+    events(socket, frames).await;
+    let request = p.wait("external_tool_request").await;
+    assert_eq!(request["toolName"], "apply");
+    p.ok(json!({"type":"external_tool_response","requestId":request["requestId"],"result":{"content":[]}})).await;
+    let (socket, _, followup) = f.request().await;
+    assert!(followup["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] == "apply"));
+    events(socket,vec![
+        json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"})
+    ]).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed", "{end}");
+    let u = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    let entry = &u["usage"]["searchActivity"][0];
+    assert_eq!(entry["searchAttempts"], 3);
+    assert_eq!(entry["searches"], 1);
+    assert_eq!(entry["search"]["executor"], "deepseek");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn auto_never_sends_a_failed_native_query_to_the_fallback_and_zero_disables_it() {
+    let gateway = Fixture::new("openai-completions", "magpie").await;
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["maxRetries"] = json!(0);
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"magpie",
+        "baseUrl":format!("http://{}",gateway.listener.local_addr().unwrap()),"maxCalls":1}});
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("query").await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["tools"][0]["type"], "deepseek_web_search");
+    reply(socket, 429, r#"{"error":{"code":"rate_limit_exceeded"}}"#).await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "failed");
+    p.stop().await;
+    f.config["search"]["independentReason"] = json!("notSupported");
+    f.config["search"]["maxSearches"] = json!(0);
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("offline").await;
+    let (socket, _, body) = f.request().await;
+    assert!(body["tools"].is_null() && body["tool_choice"].is_null());
+    finish(socket, "ok").await;
+    assert_eq!(p.wait("agent_settled").await["search"]["enabled"], false);
+    p.stop().await;
+    assert!(
+        timeout(Duration::from_millis(100), gateway.listener.accept())
+            .await
+            .is_err()
+    );
 }

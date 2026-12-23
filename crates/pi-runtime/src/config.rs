@@ -271,7 +271,10 @@ impl Config {
     pub(crate) fn bind(self, key: Option<SecretKey>) -> Result<Target> {
         if key.is_none()
             && self.search.as_ref().is_some_and(|config| {
-                config.mode != crate::search::Mode::Native && config.max_searches != Some(0)
+                matches!(
+                    config.mode,
+                    crate::search::Mode::Independent | crate::search::Mode::CodingPlan
+                ) && config.max_searches != Some(0)
             })
         {
             return Err("independent search needs an explicitly supplied credential".into());

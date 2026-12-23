@@ -122,7 +122,11 @@ impl Exchange {
         let kind = if summary {
             "compaction"
         } else if native.is_some() {
-            "native_search"
+            if shared.target.config.access() == crate::catalog::Access::Gateway {
+                "gateway_search"
+            } else {
+                "native_search"
+            }
         } else {
             "model"
         };
@@ -130,14 +134,17 @@ impl Exchange {
             shared
                 .journal
                 .start_request(&turn.id, kind, shared.target.config.token_limit)?;
-        let collector = native.map(|s| {
-            Collector::new(
-                s.provider,
-                shared.target.model.api.clone(),
-                &turn.id,
-                &attempt,
-            )
-        });
+        let collector = native
+            .map(|s| -> Result<_> {
+                Ok(Collector::new(
+                    s.vendor()?,
+                    shared.target.model.api.clone(),
+                    &turn.id,
+                    &attempt,
+                    s.route(&shared.target.config),
+                ))
+            })
+            .transpose()?;
         let history = records
             .iter()
             .filter(|r| r.message.is_assistant())
@@ -165,6 +172,28 @@ impl Exchange {
                 ..Default::default()
             }),
         }))
+    }
+
+    pub(crate) fn prepare_context(
+        &self,
+        ctx: &mut rpi_ai::Context,
+        opts: &mut rpi_ai::SimpleStreamOptions,
+    ) {
+        if self.remaining == Some(0) {
+            ctx.tools
+                .retain(|t| !matches!(t.name.as_str(), "web_search" | "web_read"));
+        }
+        if let Some(search) = self.turn.search() {
+            let cfg = &self.turn.shared.target.config;
+            if search.mode == Mode::Native
+                && search.magpie_origin(cfg).is_some()
+                && self.kind == "gateway_search"
+            {
+                opts.headers
+                    .get_or_insert_with(Default::default)
+                    .insert("X-Magpie-Session".into(), self.attempt.clone());
+            }
+        }
     }
 
     pub(crate) fn drain_events(&self) -> Vec<Value> {
@@ -195,19 +224,43 @@ impl Exchange {
         if let Some(search) = state.search.as_mut() {
             paused = search.paused;
             let result = search.close(reply);
-            if success && result.is_ok() {
-                if search.searches > 0 {
-                    self.turn.searched.store(true, Ordering::Release);
-                }
-                if self
+            let reported = state.counts.searches;
+            let mut activity = search.route.activity(search.searches, reported);
+            if self.kind == "gateway_search"
+                && (search.searches > 0 || reported.is_some_and(|n| n > 0))
+            {
+                let target = &self.turn.shared.target;
+                if let Some(origin) = self
                     .turn
                     .search()
-                    .is_some_and(|c| c.provider == Vendor::Openai)
+                    .and_then(|s| s.magpie_origin(&target.config))
                 {
-                    // Count completed Responses calls only after validating the stream.
-                    state.counts.searches = Some(search.searches);
-                    state.counts.page_reads = Some(search.reads);
+                    crate::search::attach_gateway_evidence(
+                        target,
+                        &origin,
+                        &self.attempt,
+                        &mut activity,
+                    )
+                    .await;
                 }
+            }
+            if success
+                && result.is_ok()
+                && self.kind == "native_search"
+                && search.route.protocol_provider == Some(Vendor::Openai)
+            {
+                state.counts.searches.get_or_insert(search.searches);
+                state.counts.page_reads.get_or_insert(search.reads);
+            }
+            state.counts.search = Some(activity);
+            let over_limit = self
+                .remaining
+                .is_some_and(|limit| reported.unwrap_or(0).max(search.searches) > u64::from(limit));
+            if over_limit {
+                state.reason = Some("provider exceeded the remaining search limit".into());
+                state.fault = Some(Fault::Terminal);
+            } else if success && result.is_ok() && search.searches > 0 {
+                self.turn.searched.store(true, Ordering::Release);
             }
             match result {
                 Ok(value) => metadata["search"] = value,
@@ -283,26 +336,25 @@ impl Exchange {
             }
         }
         if let Some(search) = self.turn.search() {
-            if self.kind == "native_search" {
+            if matches!(self.kind, "native_search" | "gateway_search") {
                 search.add_native(api, body, self.remaining, self.force)?;
-            } else if search.mode != Mode::Native {
-                if self.remaining == Some(0) {
-                    if let Some(tools) = body["tools"].as_array_mut() {
-                        tools.retain(|t| {
-                            !matches!(
-                                t["function"]["name"].as_str(),
-                                Some("web_search" | "web_read")
-                            )
-                        });
-                        if tools.is_empty() {
-                            body.as_object_mut()
-                                .ok_or("invalid request")?
-                                .remove("tools");
-                        }
+            } else if self.force && self.remaining != Some(0) {
+                match api {
+                    Api::OpenaiCompletions => {
+                        body["tool_choice"] =
+                            json!({"type":"function","function":{"name":"web_search"}})
                     }
-                } else if self.force {
-                    body["tool_choice"] =
-                        json!({"type":"function","function":{"name":"web_search"}});
+                    Api::OpenaiResponses => {
+                        body["tool_choice"] = json!({"type":"function","name":"web_search"})
+                    }
+                    Api::AnthropicMessages => {
+                        body["tool_choice"] = json!({"type":"tool","name":"web_search"})
+                    }
+                    Api::GoogleGenerativeAi => {
+                        body["toolConfig"]["functionCallingConfig"] =
+                            json!({"mode":"ANY","allowedFunctionNames":["web_search"]})
+                    }
+                    _ => return Err("unsupported search protocol".into()),
                 }
             }
         }
@@ -360,7 +412,7 @@ impl ProviderExchange for Exchange {
                 || self
                     .turn
                     .search()
-                    .is_some_and(|s| s.provider == Vendor::Openrouter)
+                    .is_some_and(|s| s.provider == Some(Vendor::Openrouter))
             {
                 if let Some(parts) = delta["reasoning_details"].as_array() {
                     let details = state
@@ -399,7 +451,9 @@ impl ProviderExchange for Exchange {
         .into_iter()
         .flatten()
         {
-            state.counts.observe(api, raw);
+            state
+                .counts
+                .observe(api, raw, self.turn.search().and_then(|s| s.provider));
         }
         if let Some(n) = v
             .pointer("/response/tool_usage/web_search/num_requests")

@@ -341,6 +341,7 @@ impl Turn {
                     default_convert_to_llm(records.iter().map(|r| r.message.clone()).collect());
             }
             let exchange = Exchange::begin(self.clone(), &records, summary)?;
+            exchange.prepare_context(&mut ctx, &mut opts);
             opts.exchange = Some(exchange.clone());
             let mut inner = shared
                 .target

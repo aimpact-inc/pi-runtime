@@ -31,7 +31,7 @@ pub(crate) struct Shared {
     pub target: Target,
     pub journal: Journal,
     pub writer: RpcWriter,
-    external: Arc<ExternalTools>,
+    pub(crate) external: Arc<ExternalTools>,
 }
 
 #[derive(Clone, Default)]
@@ -235,9 +235,14 @@ impl Host {
                     self.answer(msg, Ok(json!({"resumed":false}))).await;
                     return Ok(());
                 };
-                if db.pending()?.iter().any(|op| op.dispatched) {
+                if db
+                    .pending()?
+                    .iter()
+                    .any(|op| op.dispatched && !op.is_search())
+                {
                     return Err("resolve pending operations before resuming".into());
                 }
+                db.check_search_grant(&saved, self.shared.target.config.search.as_ref())?;
                 turn_id = saved;
                 Action::Resume
             }
@@ -246,7 +251,7 @@ impl Host {
                     return Err("interrupted turn must be resolved first".into());
                 }
                 let (qid, text) = db.next_queued("followUp")?.ok_or("no follow-up queued")?;
-                db.begin_prompt(&turn_id, text, Some(&qid))?;
+                db.begin_prompt(&turn_id, text, Some(&qid), &self.shared.target.config)?;
                 db.pause(false)?;
                 Action::Prompt
             }
@@ -267,7 +272,7 @@ impl Host {
                     .input
                     .contains(&rpi_ai::InputModality::Image);
                 let content = parse_user_content(msg, allow_images)?;
-                db.begin_prompt(&turn_id, content, None)?;
+                db.begin_prompt(&turn_id, content, None, &self.shared.target.config)?;
                 Action::Prompt
             }
         };
@@ -401,7 +406,7 @@ impl Host {
         if result == "completed" && !db.paused()? {
             if let Some((qid, text)) = db.next_queued("followUp")? {
                 let next = id();
-                db.begin_prompt(&next, text, Some(&qid))?;
+                db.begin_prompt(&next, text, Some(&qid), &self.shared.target.config)?;
                 self.begin(
                     Turn::new(self.shared.clone(), self.registry.clone(), next),
                     drive::Action::Prompt,
@@ -494,6 +499,7 @@ async fn serve(args: &[String]) -> Result<()> {
         "sessionId": shared.target.config.session_id,
         "route":{"access":shared.target.config.access(),"provider":shared.target.config.provider,"plan":shared.target.config.plan,"api":shared.target.config.api,
             "model":shared.target.config.model,"contextWindow":shared.target.config.context_window,"maxTokens":shared.target.config.max_tokens},
+        "searchRoute": shared.target.config.search.as_ref().map(|s| s.route(&shared.target.config)),
         "pendingOperations": shared.journal.pending()?,
         "pendingResume": shared.journal.active_turn()?.is_some(),
         "queuePaused": shared.journal.paused()?,
