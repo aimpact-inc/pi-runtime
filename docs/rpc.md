@@ -117,15 +117,15 @@ When a definition or its schema is refused, no tool of the batch is registered a
 
 ### Arguments validated by the host
 
-By default a call that does not match `inputSchema` goes back to the model as an error result, and the host never sees it. A host that can repair common mistakes, such as an array sent as a JSON string, declares the tool with `"hostValidates": true`:
+By default an argument object that fails `inputSchema` validation goes back to the model as a tool error. The host may see argument previews and start events, but receives no `external_tool_request` for that call. A host that can repair common mistakes, such as an array sent as a JSON string, can declare `"hostValidates": true`.
 
 ```json
 {"name":"edit","description":"Edit a file","inputSchema":{"type":"object","properties":{"edits":{"type":"array"}},"required":["edits"]},"hostValidates":true}
 ```
 
-- The runtime only requires the arguments to be a JSON object. Anything else still goes back to the model as an error result.
-- `external_tool_request.arguments` holds the JSON object the model sent, without conversion, and `argumentsSha256` covers that value. Use this digest in `resolve_external_tool`, not one of the repaired arguments.
-- The host must validate the arguments before execution. Answer with `error` to let the model correct a call that cannot be repaired.
+- After the provider adapter parses the call, the runtime requires a JSON object. Other JSON values produce a tool error without dispatch. A malformed provider frame can fail the turn earlier, for example when Gemini sends non-object `functionCall.args`.
+- `external_tool_request.arguments` holds the JSON object the model sent, without conversion, and `argumentsSha256` covers that value. Keep the original digest for `resolve_external_tool`, even after repairing the arguments.
+- The host must validate and authorize the final arguments before executing the tool. Answer with `error` if the call cannot be repaired or approved.
 - `inputSchema` is still checked at registration and sent to the model. `hostValidates` itself is never sent to the provider.
 - Recovery follows the current registration. Declare the field again after a restart, or a pending call that does not match the schema fails when it is reissued.
 
