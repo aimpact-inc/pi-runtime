@@ -516,7 +516,7 @@ impl Connection {
             .or_else(|| route.map(|r| r.base_url))
             .filter(|v| !v.is_empty())
             .ok_or("this provider needs an explicit baseUrl")?;
-        let url = config::endpoint(base, true)?;
+        let url = reqwest::Url::parse(base).map_err(|_| "invalid endpoint")?;
         let built_in_local = preset.is_some_and(|p| p.access != Access::Api);
         let local = self
             .local
@@ -544,7 +544,7 @@ impl Connection {
 pub(crate) async fn resolve(
     mut doc: Value,
     handoff: bool,
-) -> Result<(config::Config, Option<String>)> {
+) -> Result<(config::Config, Option<config::SecretKey>)> {
     let mut conn: Connection = serde_json::from_value(doc.clone())?;
     let discover = conn.provider == "magpie"
         && (conn.api.is_none()
@@ -561,7 +561,7 @@ pub(crate) async fn resolve(
         if !local && key.is_none() {
             return Err("remote model discovery needs a gateway key".into());
         }
-        let list = discovery::fetch(&conn, key.as_deref()).await?;
+        let list = discovery::fetch(&conn, key.as_deref().map(|k| k.as_str())).await?;
         let row = list
             .iter()
             .find(|r| r.id == model)

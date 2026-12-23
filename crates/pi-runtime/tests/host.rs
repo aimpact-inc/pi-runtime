@@ -1816,3 +1816,446 @@ async fn chat_search_controls_counts_and_native_only_openrouter_replay() {
         p.stop().await;
     }
 }
+
+#[tokio::test]
+async fn recovery_preserves_search_metadata_emits_events_and_does_not_double_wrap_is_error() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    let origin = format!("http://{}", f.listener.local_addr().unwrap());
+    f.config["baseUrl"] = json!(format!("{origin}/v1"));
+    f.config["search"] = json!({
+        "provider": "deepseek",
+        "mode": "independent",
+        "independentReason": "notSupported",
+        "shareCredential": true,
+        "endpoint": format!("{origin}/v1/tools/search"),
+        "maxSearches": 2
+    });
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    p.prompt("save then search").await;
+    let (socket, _, _) = f.request().await;
+    chat(
+        socket,
+        vec![chunk(
+            json!({"role":"assistant","tool_calls":[
+                {"index":0,"type":"function","id":"call-apply","function":{"name":"apply","arguments":"{\"n\":1}"}},
+                {"index":1,"type":"function","id":"call-search","function":{"name":"web_search","arguments":"{\"query\":\"rust\"}"}}
+            ]}),
+            json!("tool_calls"),
+        )],
+    )
+    .await;
+    let apply_req = p.wait("external_tool_request").await;
+    // Crash before returning apply result so apply is dispatched & unresolved, web_search is undispatched.
+    p.child.kill().await.unwrap();
+    let _ = p.child.wait().await;
+
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    let ops = p.ok(json!({"type":"get_pending_operations"})).await["operations"].clone();
+    assert_eq!(ops.as_array().unwrap().len(), 2);
+    assert_eq!(ops[0]["operationId"], apply_req["operationId"]);
+    p.ok(json!({
+        "type": "resolve_external_tool",
+        "operationId": ops[0]["operationId"],
+        "toolName": ops[0]["toolName"],
+        "argumentsSha256": ops[0]["argumentsSha256"],
+        "status": "completed",
+        "result": {"isError": true, "content": [{"type": "text", "text": "denied"}]}
+    }))
+    .await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let (search_sock, _, _) = f.request().await;
+    reply(
+        search_sock,
+        200,
+        r#"{"results":[{"url":"https://example.org/r","title":"R","snippet":"s"}]}"#,
+    )
+    .await;
+    let (next_sock, _, next_body) = f.request().await;
+    let messages = next_body["messages"].as_array().unwrap();
+    let apply_msg = messages
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-apply")
+        .unwrap();
+    let apply_text = apply_msg["content"].as_str().unwrap();
+    assert!(!apply_text.starts_with("tool error: "), "{apply_text}");
+    assert!(apply_text.contains("\"denied\""), "{apply_text}");
+    finish(next_sock, "done").await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+    assert_eq!(
+        settled["search"],
+        json!({"enabled":true,"executed":true,"sourceCount":1})
+    );
+    assert!(p
+        .seen
+        .iter()
+        .any(|e| e["type"] == "tool_execution_start" && e["toolCallId"] == "call-search"));
+    assert!(p
+        .seen
+        .iter()
+        .any(|e| e["type"] == "tool_execution_end" && e["toolCallId"] == "call-search"));
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn pause_turn_interrupted_before_continuation_resumes_instead_of_completing() {
+    let mut f = Fixture::new("anthropic-messages", "anthropic").await;
+    f.config["baseUrl"] = json!(format!("http://{}", f.listener.local_addr().unwrap()));
+    f.config["search"] = json!({"provider":"anthropic","mode":"native"});
+    f.config["maxRetries"] = json!(0);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("lookup").await;
+    let (socket, _, _) = f.request().await;
+    let mut paused = vec![
+        json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}}),
+    ];
+    for (i, block) in [
+        json!({"type":"server_tool_use","name":"web_search","id":"srv_p","input":{"query":"q"}}),
+        json!({"type":"web_search_tool_result","tool_use_id":"srv_p","content":[{"type":"web_search_result","title":"t","url":"https://example.org","encrypted_content":"opaque-p"}]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        paused.push(json!({"type":"content_block_start","index":i,"content_block":block}));
+        paused.push(json!({"type":"content_block_stop","index":i}));
+    }
+    paused.push(json!({"type":"message_delta","delta":{"stop_reason":"pause_turn"}}));
+    paused.push(json!({"type":"message_stop"}));
+    events(socket, paused).await;
+    // Fail continuation request immediately.
+    let (fail_sock, _, _) = f.request().await;
+    reply(
+        fail_sock,
+        400,
+        r#"{"error":{"type":"invalid_request_error"}}"#,
+    )
+    .await;
+    let failed = p.wait("agent_settled").await;
+    assert_eq!(failed["outcome"], "failed", "{failed}");
+    p.stop().await;
+
+    let mut p = Peer::spawn(&f, false).await;
+    let state = p.ok(json!({"type":"get_state"})).await;
+    assert!(state["turnId"].is_string(), "{state}");
+    p.ok(json!({"type":"resume_pending"})).await;
+    let (cont_sock, _, body) = f.request().await;
+    assert!(body.to_string().contains("opaque-p"), "{body}");
+    events(
+        cont_sock,
+        vec![
+            json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"resumed ok"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ],
+    )
+    .await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+    let done_state = p.ok(json!({"type":"get_state"})).await;
+    assert!(done_state["turnId"].is_null(), "{done_state}");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn images_require_input_modalities_and_forward_in_tool_results_and_prompts() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    let rejected = p
+        .command(json!({
+            "type": "prompt",
+            "content": [
+                {"type": "text", "text": "inspect"},
+                {"type": "image", "data": "AA==", "mimeType": "image/png"}
+            ]
+        }))
+        .await;
+    assert_eq!(rejected["success"], false, "{rejected}");
+    p.prompt("call tool").await;
+    let (sock, _, _) = f.request().await;
+    chat(sock, vec![tool()]).await;
+    let req = p.wait("external_tool_request").await;
+    let bad_tool = p
+        .command(json!({
+            "type": "external_tool_response",
+            "requestId": req["requestId"],
+            "result": {"content": [{"type": "image", "data": "AA==", "mimeType": "image/png"}]}
+        }))
+        .await;
+    assert_eq!(bad_tool["success"], false, "{bad_tool}");
+    p.ok(json!({
+        "type": "external_tool_response",
+        "requestId": req["requestId"],
+        "result": {"content": [{"type": "text", "text": "text only"}]}
+    }))
+    .await;
+    finish(f.request().await.0, "ok").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+
+    f.config["sessionId"] = json!("vision");
+    f.config["inputModalities"] = json!(["text", "image"]);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.ok(json!({
+        "type": "prompt",
+        "content": [
+            {"type": "text", "text": "inspect"},
+            {"type": "image", "data": "AA==", "mimeType": "image/png"}
+        ]
+    }))
+    .await;
+    let (sock, _, body) = f.request().await;
+    assert!(
+        body.to_string().contains("data:image/png;base64,AA=="),
+        "{body}"
+    );
+    chat(sock, vec![tool()]).await;
+    let req = p.wait("external_tool_request").await;
+    p.ok(json!({
+        "type": "external_tool_response",
+        "requestId": req["requestId"],
+        "result": {"content": [{"type": "image", "data": "AQ==", "mimeType": "image/png"}]}
+    }))
+    .await;
+    let (sock2, _, body2) = f.request().await;
+    assert!(
+        body2.to_string().contains("data:image/png;base64,AQ=="),
+        "{body2}"
+    );
+    finish(sock2, "seen").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn streaming_toolcall_boundaries_and_opt_in_thinking_deltas() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["thinking"] = json!("high");
+    f.config["streamReasoning"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("think and call").await;
+    let (sock, _, _) = f.request().await;
+    chat(sock, vec![tool()]).await;
+    let req = p.wait("external_tool_request").await;
+    p.ok(json!({
+        "type": "external_tool_response",
+        "requestId": req["requestId"],
+        "result": {"content": [{"type": "text", "text": "ok"}]}
+    }))
+    .await;
+    finish(f.request().await.0, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    assert!(p.seen.iter().any(|e| {
+        e["type"] == "message_update"
+            && e["eventType"] == "toolcall_start"
+            && e["assistantMessageEvent"]["toolName"] == "apply"
+            && e.get("message").is_none()
+    }));
+    assert!(p.seen.iter().any(|e| {
+        e["type"] == "message_update"
+            && e["eventType"] == "toolcall_end"
+            && e["assistantMessageEvent"]["id"] == "repeated-id"
+            && e.get("message").is_none()
+    }));
+    assert!(p
+        .seen
+        .iter()
+        .any(|e| e["type"] == "message_update" && e["eventType"] == "thinking_delta"));
+    p.stop().await;
+
+    f.config["sessionId"] = json!("quiet");
+    f.config["streamReasoning"] = json!(false);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("quiet think").await;
+    let (sock, _, _) = f.request().await;
+    chat(
+        sock,
+        vec![chunk(
+            json!({"reasoning_content":"hidden thought","content":"ans"}),
+            json!("stop"),
+        )],
+    )
+    .await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    assert!(!p
+        .seen
+        .iter()
+        .any(|e| e["type"] == "message_update" && e["eventType"] == "thinking_delta"));
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn non_http_and_http_errors_surface_sanitized_reason() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["maxRetries"] = json!(0);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("hi").await;
+    let (sock, _, _) = f.request().await;
+    reply(
+        sock,
+        401,
+        r#"{"error":{"code":"invalid_api_key","message":"secret raw text"}}"#,
+    )
+    .await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "failed");
+    assert_eq!(settled["error"], "provider HTTP 401 (invalid_api_key)");
+    assert!(!settled.to_string().contains("secret raw text"));
+    p.stop().await;
+
+    // Closed port surfaces connection error instead of opaque generic message.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    f.config["sessionId"] = json!("connfail");
+    f.config["baseUrl"] = json!(format!("http://127.0.0.1:{port}/v1"));
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("hi").await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "failed");
+    assert_eq!(settled["error"], "provider connection failed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn cli_requires_mode_rpc_idle_timeout_proxy_and_search_compaction() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    // Missing --mode rpc without --list-models must fail closed.
+    let status = Command::new(env!("CARGO_BIN_EXE_pi-runtime"))
+        .arg("--host-config")
+        .arg(f.path())
+        .status()
+        .await
+        .unwrap();
+    assert!(!status.success());
+
+    // streamIdleTimeoutMs aborts a stalled SSE body.
+    f.config["maxRetries"] = json!(0);
+    f.config["streamIdleTimeoutMs"] = json!(150);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("stall").await;
+    let (mut sock, _, _) = f.request().await;
+    sock.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let stalled = p.wait("agent_settled").await;
+    assert_eq!(stalled["outcome"], "failed");
+    drop(sock);
+    p.stop().await;
+
+    // proxyUrl routes HTTP request through the explicit loopback proxy.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let mut f_proxy = Fixture::new("openai-completions", "local").await;
+    f_proxy.config["baseUrl"] = json!("http://127.0.0.1:9/v1");
+    f_proxy.config["proxyUrl"] = json!(format!("http://{proxy_addr}"));
+    let mut p = Peer::spawn(&f_proxy, false).await;
+    p.prompt("hello proxy").await;
+    let (sock, _) = timeout(WAIT, proxy_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reader = BufReader::new(sock);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    assert!(
+        headers.starts_with("POST http://127.0.0.1:9/v1/chat/completions "),
+        "{headers}"
+    );
+    finish(reader.into_inner(), "via proxy").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+
+    // Search-only history (no opaque replay) compacts while retaining sources in get_messages.
+    let mut f_search = Fixture::new("openai-completions", "zai").await;
+    f_search.config["search"] = json!({"provider":"zai","mode":"native","engine":"search_std"});
+    let mut p = Peer::spawn(&f_search, true).await;
+    let large = "财务报表分析数据 ".repeat(120);
+    for text in ["goal", "research", "latest"] {
+        p.prompt(text).await;
+        let (sock, _, _) = f_search.request().await;
+        if text == "research" {
+            chat(
+                sock,
+                vec![
+                    json!({"choices":[],"web_search":[{"link":"https://example.org/fin","title":"Fin","content":large}]}),
+                    chunk(json!({"content":large}), json!("stop")),
+                ],
+            )
+            .await;
+        } else {
+            finish(sock, "ok").await;
+        }
+        assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    }
+    p.ok(json!({"type":"compact"})).await;
+    let (sock, _, _) = f_search.request().await;
+    finish(sock, "compact summary").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    let msgs = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    assert!(msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["sources"].as_array().is_some_and(|s| s
+            .iter()
+            .any(|item| item["url"] == "https://example.org/fin"))));
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn gemini_thinking_model_compacts_without_unsupported_level_error() {
+    let mut f = Fixture::new("google-generative-ai", "google").await;
+    f.config["baseUrl"] = json!(format!(
+        "http://{}/v1beta",
+        f.listener.local_addr().unwrap()
+    ));
+    f.config["thinking"] = json!("high");
+    let mut p = Peer::spawn(&f, true).await;
+    let large = "detailed gemini history ".repeat(80);
+    for text in ["goal", "old step", "latest"] {
+        p.prompt(text).await;
+        let (sock, _, body) = f.request().await;
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "HIGH"
+        );
+        gemini_stream(
+            sock,
+            &[json!({"candidates":[{"content":{"role":"model","parts":[{"text": if text == "old step" { large.as_str() } else { "ok" }}]},"finishReason":"STOP"}]})],
+        )
+        .await;
+        assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    }
+    p.ok(json!({"type":"compact"})).await;
+    let (sock, _, body) = f.request().await;
+    assert!(
+        body["generationConfig"].get("thinkingConfig").is_none(),
+        "{body}"
+    );
+    gemini_stream(
+        sock,
+        &[json!({"candidates":[{"content":{"role":"model","parts":[{"text":"short summary"}]},"finishReason":"STOP"}]})],
+    )
+    .await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+    p.stop().await;
+}

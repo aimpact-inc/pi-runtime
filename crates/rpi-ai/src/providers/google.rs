@@ -127,7 +127,7 @@ fn request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Result<V
         })).collect();
         body["tools"] = json!([{"functionDeclarations":declarations}]);
     }
-    if model.reasoning {
+    if model.reasoning && opts.reasoning_level() != ThinkingLevel::Off {
         let level = match opts.reasoning_level() {
             ThinkingLevel::Minimal => "MINIMAL",
             ThinkingLevel::Low => "LOW",

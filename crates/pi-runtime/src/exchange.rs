@@ -136,7 +136,6 @@ impl Exchange {
                 shared.target.model.api.clone(),
                 &turn.id,
                 &attempt,
-                shared.writer.clone(),
             )
         });
         let history = records
@@ -168,6 +167,17 @@ impl Exchange {
         }))
     }
 
+    pub(crate) fn drain_events(&self) -> Vec<Value> {
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .search
+            .as_mut()
+            .map(Collector::drain_events)
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn finish(
         &self,
         reply: Option<&mut rpi_ai::AssistantMessage>,
@@ -181,6 +191,7 @@ impl Exchange {
         );
         let mut paused = false;
         let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
+        let mut search_events = Vec::new();
         if let Some(search) = state.search.as_mut() {
             paused = search.paused;
             let result = search.close(reply);
@@ -202,6 +213,7 @@ impl Exchange {
                 Ok(value) => metadata["search"] = value,
                 Err(err) => state.reason = Some(err.to_string()),
             }
+            search_events = search.drain_events();
         }
         if success && !state.model_parts.is_empty() {
             metadata["providerReplay"] = Value::Array(state.model_parts);
@@ -209,6 +221,9 @@ impl Exchange {
             metadata["providerReplay"] = Value::Object(state.chat_fields);
         }
         let s = &self.turn.shared;
+        for ev in search_events {
+            write_line(&s.writer, &ev).await;
+        }
         let event =
             s.journal
                 .finish_request(&self.turn.id, &self.attempt, self.kind, &state.counts)?;
@@ -422,18 +437,100 @@ impl ProviderExchange for Exchange {
                     state.reason = Some(format!("Z.ai quota unavailable (HTTP {status})"));
                     Fault::Terminal
                 } else {
+                    if let Some(code) = safe_error_code(&raw) {
+                        state.reason = Some(format!("provider HTTP {status} ({code})"));
+                    } else {
+                        state.reason = Some(format!("provider HTTP {status}"));
+                    }
                     Fault::classify(Some(*status), &raw)
                 }
             }
-            AiError::Http { status: None, .. } => Fault::Retryable,
+            AiError::Http {
+                status: None,
+                message,
+            } => {
+                state.reason = Some(
+                    if message.contains("timed_out=true") {
+                        "provider request timed out"
+                    } else if message.contains("connect=true") {
+                        "provider connection failed"
+                    } else if message.contains("body=true") {
+                        "provider response stream interrupted"
+                    } else {
+                        "provider transport error"
+                    }
+                    .into(),
+                );
+                Fault::Retryable
+            }
             AiError::Provider { code, message } => {
                 let raw =
                     serde_json::from_str::<Value>(message).unwrap_or_else(|_| json!({"code":code}));
-                Fault::classify(None, &raw)
+                match code.as_str() {
+                    "tls_error" => {
+                        state.reason =
+                            Some("TLS certificate or handshake verification failed".into());
+                        Fault::Terminal
+                    }
+                    "invalid_request" => {
+                        state.reason = Some("invalid HTTP request".into());
+                        Fault::Terminal
+                    }
+                    "invalid_gemini_message" => {
+                        state.reason = Some(message.clone());
+                        Fault::Terminal
+                    }
+                    _ => {
+                        let safe: String = code
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                            .take(64)
+                            .collect();
+                        state.reason = Some(if safe.is_empty() {
+                            "provider error".into()
+                        } else {
+                            format!("provider error ({safe})")
+                        });
+                        Fault::classify(None, &raw)
+                    }
+                }
             }
-            _ => Fault::Terminal,
+            AiError::Sse { .. } => {
+                state.reason = Some("provider event stream error".into());
+                Fault::Terminal
+            }
+            AiError::Auth { .. } => {
+                state.reason = Some("provider authentication failed".into());
+                Fault::Terminal
+            }
+            AiError::Schema { .. } => {
+                state.reason = Some("provider tool arguments failed schema validation".into());
+                Fault::Terminal
+            }
+            AiError::Usage { .. } => {
+                state.reason = Some("provider usage data invalid".into());
+                Fault::Terminal
+            }
+            AiError::Abort { .. } => {
+                state.reason = Some("request aborted".into());
+                Fault::Terminal
+            }
         });
     }
+}
+
+fn safe_error_code(v: &Value) -> Option<String> {
+    let error = v.get("error").unwrap_or(v);
+    ["code", "type"]
+        .into_iter()
+        .filter_map(|field| error.get(field).and_then(Value::as_str))
+        .find(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -463,5 +560,19 @@ mod tests {
             Fault::Overflow
         );
         assert_eq!(Fault::classify(Some(429), &Value::Null), Fault::Retryable);
+    }
+
+    #[test]
+    fn safe_error_code_accepts_ascii_codes_and_rejects_prose() {
+        assert_eq!(
+            safe_error_code(&json!({"error":{"code":"invalid_api_key","message":"secret"}})),
+            Some("invalid_api_key".into())
+        );
+        assert_eq!(
+            safe_error_code(&json!({"error":{"type":"rate_limit_error"}})),
+            Some("rate_limit_error".into())
+        );
+        assert!(safe_error_code(&json!({"error":{"code":"has spaces"}})).is_none());
+        assert!(safe_error_code(&json!({"error":{"message":"only prose"}})).is_none());
     }
 }

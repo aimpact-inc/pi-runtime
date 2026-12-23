@@ -25,7 +25,7 @@ See [API keys, plans and gateways](docs/providers.md) for CC Switch, Gemini, aut
 
 ## Try a local model
 
-Build with stable Rust and a C compiler. Linux builds also require `pkg-config` and OpenSSL development headers. The binary uses the operating system TLS stack through native-tls.
+Build with stable Rust and a C compiler. The binary uses rustls (TLS 1.3 and TLS 1.2) with the operating system certificate store through rustls-native-certs.
 
 ```sh
 cargo build --locked --release -p pi-runtime

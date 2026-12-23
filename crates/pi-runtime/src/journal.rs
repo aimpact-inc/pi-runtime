@@ -298,10 +298,14 @@ impl Journal {
     pub(crate) fn begin_prompt(
         &self,
         turn: &str,
-        text: String,
+        content: rpi_ai::UserContent,
         queued: Option<&str>,
     ) -> Result<()> {
-        let user = AgentMessage::User(rpi_ai::UserMessage::new(text, crate::now_ms()));
+        let user = AgentMessage::User(rpi_ai::UserMessage {
+            role: rpi_ai::types::UserRole,
+            content,
+            timestamp: crate::now_ms(),
+        });
         self.transaction(|tx| {
             if tx.execute(
                 "UPDATE turn_state SET turn=? WHERE id=1 AND turn IS NULL",
@@ -328,8 +332,21 @@ impl Journal {
 
     pub(crate) fn settle(&self, turn: &str, paused: bool) -> Result<()> {
         self.transaction(|tx| {
-            tx.execute("UPDATE turn_state SET paused=paused OR ?, turn=CASE WHEN NOT EXISTS(SELECT 1 FROM operations) THEN NULL ELSE turn END WHERE turn=?",
-                params![paused,turn])?;
+            let has_ops = tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])?;
+            let trailing_paused = tx
+                .query_row(
+                    "SELECT metadata FROM messages WHERE active=1 ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|meta| meta["paused"] == true);
+            let keep_turn = has_ops || trailing_paused;
+            tx.execute(
+                "UPDATE turn_state SET paused=paused OR ?, turn=CASE WHEN ? THEN turn ELSE NULL END WHERE turn=?",
+                params![paused, keep_turn, turn],
+            )?;
             Ok(())
         })
     }
@@ -345,26 +362,29 @@ impl Journal {
         self.transaction(|tx| Ok(tx.query_row("SELECT paused FROM turn_state", [], |r| r.get(0))?))
     }
 
-    pub(crate) fn enqueue(&self, kind: &str, text: &str) -> Result<String> {
+    pub(crate) fn enqueue(&self, kind: &str, content: &rpi_ai::UserContent) -> Result<String> {
+        let body = serde_json::to_string(content)?;
         self.transaction(|tx| {
             let entry = id();
             tx.execute(
                 "INSERT INTO queue(id,kind,body) VALUES(?,?,?)",
-                params![entry, kind, text],
+                params![entry, kind, body],
             )?;
             Ok(entry)
         })
     }
 
-    pub(crate) fn next_queued(&self, kind: &str) -> Result<Option<(String, String)>> {
+    pub(crate) fn next_queued(&self, kind: &str) -> Result<Option<(String, rpi_ai::UserContent)>> {
         self.transaction(|tx| {
-            Ok(tx
+            let row: Option<(String, String)> = tx
                 .query_row(
                     "SELECT id,body FROM queue WHERE kind=? ORDER BY seq LIMIT 1",
                     [kind],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?)
+                .optional()?;
+            row.map(|(id, body)| Ok((id, serde_json::from_str(&body)?)))
+                .transpose()
         })
     }
 

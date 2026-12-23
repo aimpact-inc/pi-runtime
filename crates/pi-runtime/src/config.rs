@@ -6,11 +6,14 @@ use rpi_ai::providers::{
     anthropic::AnthropicProvider, openai_completions::OpenAiCompletionsProvider,
     openai_responses::OpenAiResponsesProvider,
 };
-use rpi_ai::{Api, Model, Provider, StreamingProtocolCompat, ThinkingLevel};
+use rpi_ai::{Api, InputModality, Model, Provider, StreamingProtocolCompat, ThinkingLevel};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zeroize::Zeroizing;
+
+pub(crate) type SecretKey = Arc<Zeroizing<String>>;
 
 pub fn read_credential() -> Option<String> {
     let mut stdout = std::io::stdout().lock();
@@ -28,10 +31,16 @@ pub fn read_credential() -> Option<String> {
     if !(1..=65536).contains(&length) {
         return None;
     }
-    let mut bytes = vec![0; length];
+    let mut bytes = Zeroizing::new(vec![0; length]);
     input.read_exact(&mut bytes).ok()?;
-    let key = String::from_utf8(bytes).ok()?;
-    (!key.trim().is_empty() && !key.chars().any(char::is_control)).then_some(key)
+    let key = String::from_utf8(std::mem::take(&mut *bytes)).ok()?;
+    if !key.trim().is_empty() && !key.chars().any(char::is_control) {
+        Some(key)
+    } else {
+        let mut rejected = key;
+        zeroize::Zeroize::zeroize(&mut rejected);
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -59,6 +68,13 @@ pub(crate) struct Config {
     pub token_limit: Option<u64>,
     pub max_retries: Option<u32>,
     pub timeout_ms: Option<u64>,
+    pub stream_idle_timeout_ms: Option<u64>,
+    pub input_modalities: Option<Vec<InputModality>>,
+    #[serde(default)]
+    pub stream_reasoning: bool,
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub use_system_proxy: bool,
     pub search: Option<SearchConfig>,
 }
 
@@ -74,7 +90,7 @@ pub(crate) struct Target {
     pub provider: Arc<dyn Provider>,
     pub client: reqwest::Client,
     pub config: Config,
-    pub key: Option<String>,
+    pub key: Option<SecretKey>,
 }
 
 pub(crate) fn endpoint(url: &str, local: bool) -> Result<reqwest::Url> {
@@ -84,9 +100,10 @@ pub(crate) fn endpoint(url: &str, local: bool) -> Result<reqwest::Url> {
         || parsed.host().is_none()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || !(parsed.scheme() == "https" || local && parsed.scheme() == "http")
+        || !(parsed.scheme() == "https"
+            || (local && parsed.scheme() == "http" && is_loopback(&parsed)))
     {
-        return Err("endpoints require HTTPS except explicitly local HTTP; credentials, query and fragments are not permitted".into());
+        return Err("endpoints require HTTPS except explicitly local loopback HTTP; credentials, query and fragments are not permitted".into());
     }
     Ok(parsed)
 }
@@ -100,18 +117,46 @@ pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-pub(crate) fn startup_key(handoff: bool) -> Result<Option<String>> {
+pub(crate) fn startup_key(handoff: bool) -> Result<Option<SecretKey>> {
     if handoff {
-        Ok(Some(read_credential().ok_or("invalid startup credential")?))
+        Ok(Some(Arc::new(Zeroizing::new(
+            read_credential().ok_or("invalid startup credential")?,
+        ))))
     } else {
         Ok(None)
     }
 }
 
 pub(crate) fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    http_client_for("", None, false)
+}
+
+pub(crate) fn http_client_for(
+    base_url: &str,
+    proxy_url: Option<&str>,
+    use_system_proxy: bool,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(raw) = proxy_url {
+        let parsed = reqwest::Url::parse(raw).map_err(|_| "invalid proxyUrl")?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+            return Err("proxyUrl must use http:// or https:// with a host".into());
+        }
+        let proxy = reqwest::Proxy::all(parsed.as_str()).map_err(|_| "invalid proxyUrl")?;
+        builder = builder.proxy(proxy);
+    } else if use_system_proxy {
+        match rpi_ai::http::resolve_http_proxy_url_for_target(base_url, None)? {
+            Some(proxy_url) => {
+                let proxy =
+                    reqwest::Proxy::all(proxy_url.as_str()).map_err(|_| "invalid system proxy")?;
+                builder = builder.proxy(proxy);
+            }
+            None => builder = builder.no_proxy(),
+        }
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|_| "cannot create HTTP client".into())
 }
@@ -147,10 +192,28 @@ impl Config {
             || self.compact_at == Some(0)
             || self.max_retries.is_some_and(|n| n > 10)
             || self.timeout_ms == Some(0)
+            || self.stream_idle_timeout_ms == Some(0)
         {
             return Err(
                 "invalid model, context window, token limit, retry or timeout settings".into(),
             );
+        }
+        if let Some(modalities) = &self.input_modalities {
+            if modalities.is_empty() || !modalities.contains(&InputModality::Text) {
+                return Err("inputModalities must be non-empty and include 'text'".into());
+            }
+        }
+        if self.proxy_url.is_some() && self.use_system_proxy {
+            return Err("specify either proxyUrl or useSystemProxy, not both".into());
+        }
+        if let Some(raw) = &self.proxy_url {
+            let parsed = reqwest::Url::parse(raw).map_err(|_| "invalid proxyUrl")?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+                return Err("proxyUrl must use http:// or https:// with a host".into());
+            }
+        }
+        if self.use_system_proxy {
+            rpi_ai::http::resolve_http_proxy_url_for_target(&self.base_url, None)?;
         }
         if !matches!(
             self.api,
@@ -205,7 +268,7 @@ impl Config {
         prompt
     }
 
-    pub(crate) fn bind(self, key: Option<String>) -> Result<Target> {
+    pub(crate) fn bind(self, key: Option<SecretKey>) -> Result<Target> {
         if key.is_none()
             && self.search.as_ref().is_some_and(|config| {
                 config.mode != crate::search::Mode::Native && config.max_searches != Some(0)
@@ -216,7 +279,11 @@ impl Config {
         if key.is_none() && !self.local {
             return Err("use --rpc-startup-credential for this endpoint".into());
         }
-        let client = http_client()?;
+        let client = http_client_for(
+            &self.base_url,
+            self.proxy_url.as_deref(),
+            self.use_system_proxy,
+        )?;
         let mut model = Model::new(
             &self.model,
             &self.model,
@@ -224,6 +291,16 @@ impl Config {
             &self.provider,
             &self.base_url,
         );
+        if let Some(modalities) = &self.input_modalities {
+            let mut deduped = Vec::new();
+            for modality in modalities {
+                if !deduped.contains(modality) {
+                    deduped.push(*modality);
+                }
+            }
+            model.input = deduped;
+        }
+        let plain_key = key.as_ref().map(|k| k.as_str().to_owned());
         model.context_window = self.context_window;
         model.max_tokens = self.max_tokens;
         model.reasoning = self.thinking.is_some_and(|t| t != ThinkingLevel::Off);
@@ -283,7 +360,7 @@ impl Config {
             Api::OpenaiCompletions => {
                 Arc::new(OpenAiCompletionsProvider::with_models_without_env_api_key(
                     &self.provider,
-                    key.clone(),
+                    plain_key.clone(),
                     client.clone(),
                     models,
                 ))
@@ -291,23 +368,24 @@ impl Config {
             Api::OpenaiResponses => {
                 Arc::new(OpenAiResponsesProvider::with_models_without_env_api_key(
                     &self.provider,
-                    key.clone(),
+                    plain_key.clone(),
                     client.clone(),
                     models,
                 ))
             }
             Api::AnthropicMessages => Arc::new(AnthropicProvider::with_models_without_env_api_key(
-                key.clone(),
+                plain_key.clone(),
                 client.clone(),
                 models,
             )),
             Api::GoogleGenerativeAi => Arc::new(rpi_ai::providers::google::GoogleProvider::new(
                 model.clone(),
                 client.clone(),
-                key.clone(),
+                plain_key.clone(),
             )),
             _ => return Err("unsupported provider".into()),
         };
+        drop(plain_key);
         Ok(Target {
             provider,
             model,
@@ -332,20 +410,123 @@ pub(crate) fn includes_secret(value: &serde_json::Value, secret: &str) -> bool {
 impl Target {
     pub(crate) fn contains_secret(&self, value: &serde_json::Value) -> bool {
         self.key
-            .as_deref()
-            .is_some_and(|secret| includes_secret(value, secret))
+            .as_ref()
+            .is_some_and(|secret| includes_secret(value, secret.as_str()))
     }
 
     /// Check the assembled stream as well as individual frames: an echoed
     /// credential may straddle chunks or be escaped in a tool argument.
     pub(crate) fn reveals_credential(&self, message: &rpi_ai::AssistantMessage) -> bool {
         self.key.as_ref().is_some_and(|key| {
-            message.content.iter().any(|block| match block {
-                rpi_ai::Content::Text(t) => t.text.contains(key),
-                rpi_ai::Content::Thinking(t) => t.thinking.contains(key),
-                rpi_ai::Content::ToolCall(call) => self.contains_secret(&call.arguments),
-                rpi_ai::Content::Image(_) => false,
-            })
+            let secret = key.as_str();
+            message
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains(secret))
+                || message.content.iter().any(|block| match block {
+                    rpi_ai::Content::Text(t) => t.text.contains(secret),
+                    rpi_ai::Content::Thinking(t) => t.thinking.contains(secret),
+                    rpi_ai::Content::ToolCall(call) => {
+                        call.id.contains(secret)
+                            || call.name.contains(secret)
+                            || self.contains_secret(&call.arguments)
+                    }
+                    rpi_ai::Content::Image(_) => false,
+                })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_requires_loopback_for_local_http() {
+        assert!(endpoint("https://api.example.com/v1", false).is_ok());
+        assert!(endpoint("http://127.0.0.1:8080/v1", true).is_ok());
+        assert!(endpoint("http://[::1]:8080/v1", true).is_ok());
+        assert!(endpoint("http://localhost:8080/v1", true).is_ok());
+        assert!(endpoint("http://example.invalid/v1", true).is_err());
+        assert!(endpoint("http://192.168.1.5:8080/v1", true).is_err());
+        assert!(endpoint("http://127.0.0.1:8080/v1", false).is_err());
+    }
+
+    #[test]
+    fn reveals_credential_checks_tool_name_id_and_error_message() {
+        let secret = Arc::new(Zeroizing::new("sk-\"a\\b".to_owned()));
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "sessionDir": "/tmp/s",
+            "sessionId": "s",
+            "provider": "local",
+            "api": "openai-completions",
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "model": "m",
+            "contextWindow": 4096,
+            "maxTokens": 512,
+            "local": true
+        }))
+        .unwrap();
+        let target = cfg.bind(Some(secret.clone())).unwrap();
+        assert!(target.contains_secret(&serde_json::json!({"k": "sk-\"a\\b"})));
+        let mut err_msg = rpi_ai::AssistantMessage::empty(Api::OpenaiCompletions, "local", "m", 0);
+        err_msg.error_message = Some(secret.as_str().to_owned());
+        let mut id_msg = rpi_ai::AssistantMessage::empty(Api::OpenaiCompletions, "local", "m", 0);
+        id_msg.content.push(rpi_ai::Content::tool_call(
+            secret.as_str(),
+            "ok",
+            serde_json::json!({}),
+        ));
+        let mut name_msg = rpi_ai::AssistantMessage::empty(Api::OpenaiCompletions, "local", "m", 0);
+        name_msg.content.push(rpi_ai::Content::tool_call(
+            "id",
+            secret.as_str(),
+            serde_json::json!({}),
+        ));
+        for msg in [err_msg, id_msg, name_msg] {
+            assert!(target.reveals_credential(&msg));
+        }
+    }
+
+    #[test]
+    fn proxy_and_modality_validation_fail_closed() {
+        let base = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "sessionDir": "/tmp/s",
+                "sessionId": "s",
+                "provider": "local",
+                "api": "openai-completions",
+                "baseUrl": "https://api.example.com/v1",
+                "model": "m",
+                "contextWindow": 4096,
+                "maxTokens": 512
+            });
+            for (k, val) in extra.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            serde_json::from_value::<Config>(v).unwrap().validate()
+        };
+        assert!(base(serde_json::json!({"proxyUrl": "socks5://127.0.0.1:1080"})).is_err());
+        assert!(base(serde_json::json!({
+            "proxyUrl": "http://127.0.0.1:8080",
+            "useSystemProxy": true
+        }))
+        .is_err());
+        assert!(base(serde_json::json!({"inputModalities": ["image"]})).is_err());
+        assert!(base(serde_json::json!({"streamIdleTimeoutMs": 0})).is_err());
+        assert!(base(serde_json::json!({
+            "proxyUrl": "http://127.0.0.1:8080",
+            "inputModalities": ["text", "image"],
+            "streamIdleTimeoutMs": 1500
+        }))
+        .is_ok());
+    }
+
+    #[test]
+    fn http_client_supports_tls_1_3() {
+        assert!(reqwest::Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .build()
+            .is_ok());
     }
 }

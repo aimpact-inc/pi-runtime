@@ -2,12 +2,13 @@
 use super::{text_field, Registry, Shared, Turn};
 use crate::external::ExternalToolBackend;
 use crate::{
-    external_tools::decode_result,
+    external_tools::decode_result_with_policy,
     journal::{digest, Operation},
+    writer::write_line,
     Result,
 };
 use rpi_agent::{AgentError, AgentMessage, AgentTool, AgentToolResult};
-use rpi_ai::types::{ToolResultMessage, ToolResultRole};
+use rpi_ai::types::{InputModality, ToolResultMessage, ToolResultRole};
 use serde_json::{json, Value};
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -62,6 +63,25 @@ impl ExternalToolBackend for Turn {
     }
 }
 
+pub(super) fn tool_result_metadata(
+    operation_id: &str,
+    turn_id: &str,
+    recovered: bool,
+    result: &ToolResultMessage,
+) -> Value {
+    let mut meta = json!({"operationId": operation_id});
+    if !turn_id.is_empty() {
+        meta["turnId"] = json!(turn_id);
+    }
+    if recovered {
+        meta["recovered"] = json!(true);
+    }
+    if let Some(search) = result.details.as_ref().and_then(|d| d.get("search")) {
+        meta["search"] = search.clone();
+    }
+    meta
+}
+
 fn tool_result(
     op: &Operation,
     result: std::result::Result<AgentToolResult, AgentError>,
@@ -110,17 +130,23 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
             if !op.dispatched {
                 return Err("operation was not dispatched".into());
             }
-            let decoded = decode_result(msg["result"].clone());
-            if matches!(decoded, Err(AgentError::Validation(_))) {
-                return Err("invalid result".into());
-            }
+            let allow_images = shared.target.model.input.contains(&InputModality::Image);
+            let decoded = match decode_result_with_policy(msg["result"].clone(), allow_images) {
+                Err(AgentError::Validation(_)) => return Err("invalid result".into()),
+                Err(AgentError::Tool(message)) => Err(AgentError::StructuredTool(Box::new(
+                    AgentToolResult::error_text(message),
+                ))),
+                other => other,
+            };
             let result = tool_result(&op, decoded);
-            shared.journal.append(
-                &result,
-                &json!({"operationId":op.operation_id,"recovered":true}),
-                |_| false,
-                None,
-            )?;
+            let turn_id = shared.journal.active_turn()?.unwrap_or_default();
+            let meta = match &result {
+                AgentMessage::ToolResult(tr) => {
+                    tool_result_metadata(&op.operation_id, &turn_id, true, tr)
+                }
+                _ => json!({"operationId": op.operation_id, "recovered": true}),
+            };
+            shared.journal.append(&result, &meta, |_| false, None)?;
         }
         "notExecuted" | "replaySafe" => {
             if !registry
@@ -153,6 +179,17 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
         if turn.signal.is_cancelled() {
             return Err("recovery cancelled".into());
         }
+        write_line(
+            &turn.shared.writer,
+            &json!({
+                "type": "tool_execution_start",
+                "turnId": turn.id,
+                "toolCallId": op.tool_call_id,
+                "toolName": op.tool_name,
+                "args": op.arguments,
+            }),
+        )
+        .await;
         let result = tool
             .execute(
                 &op.tool_call_id,
@@ -165,12 +202,33 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
             return Err("recovery interrupted".into());
         }
         let message = tool_result(&op, result);
-        turn.shared.journal.append(
-            &message,
-            &json!({"operationId":op.operation_id,"recovered":true}),
-            |_| false,
-            None,
-        )?;
+        let meta = match &message {
+            AgentMessage::ToolResult(tr) => {
+                tool_result_metadata(&op.operation_id, &turn.id, true, tr)
+            }
+            _ => json!({"operationId": op.operation_id, "turnId": turn.id, "recovered": true}),
+        };
+        turn.shared
+            .journal
+            .append(&message, &meta, |_| false, None)?;
+        if let AgentMessage::ToolResult(tr) = &message {
+            let result_json = serde_json::to_value(tr.as_ref()).unwrap_or(Value::Null);
+            write_line(
+                &turn.shared.writer,
+                &json!({
+                    "type": "tool_execution_end",
+                    "turnId": turn.id,
+                    "toolCallId": op.tool_call_id,
+                    "toolName": op.tool_name,
+                    "isError": tr.is_error,
+                    "result": result_json,
+                }),
+            )
+            .await;
+            let mut end_msg = json!({"type": "message_end", "turnId": turn.id, "message": serde_json::to_value(&message).unwrap_or(Value::Null)});
+            super::drive::strip_private(&mut end_msg["message"], false);
+            write_line(&turn.shared.writer, &end_msg).await;
+        }
     }
     Ok(())
 }
