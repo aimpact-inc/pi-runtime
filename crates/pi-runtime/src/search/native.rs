@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{SearchTerms, Source, Vendor};
+use super::{Route, SearchTerms, Source, Vendor};
 use rpi_ai::Api;
 mod compatible;
 mod google;
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 /// Keeps opaque wire material separate from the UI projection. In particular,
 /// streaming search progress is not the signed history required on the next turn.
 pub(crate) struct Collector {
-    vendor: Vendor,
+    pub route: Route,
     api: Api,
     grounding: google::Grounding,
     turn: String,
@@ -32,9 +32,9 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    pub fn new(vendor: Vendor, api: Api, turn: &str, attempt: &str) -> Self {
+    pub fn new(api: Api, turn: &str, attempt: &str, route: Route) -> Self {
         Self {
-            vendor,
+            route,
             api,
             grounding: google::Grounding::default(),
             turn: turn.into(),
@@ -61,9 +61,10 @@ impl Collector {
     }
 
     fn event(&mut self, kind: &str, id: &str, extra: Value) {
-        self.pending_events
-            .push(json!({"type":kind,"provider":self.vendor,
-            "turnId":self.turn,"attemptId":self.attempt,"callId":id,"data":extra}));
+        self.pending_events.push(
+            json!({"type":kind,"provider":self.route.direct_executor(),"searchRoute":self.route,
+            "turnId":self.turn,"attemptId":self.attempt,"callId":id,"data":extra}),
+        );
     }
 
     fn start(&mut self, id: &str, read: bool, terms: Option<SearchTerms>) {
@@ -97,11 +98,22 @@ impl Collector {
         }
         let sources = items
             .iter()
-            .map(|item| Source::from_item(self.vendor, id, self.queries.get(id), item))
+            .filter_map(|item| self.source(id, self.queries.get(id), item))
             .collect::<Vec<_>>();
         self.event("search_sources", id, json!({"sources":sources}));
         self.event("search_completed", id, json!({"count":sources.len()}));
         self.sources.extend(sources);
+    }
+
+    fn source(&self, id: &str, terms: Option<&SearchTerms>, item: &Value) -> Option<Source> {
+        Some(Source::from_item(
+            self.route.protocol_provider?,
+            self.route.route,
+            &self.attempt,
+            id,
+            terms,
+            item,
+        ))
     }
 
     fn action(&mut self, item: &Value, terminal: bool) {
@@ -170,15 +182,13 @@ impl Collector {
             }
         }
         if kind == "response.completed" {
-            if self.vendor == Vendor::Xai {
+            if self.route.protocol_provider == Some(Vendor::Xai) {
                 if let Some(urls) = v["response"]["citations"].as_array() {
                     // xAI's response-wide list is not tied to any one search call.
                     let sources = urls
                         .iter()
                         .filter_map(Value::as_str)
-                        .map(|url| {
-                            Source::from_item(self.vendor, &self.attempt, None, &json!({"url":url}))
-                        })
+                        .filter_map(|url| self.source(&self.attempt, None, &json!({"url":url})))
                         .filter(|s| s.url.is_some())
                         .collect::<Vec<_>>();
                     if !sources.is_empty() {
@@ -193,13 +203,17 @@ impl Collector {
                 }
             }
             if let Some(items) = v["response"]["output"].as_array() {
-                if matches!(self.vendor, Vendor::Deepseek | Vendor::Xai)
-                    && items.iter().any(|i| i["type"] == "web_search_call")
+                if matches!(
+                    self.route.protocol_provider,
+                    Some(Vendor::Deepseek | Vendor::Xai)
+                ) && items.iter().any(|i| i["type"] == "web_search_call")
                 {
                     self.replay = v["response"]["output"].clone();
                 }
                 for (index, item) in items.iter().enumerate() {
-                    if self.vendor == Vendor::Perplexity && item["type"] == "search_results" {
+                    if self.route.protocol_provider == Some(Vendor::Perplexity)
+                        && item["type"] == "search_results"
+                    {
                         self.perplexity_results(item, index);
                     }
                     if item["type"] == "web_search_call" {
@@ -287,7 +301,17 @@ impl Collector {
         match kind {
             "content_block_start" => {
                 let b = &v["content_block"];
-                if b["type"] == "server_tool_use" {
+                if b["type"] == "server_tool_use"
+                    && matches!(
+                        b["name"].as_str(),
+                        Some(
+                            "web_search"
+                                | "web_fetch"
+                                | "deepseek_web_search"
+                                | "deepseek_read_url"
+                        )
+                    )
+                {
                     if let Some(id) = b["id"].as_str() {
                         let read =
                             matches!(b["name"].as_str(), Some("web_fetch" | "deepseek_read_url"))
@@ -385,7 +409,9 @@ impl Collector {
         match self.api {
             Api::OpenaiResponses => self.responses(kind, v),
             Api::AnthropicMessages => self.anthropic(kind, v),
-            Api::OpenaiCompletions if self.vendor == Vendor::Deepseek => self.deepseek(v),
+            Api::OpenaiCompletions if self.route.protocol_provider == Some(Vendor::Deepseek) => {
+                self.deepseek(v)
+            }
             Api::OpenaiCompletions => self.compatible(v),
             Api::GoogleGenerativeAi => self.google(v),
             _ => self.failed = true,
@@ -398,7 +424,7 @@ impl Collector {
             self.finish_google()?;
         }
         // A terminal model response does not prove that a search finished.
-        if !success || self.api != Api::AnthropicMessages {
+        if !success || !self.paused {
             let missing: Vec<String> = self.started.difference(&self.closed).cloned().collect();
             for id in missing {
                 let reason = if success {
@@ -414,7 +440,7 @@ impl Collector {
             return Err("provider search failed or returned an invalid result".into());
         }
         if let Some(message) = reply.filter(|_| {
-            self.vendor == Vendor::Deepseek
+            self.route.protocol_provider == Some(Vendor::Deepseek)
                 && self.api == Api::OpenaiCompletions
                 && !self.started.is_empty()
         }) {
@@ -435,7 +461,7 @@ impl Collector {
             let citations = json!({"citations": self.citations});
             self.event("search_citations", &attempt, citations);
         }
-        let mut metadata = json!({"provider":self.vendor,"searches":self.searches,"pageReads":self.reads,
+        let mut metadata = json!({"provider":self.route.direct_executor(),"searchRoute":self.route,"searches":self.searches,"pageReads":self.reads,
             "sources":self.sources,"citations":self.citations,"replay":self.replay});
         if let Some(entry) = &self.grounding.entry {
             metadata["searchEntryPoint"] = entry.clone();

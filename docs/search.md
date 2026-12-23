@@ -2,6 +2,54 @@
 
 The host turns search on for a session in its explicit configuration. Without `search`, the runtime does not register search tools. The provider ID is a declaration, never a guess based on a URL. Choose the native tool when supported. Require an explicit reason and a credential grant before selecting a same-vendor independent endpoint. A timeout, authentication error, quota response, empty result or model decision never changes routes.
 
+## Native-first selection
+
+Use a single policy for API presets and local models. The host can keep the same model connection and authorize the [local Magpie web search MCP server](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search_mcp.go) as the alternative.
+
+```json
+{
+  "search": {
+    "mode": "auto",
+    "fallback": {"type": "magpie", "maxCalls": 1}
+  }
+}
+```
+
+* A preset with a registered `nativeSearch` adapter uses it. Native requirements such as a Z.ai engine still apply. A preset without an adapter uses the authorized fallback and reports `reason: "noNativeAdapter"`. This describes runtime coverage. It makes no claim about other versions of the vendor API.
+* A model gateway can route the same model name to different services. To request its upstream tool, declare the protocol with `search.provider`. To authorize a fallback for a route already checked by the host, set `independentReason` to `notSupported` or `incompatibleWithHostTools`. Custom endpoints also need explicit evidence of missing support before delegation. See [the OpenCode Go example](providers.md#magpie).
+* With no suitable route, startup fails. A response without a search, an empty result, HTTP 401 or 429, a timeout and a refused limit all leave the selected route unchanged. The runtime never calls both the native service and a fallback for the same prompt.
+
+### Magpie
+
+The MCP origin defaults to `http://127.0.0.1:3425`. Set `fallback.baseUrl` to another loopback origin if necessary. This setting is separate from the model connection. The runtime negotiates MCP, lists tools and calls `web_search` with only `query` at `/mcp/magpie/web-search`. It forwards no model key, proxy settings, conversation ID, tool history or attachments. A query can contain sensitive text chosen by the model. Authorize Magpie only if its configured upstream services may see the query.
+
+Magpie decides which search APIs or models it contacts. [Multiple APIs and retries](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search_api.go) are possible. `fallback.maxCalls` caps runtime dispatches to MCP per turn. Magpie's `count` controls result count. Neither controls upstream billable searches. `maxSearches: 1` on a delegated Magpie route fails before inference. Use an enforceable native endpoint or the single-call host contract for a hard cap. `maxSearches: 0` always hides search tools.
+
+Magpie 0.1.7041 returns text. The model receives the original text as `untrustedWebData`. The host receives structured titles and links from two Magpie formats, the [numbered result headings](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search_api.go#L452-L466) and the [final Sources list](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search.go#L1342-L1372). The parser preserves order and exact addresses, including query strings and fragments. It excludes prose, snippet links and invalid or credential-bearing URLs. If neither format matches, the source array stays empty.
+
+Each extracted record carries `route: "gateway"`, `provenance: "magpieMcpText"` and `verified: false`. The provider comes from the correlated ledger and can be null. Snippets and publication dates stay null. The runtime generates no citation spans from these records. A matching link in the final answer does not change their status.
+
+### Host search
+
+Select `"fallback": {"type": "host"}` in auto mode. Use a host that can enforce one upstream search per authorized operation. The runtime owns the reserved `web_search` schema. Leave it out of `configure_external_tools`. The host receives an `external_tool_request` with `toolName: "web_search"`, `arguments.query`, `operationId` and `search: {"route":"host","maxSearches":1}`. Return the actual provider and one search using the ordinary tool response.
+
+```json
+{
+  "type": "external_tool_response",
+  "requestId": "<requestId>",
+  "result": {
+    "content": [],
+    "structuredContent": {
+      "provider": "Exa",
+      "searches": 1,
+      "sources": [{"url":"https://example.org/report","title":"Example report","snippet":"Public excerpt"}]
+    }
+  }
+}
+```
+
+Each source can include `url`, `title`, `snippet` and `publishedAt`. Return an empty list for a successful search without matches. Return an explicit tool error when the host cannot meet the grant. A missing executor or an invalid count cannot confirm execution. A host that reports multiple searches on one grant fails the turn. A process cannot undo calls already made by a service.
+
 ## Native tools
 
 Set `search.provider` to the route's `nativeSearch` value from `--list-providers`. Region and plan IDs can share an adapter. For Magpie or CC Switch the host declares the upstream search contract explicitly. The request still goes only to the configured gateway. Its own upstream routing and search policies remain under its operator's control. Verify those policies before sharing queries.
@@ -34,11 +82,11 @@ This example requests one required search and allows at most two built-in calls 
 {"search":{"provider":"openai","mode":"native","required":true,"maxSearches":2}}
 ```
 
-A gateway may reject `max_tool_calls` even when it supports search. The runtime reports the error and preserves the requested limit. It never resubmits a rejected request with the limit removed. Setting `maxSearches` to zero disables exposure. A positive hard limit must be enforceable before making a request. Search attempts with missing usage can leave the remaining allowance unknown. The runtime refuses another limited search in that case. The host may supply a token stop threshold separately.
+The hard cap is per turn. A gateway can accept `max_tool_calls` or `max_uses` and still perform several upstream searches. Magpie and CC Switch model routes reject positive native caps before contacting the gateway. A supported direct API receives the remaining allowance. If it reports more searches than granted, the runtime records the count and stops before dispatching dependent tools. Missing usage can prevent further capped requests. A token threshold is a separate control.
 
 ## Independent endpoints
 
-Gateway profiles reject all independent search. The host cannot forward a gateway key to a search endpoint. A selected subscription API must never fall through to pay-as-you-go search.
+The `independent` and `codingPlan` modes remain separate, explicit choices for the same vendor. Gateway profiles cannot forward a gateway key to these services. A selected subscription API must never fall through to pay-as-you-go search.
 
 Use this route only when the host has established that the built-in tool is unavailable or incompatible with the task's host tools. Specify `independentReason` as `notSupported` or `incompatibleWithHostTools`. Independent tools require Chat Completions, `shareCredential: true` and a credential delivered at startup. Anonymous local gateways can use native search but cannot forward a key to an independent endpoint. The configured search origin must be identical to the model origin. The example grants use of the same API key for DeepSeek's [Search and Fetch](https://api-docs.deepseek.com/guides/search/) endpoints.
 
@@ -63,9 +111,13 @@ The host profile registers `web_search` with a `query` parameter and, when allow
 
 ## Evidence
 
+`ready.searchRoute` gives the selected route, transport, gateway, protocol provider, reason and applicable limits. Direct vendor search uses `native`, `independent` or `codingPlan`. Server tools requested through Magpie or CC Switch use `gateway` with transport `model`. The separate Magpie server uses `gateway` with transport `mcp`. A host callback uses `host` with transport `rpc`. A configured protocol provider identifies the wire format. Display the executor from [request usage](rpc.md#usage) only when available.
+
 Consume `search_started`, `search_sources`, `search_completed`, `search_failed` and `search_citations` events. Correlate requests by turn, attempt and call. A configured tool is not proof of execution. A completed call can yield zero results. On the Responses protocol a search call must itself reach `completed`. If only the assistant finishes, the runtime emits `search_failed` for the unfinished call and leaves its unreported usage unknown. See the [turn summary](rpc.md#search-outcome) and [tested combinations](verification.md#模型与搜索).
 
-Sources include the provider, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. One query is reported in `query`. A batch uses `queries` in provider order and leaves `query` null. See the [DeepSeek relay and replay checks](deepseek-search.md). Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. Plain text URLs are not evidence. The host owns final display and review.
+Use `provenance` to identify where a source came from. `providerResponse` identifies provider-protocol evidence, including responses via a model gateway. `hostReceipt` identifies a host-supplied search result. `magpieMcpText` identifies a result extracted from gateway text. Use the route and executor fields separately to identify the service.
+
+Sources include the route, attempt ID, provider when established, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. One query is reported in `query`. A batch uses `queries` in provider order and leaves `query` null. See the [DeepSeek relay and replay checks](deepseek-search.md). Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. A URL in free text does not establish a verified citation. The host owns final display and review.
 
 Gemini grounding offsets have `unit: "utf8Bytes"` and refer to the original part. Use the supplied chunk indices for attribution. The optional `search_entry_point` event and saved `searchEntryPoint` hold provider-supplied content subject to Google's display requirements. Treat this content as untrusted and isolate it from application scripts.
 

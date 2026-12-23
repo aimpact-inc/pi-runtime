@@ -4,6 +4,7 @@ use crate::external::{
     create_external_tool, validate_external_tool_definitions, ExternalToolDefinition,
 };
 use crate::{
+    client_requests::MAX_PENDING,
     config::{Config, Target},
     exchange::{Failure, Fault},
     external_tools::ExternalTools,
@@ -21,7 +22,7 @@ use std::{
     path::Path,
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::Semaphore, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 mod drive;
@@ -32,7 +33,7 @@ pub(crate) struct Shared {
     pub target: Target,
     pub journal: Journal,
     pub writer: RpcWriter,
-    external: Arc<ExternalTools>,
+    pub(crate) external: Arc<ExternalTools>,
 }
 
 #[derive(Clone, Default)]
@@ -65,6 +66,9 @@ impl Registry {
             }
             definitions.push(definition);
         }
+        // Tools open the cached prefix. A host that lists them in another order
+        // after a restart must not pay for the whole conversation again.
+        definitions.sort_by(|a, b| a.name.cmp(&b.name));
         let reserved = vec!["web_search".to_owned(), "web_read".to_owned()];
         validate_external_tool_definitions(&definitions, &reserved).map_err(|e| e.to_string())?;
         let prompt = msg
@@ -93,12 +97,15 @@ pub(crate) struct Turn {
     pub id: String,
     pub signal: CancellationToken,
     pub searched: AtomicBool,
+    pub(crate) search_in_flight: AtomicBool,
     registry: Registry,
     metadata: Mutex<Value>,
     failure: Mutex<Option<String>>,
     blamed: Mutex<Option<Failure>>,
     injecting: Mutex<Option<String>>,
     interrupted: AtomicBool,
+    // A reply with more calls than the host can be asked at once waits here.
+    slots: Semaphore,
 }
 
 impl Turn {
@@ -112,17 +119,19 @@ impl Turn {
             id,
             signal: CancellationToken::new(),
             searched: AtomicBool::new(false),
+            search_in_flight: AtomicBool::new(false),
             metadata: Mutex::new(Value::Null),
             failure: Mutex::new(None),
             blamed: Mutex::new(None),
             injecting: Mutex::new(None),
             interrupted: AtomicBool::new(false),
+            slots: Semaphore::new(MAX_PENDING),
         })
     }
     fn search_state(&self) -> Result<Value> {
         let enabled = self.search().is_some_and(|c| c.max_searches != Some(0));
         let mut sources = 0usize;
-        let mut executed = false;
+        let mut executed = self.searched.load(std::sync::atomic::Ordering::Acquire);
         if enabled {
             for r in self.shared.journal.history()? {
                 if r.metadata["turnId"] != self.id {
@@ -246,9 +255,14 @@ impl Host {
                     self.answer(msg, Ok(json!({"resumed":false}))).await;
                     return Ok(());
                 };
-                if db.pending()?.iter().any(|op| op.dispatched) {
+                if db
+                    .pending()?
+                    .iter()
+                    .any(|op| op.dispatched && !op.is_search())
+                {
                     return Err("resolve pending operations before resuming".into());
                 }
+                db.check_search_grant(&saved, self.shared.target.config.search.as_ref())?;
                 turn_id = saved;
                 Action::Resume
             }
@@ -257,7 +271,7 @@ impl Host {
                     return Err("interrupted turn must be resolved first".into());
                 }
                 let (qid, text) = db.next_queued("followUp")?.ok_or("no follow-up queued")?;
-                db.begin_prompt(&turn_id, text, Some(&qid))?;
+                db.begin_prompt(&turn_id, text, Some(&qid), &self.shared.target.config)?;
                 db.pause(false)?;
                 Action::Prompt
             }
@@ -278,7 +292,7 @@ impl Host {
                     .input
                     .contains(&rpi_ai::InputModality::Image);
                 let content = parse_user_content(msg, allow_images)?;
-                db.begin_prompt(&turn_id, content, None)?;
+                db.begin_prompt(&turn_id, content, None, &self.shared.target.config)?;
                 Action::Prompt
             }
         };
@@ -324,10 +338,14 @@ impl Host {
                 let Some(active) = &self.active else {
                     return Ok(json!({"accepted":false}));
                 };
-                if !self.shared.external.broker.is_waiting(request) {
+                let Some(id) = self.shared.external.broker.waiting_operation(request) else {
                     return Ok(json!({"accepted":false}));
-                }
-                let op = db.pending()?.into_iter().next().ok_or("no pending tool")?;
+                };
+                let op = db
+                    .pending()?
+                    .into_iter()
+                    .find(|op| op.operation_id == id)
+                    .ok_or("no pending tool")?;
                 write_line(&self.shared.writer, &json!({"type":"tool_execution_update","turnId":active.turn.id,
                     "operationId":op.operation_id,"toolName":op.tool_name,"toolCallId":op.tool_call_id,"partialResult":value})).await;
                 Ok(json!({"accepted":true}))
@@ -382,6 +400,29 @@ impl Host {
         let active = self.active.take().ok_or("missing active turn")?;
         let turn = &active.turn;
         let db = &self.shared.journal;
+        let totals = db.usage(&turn.id)?;
+        let mut pending = db.pending()?;
+        let rejected = totals.rejected_host_search();
+        if turn
+            .search_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Some(op) = pending.first().filter(|op| op.dispatched && op.is_search()) {
+                let reason = if rejected.is_some() {
+                    "host exceeded the one-search grant"
+                } else {
+                    "search cancelled"
+                };
+                turn.search_failed(op, reason).await;
+            }
+        }
+        let outcome = if let Some(attempt) = rejected {
+            recovery::retire_rejected_batch(turn, &pending, attempt)?;
+            pending.clear();
+            Err("host exceeded the one-search grant".into())
+        } else {
+            outcome
+        };
         let (result, error) = match outcome {
             Ok(status) => (status, None),
             Err(error) => ("failed", Some(error.to_string())),
@@ -390,7 +431,6 @@ impl Host {
             let blamed = turn.blamed.lock().ok().and_then(|mut f| f.take());
             blamed.unwrap_or_else(|| Fault::Terminal.into())
         });
-        let pending = db.pending()?;
         db.settle(&turn.id, !pending.is_empty() || result != "completed")?;
         while let Some((qid, _)) = db.next_queued("steer")? {
             db.cancel_queued(&qid)?;
@@ -400,8 +440,12 @@ impl Host {
             )
             .await;
         }
-        let totals = db.usage(&turn.id)?;
-        let search = turn.search_state()?;
+        let mut search = turn.search_state()?;
+        // Provider-reported execution survives even when an over-limit
+        // response cannot be committed as assistant history.
+        if totals.execution_reported {
+            search["executed"] = json!(true);
+        }
         write_line(
             &self.shared.writer,
             &json!({"type":"turn_usage","turnId":turn.id,"usage":totals}),
@@ -416,7 +460,7 @@ impl Host {
         if result == "completed" && !db.paused()? {
             if let Some((qid, text)) = db.next_queued("followUp")? {
                 let next = id();
-                db.begin_prompt(&next, text, Some(&qid))?;
+                db.begin_prompt(&next, text, Some(&qid), &self.shared.target.config)?;
                 self.begin(
                     Turn::new(self.shared.clone(), self.registry.clone(), next),
                     drive::Action::Prompt,
@@ -509,6 +553,7 @@ async fn serve(args: &[String]) -> Result<()> {
         "sessionId": shared.target.config.session_id,
         "route":{"access":shared.target.config.access(),"provider":shared.target.config.provider,"plan":shared.target.config.plan,"api":shared.target.config.api,
             "model":shared.target.config.model,"contextWindow":shared.target.config.context_window,"maxTokens":shared.target.config.max_tokens},
+        "searchRoute": shared.target.config.search.as_ref().map(|s| s.route(&shared.target.config)),
         "pendingOperations": shared.journal.pending()?,
         "pendingResume": shared.journal.active_turn()?.is_some(),
         "queuePaused": shared.journal.paused()?,
