@@ -110,9 +110,23 @@ Registration refuses what the validator cannot check, instead of ignoring it:
 - References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
 - In an undeclared schema, `prefixItems`, `dependentRequired`, `dependentSchemas`, `unevaluatedItems`, `unevaluatedProperties`, `minContains` and `maxContains` require an explicit 2020-12 declaration.
 
-`format` is an annotation in 2020-12 and is checked in the older drafts. For 2020-12 tuples use `prefixItems` for the fixed positions, `items` for the remainder and `unevaluatedItems` to restrict entries left over after applying subschemas. External calls use the original JSON values before authorization and again at execution, including recovery. An integer slot rejects a string such as `"5"`. The host only receives a request for valid arguments.
+`format` is an annotation in 2020-12 and is checked in the older drafts. For 2020-12 tuples use `prefixItems` for the fixed positions, `items` for the remainder and `unevaluatedItems` to restrict entries left over after applying subschemas. External calls use the original JSON values before authorization and again at execution, including recovery. An integer slot rejects a string such as `"5"`. The host only receives a request for valid arguments, unless the tool declares [`hostValidates`](#arguments-validated-by-the-host).
 
 When a definition or its schema is refused, no tool of the batch is registered and the error names a refused tool, for example `external tool "save": ...`. When several tools are invalid, the order of diagnostics is unspecified.
+
+### Arguments validated by the host
+
+By default a call that does not match `inputSchema` goes back to the model as an error result, and the host never sees it. A host that can repair common mistakes, such as an array sent as a JSON string, declares the tool with `"hostValidates": true`:
+
+```json
+{"name":"edit","description":"Edit a file","inputSchema":{"type":"object","properties":{"edits":{"type":"array"}},"required":["edits"]},"hostValidates":true}
+```
+
+- The runtime only requires the arguments to be a JSON object. Anything else still goes back to the model as an error result.
+- `external_tool_request.arguments` holds the JSON object the model sent, without conversion, and `argumentsSha256` covers that value. Use this digest in `resolve_external_tool`, not one of the repaired arguments.
+- The host must validate the arguments before execution. Answer with `error` to let the model correct a call that cannot be repaired.
+- `inputSchema` is still checked at registration and sent to the model. `hostValidates` itself is never sent to the provider.
+- Recovery follows the current registration. Declare the field again after a restart, or a pending call that does not match the schema fails when it is reissued.
 
 ## Failure reason
 

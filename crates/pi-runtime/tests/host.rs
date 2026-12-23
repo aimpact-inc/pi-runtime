@@ -979,6 +979,106 @@ async fn tools_follow_their_declared_dialect_and_a_refused_batch_names_the_tool(
     p.stop().await;
 }
 
+async fn register_edits(p: &mut Peer, host_validates: bool) {
+    let schema = json!({"type":"object","properties":{"edits":{"type":"array"}},
+        "required":["edits"],"additionalProperties":false});
+    let mut edit = json!({"name":"edit","description":"d","inputSchema":schema});
+    if host_validates {
+        edit["hostValidates"] = json!(true);
+    }
+    let strict = json!({"name":"strict","description":"d","inputSchema":schema});
+    p.ok(json!({"type":"configure_external_tools","tools":[edit,strict]}))
+        .await;
+}
+
+fn edit_call(id: &str, name: &str, arguments: &str) -> Value {
+    let call = json!({"role":"assistant","tool_calls":[{"index":0,"type":"function",
+        "id":id,"function":{"name":name,"arguments":arguments}}]});
+    chunk(call, json!("tool_calls"))
+}
+
+#[tokio::test]
+async fn host_validated_tool_receives_the_arguments_the_model_sent() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    // Neither call matches the schema: a string for an array, and unknown keys.
+    let sent = [
+        (
+            r#"{"path":"a","edits":"[{\"n\":1}]"}"#,
+            "ca0321487c4b838fc0723f1b0538383b0ffed48c551f32a8d263c631a0283b85",
+        ),
+        (
+            r#"{"oldText":"5","newText":6}"#,
+            "f01667978f09dc21b3ff8b10938666875319004b589bd098a943dba26edcce94",
+        ),
+    ];
+    register_edits(&mut p, true).await;
+    p.prompt("edit").await;
+    let (socket, _, first) = f.request().await;
+    chat(socket, vec![edit_call("call-0", "edit", sent[0].0)]).await;
+    let request = p.wait("external_tool_request").await;
+    assert_eq!(request["arguments"].to_string(), sent[0].0);
+    assert_eq!(request["argumentsSha256"], sent[0].1);
+    p.ok(
+        json!({"type":"external_tool_response","requestId":request["requestId"],
+        "result":{"content":[{"type":"text","text":"edited"}]}}),
+    )
+    .await;
+
+    // Arguments that are no object, and a tool without the declaration, are
+    // still answered by the runtime.
+    for (id, name, arguments) in [
+        ("call-1", "edit", "[1]"),
+        ("call-2", "edit", r#""text""#),
+        ("call-3", "strict", sent[0].0),
+    ] {
+        let (socket, _, _) = f.request().await;
+        chat(socket, vec![edit_call(id, name, arguments)]).await;
+    }
+    let (socket, _, body) = f.request().await;
+    let texts = results(&body);
+    assert_eq!(texts[0].1, "edited");
+    assert!(texts[1].1.contains("JSON object"), "{texts:?}");
+    assert!(texts[2].1.contains("JSON object"), "{texts:?}");
+    assert!(!texts[3].1.contains("JSON object"), "{texts:?}");
+    let asked = |e: &&Value| e["type"] == "external_tool_request";
+    assert_eq!(p.seen.iter().filter(asked).count(), 1);
+
+    // A crash before the outcome: the reissued call carries the same arguments.
+    chat(socket, vec![edit_call("call-4", "edit", sent[1].0)]).await;
+    let request = p.nth("external_tool_request", 1).await;
+    p.child.kill().await.unwrap();
+    let mut p = Peer::spawn(&f, false).await;
+    register_edits(&mut p, true).await;
+    p.ok(
+        json!({"type":"resolve_external_tool","operationId":request["operationId"],
+        "toolName":"edit","argumentsSha256":request["argumentsSha256"],"status":"notExecuted"}),
+    )
+    .await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let retry = p.wait("external_tool_request").await;
+    assert_eq!(retry["operationId"], request["operationId"]);
+    assert_eq!(retry["arguments"].to_string(), sent[1].0);
+    assert_eq!(retry["argumentsSha256"], sent[1].1);
+    p.ok(
+        json!({"type":"external_tool_response","requestId":retry["requestId"],
+        "result":{"content":[{"type":"text","text":"edited"}]}}),
+    )
+    .await;
+    let (socket, _, _) = f.request().await;
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+
+    // The provider gets the same tool bytes with and without the declaration.
+    register_edits(&mut p, false).await;
+    p.prompt("again").await;
+    let (socket, _, plain) = f.request().await;
+    assert_eq!(first["tools"].to_string(), plain["tools"].to_string());
+    finish(socket, "done").await;
+    p.nth("agent_settled", 1).await;
+    p.stop().await;
+}
+
 #[tokio::test]
 async fn timed_out_write_pauses_until_confirmed_and_rejects_late_reply() {
     let f = Fixture::new("openai-completions", "local").await;

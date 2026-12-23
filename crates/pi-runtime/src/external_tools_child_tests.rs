@@ -27,6 +27,7 @@ fn external_test_tool(backend: Arc<ExternalTools>) -> Arc<dyn rpi_agent::agent_t
             input_schema: json!({"type":"object"}),
             timeout_ms: None,
             parallel: false,
+            host_validates: false,
         },
         backend,
     )
