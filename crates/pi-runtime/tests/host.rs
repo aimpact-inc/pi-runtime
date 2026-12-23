@@ -3416,6 +3416,8 @@ async fn more_parallel_calls_than_the_request_limit_wait_instead_of_failing() {
             asked.push(p.nth("external_tool_request", asked.len()).await);
         }
     }
+    // Each result is flushed to disk on its own, which is slow on some systems.
+    p.nth("tool_execution_end", 69).await;
     let (socket, _, body) = f.request().await;
     assert_eq!(results(&body), in_order(70));
     finish(socket, "done").await;
