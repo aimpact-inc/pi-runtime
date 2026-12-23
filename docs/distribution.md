@@ -1,4 +1,4 @@
-# Local runtime packages
+# Runtime packages
 
 The host pins the SHA-256 of the archive and executable, then checks the
 [RPC handshake](rpc.md) before handing over a session. The package version
@@ -57,5 +57,17 @@ contract, targets, archive and executable digests. `SHA256SUMS` covers the
 four ZIPs. Verification checks archive contents and both manifests without
 executing binaries from other machines. Hosts must obtain expected digests
 from a trusted source and check the extracted binary before launch.
-These commands stay local. Signing, tagging and publishing require a separate
-owner decision.
+These commands stay local.
+
+## Publish a release
+
+Run the manual cross-platform verification on the commit first, then start
+`Package Release Draft` on `main` in GitHub Actions. It runs the commands above
+on one machine per target and attaches the four ZIPs, `SHA256SUMS` and
+`manifest.json` to a draft release named after the Cargo version. It stops if
+that tag already exists. On another branch it only packages.
+
+Nothing is public until the owner publishes the draft, which creates the tag at
+the packaged commit. Executables are not signed with a developer certificate,
+so macOS or Windows may block a copy downloaded with a browser. The Linux
+executable is built on Ubuntu 22.04 (glibc 2.35).
