@@ -27,6 +27,14 @@ impl Counts {
     // Streamed usage may be partial, cumulative, or repeated verbatim.
     pub(crate) fn observe(&mut self, api: &Api, v: &Value) {
         let count = |field: &str| v.pointer(field).and_then(Value::as_u64);
+        if *api == Api::GoogleGenerativeAi {
+            self.input = count("/promptTokenCount").or(self.input);
+            self.output = count("/candidatesTokenCount").or(self.output);
+            self.cache_read = count("/cachedContentTokenCount").or(self.cache_read);
+            self.reasoning = count("/thoughtsTokenCount").or(self.reasoning);
+            self.total_tokens = count("/totalTokenCount").or(self.total_tokens);
+            return;
+        }
         let chat = *api == Api::OpenaiCompletions;
         self.input = count(if chat {
             "/prompt_tokens"
@@ -62,8 +70,13 @@ impl Counts {
             "/output_tokens_details/reasoning_tokens"
         })
         .or(self.reasoning);
-        self.searches = count("/server_tool_use/tool_search")
-            .or_else(|| count("/server_tool_use/web_search_requests"))
+        self.searches = count("/server_tool_use/web_search_requests")
+            .or_else(|| count("/server_tool_use/tool_search"))
+            .or_else(|| count("/x_tools/search/count"))
+            .or_else(|| count("/tool_usage/web_search"))
+            .or_else(|| count("/tool_usage/web_search_call"))
+            .or_else(|| count("/prompt_tokens_details/web_search"))
+            .or_else(|| count("/tool_calls_details/search_web/invocation"))
             .or(self.searches);
         self.page_reads = count("/server_tool_use/tool_fetch")
             .or_else(|| count("/server_tool_use/web_fetch_requests"))

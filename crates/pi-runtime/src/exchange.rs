@@ -81,6 +81,8 @@ impl Fault {
 #[derive(Default)]
 struct Observed {
     counts: Counts,
+    model_parts: Vec<Value>,
+    chat_fields: serde_json::Map<String, Value>,
     search: Option<Collector>,
     fault: Option<Fault>,
     status: Option<u16>,
@@ -128,12 +130,29 @@ impl Exchange {
             shared
                 .journal
                 .start_request(&turn.id, kind, shared.target.config.token_limit)?;
-        let collector =
-            native.map(|s| Collector::new(s.provider, &turn.id, &attempt, shared.writer.clone()));
+        let collector = native.map(|s| {
+            Collector::new(
+                s.provider,
+                shared.target.model.api.clone(),
+                &turn.id,
+                &attempt,
+                shared.writer.clone(),
+            )
+        });
         let history = records
             .iter()
             .filter(|r| r.message.is_assistant())
-            .map(|r| r.metadata["search"]["replay"].clone())
+            .map(|r| {
+                let replay = &r.metadata["search"]["replay"];
+                match shared.target.model.api {
+                    Api::GoogleGenerativeAi => r.metadata["providerReplay"].clone(),
+                    Api::OpenaiCompletions if !replay.is_null() => {
+                        json!({"server_tool_calls":replay})
+                    }
+                    Api::OpenaiCompletions => r.metadata["providerReplay"].clone(),
+                    _ => replay.clone(),
+                }
+            })
             .collect();
         Ok(Arc::new(Self {
             attempt,
@@ -149,7 +168,11 @@ impl Exchange {
         }))
     }
 
-    pub(crate) async fn finish(&self, success: bool) -> Result<Observation> {
+    pub(crate) async fn finish(
+        &self,
+        reply: Option<&mut rpi_ai::AssistantMessage>,
+    ) -> Result<Observation> {
+        let success = reply.is_some();
         let mut state = std::mem::take(
             &mut *self
                 .state
@@ -160,7 +183,7 @@ impl Exchange {
         let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
         if let Some(search) = state.search.as_mut() {
             paused = search.paused;
-            let result = search.close(success);
+            let result = search.close(reply);
             if success && result.is_ok() {
                 if search.searches > 0 {
                     self.turn.searched.store(true, Ordering::Release);
@@ -180,6 +203,11 @@ impl Exchange {
                 Err(err) => state.reason = Some(err.to_string()),
             }
         }
+        if success && !state.model_parts.is_empty() {
+            metadata["providerReplay"] = Value::Array(state.model_parts);
+        } else if success && !state.chat_fields.is_empty() {
+            metadata["providerReplay"] = Value::Object(state.chat_fields);
+        }
         let s = &self.turn.shared;
         let event =
             s.journal
@@ -198,11 +226,14 @@ impl Exchange {
     }
 
     fn prepare_body(&self, body: &mut Value) -> std::result::Result<(), String> {
+        self.turn.shared.target.config.shape_request(body);
         if self.kind == "compaction" {
             return Ok(());
         }
         let api = &self.turn.shared.target.model.api;
-        if self.history.iter().any(|v| !v.is_null()) {
+        if matches!(api, Api::OpenaiCompletions | Api::AnthropicMessages)
+            && self.history.iter().any(|v| !v.is_null())
+        {
             let mut assistant = body["messages"]
                 .as_array_mut()
                 .ok_or("missing provider history")?
@@ -215,7 +246,19 @@ impl Exchange {
                 if !raw.is_null() {
                     match api {
                         Api::AnthropicMessages => m["content"] = raw.clone(),
-                        Api::OpenaiCompletions => m["server_tool_calls"] = raw.clone(),
+                        Api::OpenaiCompletions => {
+                            for field in [
+                                "server_tool_calls",
+                                "reasoning_details",
+                                "reasoning",
+                                "reasoning_content",
+                                "encrypted_content",
+                            ] {
+                                if let Some(value) = raw.get(field) {
+                                    m[field] = value.clone();
+                                }
+                            }
+                        }
                         _ => return Err("replay data belongs to another protocol".into()),
                     }
                 }
@@ -226,7 +269,7 @@ impl Exchange {
         }
         if let Some(search) = self.turn.search() {
             if self.kind == "native_search" {
-                search.add_native(body, self.remaining, self.force)?;
+                search.add_native(api, body, self.remaining, self.force)?;
             } else if search.mode != Mode::Native {
                 if self.remaining == Some(0) {
                     if let Some(tools) = body["tools"].as_array_mut() {
@@ -262,6 +305,10 @@ impl ProviderExchange for Exchange {
         self.history.get(index).is_some_and(|data| !data.is_null())
     }
 
+    fn assistant_replay(&self, ordinal: usize) -> Option<&Value> {
+        self.history.get(ordinal).filter(|v| !v.is_null())
+    }
+
     fn prepare(&self, body: &mut Value) -> std::result::Result<(), String> {
         self.prepare_body(body).inspect_err(|msg| {
             if let Ok(mut s) = self.state.lock() {
@@ -283,7 +330,53 @@ impl ProviderExchange for Exchange {
             return;
         }
         let api = &self.turn.shared.target.model.api;
+        if *api == Api::GoogleGenerativeAi {
+            if let Some(parts) = v
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+            {
+                state.model_parts.extend(parts.iter().cloned());
+            }
+        }
+        if *api == Api::OpenaiCompletions {
+            let delta = &v["choices"][0]["delta"];
+            let vendor = self.turn.shared.target.config.provider.as_str();
+            if vendor == "openrouter"
+                || self
+                    .turn
+                    .search()
+                    .is_some_and(|s| s.provider == Vendor::Openrouter)
+            {
+                if let Some(parts) = delta["reasoning_details"].as_array() {
+                    let details = state
+                        .chat_fields
+                        .entry("reasoning_details")
+                        .or_insert_with(|| json!([]));
+                    if let Some(items) = details.as_array_mut() {
+                        items.extend(parts.iter().cloned());
+                    }
+                }
+            }
+            // Preserve the original field and chunk order. Different models behind
+            // the same service may return different reasoning representations.
+            let fields: &[&str] = match vendor {
+                "together" => &["reasoning", "reasoning_content"],
+                "cerebras" => &["reasoning"],
+                "volcengine" => &["encrypted_content"],
+                _ => &[],
+            };
+            for &field in fields {
+                if let Some(part) = delta[field].as_str() {
+                    if let Value::String(text) =
+                        state.chat_fields.entry(field).or_insert_with(|| json!(""))
+                    {
+                        text.push_str(part);
+                    }
+                }
+            }
+        }
         for raw in [
+            v.get("usageMetadata"),
             v.get("usage"),
             v.pointer("/message/usage"),
             v.pointer("/response/usage"),
@@ -292,6 +385,13 @@ impl ProviderExchange for Exchange {
         .flatten()
         {
             state.counts.observe(api, raw);
+        }
+        if let Some(n) = v
+            .pointer("/response/tool_usage/web_search/num_requests")
+            .or_else(|| v.pointer("/tool_usage/web_search/num_requests"))
+            .and_then(Value::as_u64)
+        {
+            state.counts.searches = Some(n);
         }
         if v.get("error").is_some_and(|e| !e.is_null())
             || matches!(kind, "error" | "response.failed")
@@ -314,8 +414,10 @@ impl ProviderExchange for Exchange {
             } => {
                 state.status = Some(*status);
                 let raw = serde_json::from_str::<Value>(message).unwrap_or_default();
-                if self.turn.shared.target.config.provider == "zai"
-                    && zai_quota_code(&raw).is_some()
+                if matches!(
+                    self.turn.shared.target.config.provider.as_str(),
+                    "zai" | "zhipu"
+                ) && zai_quota_code(&raw).is_some()
                 {
                     state.reason = Some(format!("Z.ai quota unavailable (HTTP {status})"));
                     Fault::Terminal

@@ -43,6 +43,10 @@ pub trait ProviderExchange: Send + Sync {
     fn retains_assistant(&self, _ordinal: usize) -> bool {
         false
     }
+    /// Exact native parts from the same bound provider, in assistant order.
+    fn assistant_replay(&self, _ordinal: usize) -> Option<&serde_json::Value> {
+        None
+    }
     fn prepare(&self, body: &mut serde_json::Value) -> Result<(), String>;
     fn observe(&self, kind: &str, frame: &serde_json::Value);
     fn failed(&self, error: &crate::AiError);

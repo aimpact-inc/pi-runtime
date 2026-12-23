@@ -24,14 +24,32 @@ fn size(records: &[Record]) -> u64 {
     records
         .iter()
         .map(|r| {
-            let text = serde_json::to_string(&r.message).unwrap_or_default();
-            let replay = &r.metadata["search"]["replay"];
-            let opaque = if replay.is_null() {
+            let replay = r
+                .metadata
+                .get("providerReplay")
+                .unwrap_or(&r.metadata["search"]["replay"]);
+            let wire_bytes = if replay.is_null() {
                 0
             } else {
                 replay.to_string().len()
             };
-            (text.len() + opaque).div_ceil(4) as u64
+            // Signed Gemini parts and Responses items replace the normalized
+            // assistant on the wire. Chat extensions accompany it instead.
+            let replaces_message = !replay.is_null()
+                && r.message.as_assistant().is_some_and(|a| {
+                    matches!(
+                        a.api,
+                        rpi_ai::Api::GoogleGenerativeAi
+                            | rpi_ai::Api::AnthropicMessages
+                            | rpi_ai::Api::OpenaiResponses
+                    )
+                });
+            let text_bytes = if replaces_message {
+                0
+            } else {
+                serde_json::to_vec(&r.message).unwrap_or_default().len()
+            };
+            (text_bytes + wire_bytes).div_ceil(4) as u64
         })
         .sum()
 }
@@ -283,13 +301,13 @@ impl Turn {
                 .stream_simple(model, &ctx, &opts)
                 .await;
             let mut published = false;
-            let terminal = loop {
+            let mut terminal = loop {
                 let Some(event) = inner.next().await else {
-                    let _ = exchange.finish(false).await;
+                    let _ = exchange.finish(None).await;
                     return Err("provider closed before a terminal event".into());
                 };
                 if self.shared.target.reveals_credential(event.partial()) {
-                    let _ = exchange.finish(false).await;
+                    let _ = exchange.finish(None).await;
                     return Err("provider echoed private credential material".into());
                 }
                 if event.is_terminal() {
@@ -302,8 +320,12 @@ impl Turn {
                     return Err("run cancelled".into());
                 }
             };
-            let success = matches!(terminal, Event::Done { .. });
-            let obs = exchange.finish(success).await?;
+            let reply = match &mut terminal {
+                Event::Done { message, .. } => Some(message),
+                _ => None,
+            };
+            let success = reply.is_some();
+            let obs = exchange.finish(reply).await?;
             if !success || obs.error.is_some() {
                 if !published && !summary && obs.fault == Some(Fault::Overflow) && !overflow {
                     self.compact(false).await?;

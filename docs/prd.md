@@ -2,9 +2,11 @@
 
 更新日期：2026-12-23
 
-pi-runtime 是一个用 Rust 写的 Agent 运行时，供多个产品以子进程方式共用。首版优先直连厂商 API 和本地模型服务（local provider）。用户无需安装外部 Agent CLI。本仓库独立维护，代码来源见 [UPSTREAM.md](../UPSTREAM.md)。
+pi-runtime 是一个用 Rust 写的 Agent 运行时，供多个产品以子进程方式共用。首版优先直连厂商 API 和本地模型服务（local provider）。有独立 API Key 的订阅（如 Z.ai Coding Plan）归入 API，Magpie 与 CC Switch 归入本地网关。用户无需安装外部 Agent CLI。本仓库独立维护，代码来源见 [UPSTREAM.md](../UPSTREAM.md)。
 
 本地模型由用户或宿主配置的服务运行。pi-runtime 按端点声明的协议调用模型，不负责安装模型或加载权重。
+
+[接入说明](providers.md)列出了协议、套餐和模型发现方式。[最新验收记录](provider-verification.md)区分真实线路、模拟端点及未验证项目。
 
 本文只写 pi-runtime 自身的需求。使用它的产品统称"宿主"，宿主的权限、界面和业务规则由各自的仓库定义。
 
@@ -61,7 +63,7 @@ pi-runtime 以独立可执行文件交付，宿主不把它编进自己的程序
 
 | 编号 | 需求 | 验收条件 | 现况 |
 | --- | --- | --- | --- |
-| R1 | 支持 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，可填自定义或本地 URL | 三种协议各完成一次流式工具对话，拒绝无效 HTTPS 证书。另按成功指标验证本地服务可在无公网环境下工作 | 三协议网关、无外网容器内的本地模型和自签名拒绝通过，三平台直连待验 |
+| R1 | 支持 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，可填自定义或本地 URL | 三种协议各完成一次流式工具对话，拒绝无效 HTTPS 证书。另按成功指标验证本地服务可在无公网环境下工作 | 三协议网关、断网容器和自签名拒绝通过。新增 Gemini 模拟验收已通过，三平台直连待验 |
 | R2 | 宿主启动 pi-runtime 时，经标准输入交付 API key，只留在内存 | key 能送到供应商；磁盘、启动参数、环境变量和事件里都找不到 | 测试凭据与隔离检查通过，真实 key 直连待验 |
 | R3 | 宿主注册并执行工具，每个工具可设超时 | 默认 60 秒，可设 1 毫秒到 24 小时。超时只结束本次调用，迟到的回复不再生效，会话可以继续 | 本地边界、取消、重复回包及 70 秒实测通过 |
 | R4 | 工具循环、中止和限流重试 | 收到 429 自动重试；中止后不再发出新的工具请求 | 本地限流、配额错误与中止测试通过 |
@@ -101,11 +103,16 @@ R3 的验收用同一个 RPC 进程注册两个工具。一个使用默认时限
 | R16 | 上游同步流程 | 选择性同步上游变更后全部检查通过，本项目的修改没有丢失 |
 | R19 | 宿主可设每回合 token 上限 | 达到上限后不再发起模型请求，并说明原因 |
 
+### API 与本地网关扩展
+
+- 主流厂商、API 套餐与网关使用可枚举的显式配置。按协议验证认证、工具调用和回放。不同区域与套餐不得在错误时自动切换。网关凭据只能交给指定网关。
+- Gemini Developer API 使用 API Key 和原生 `streamGenerateContent`。保留函数与签名次序，按厂商返回的来源和位置展示 Google Search 引用。工具共用需按实际模型验收。
+- 原生搜索能力按端点声明。模型目录中的普通函数能力不代表支持搜索。[搜索协议表](search.md)记录新增厂商的证据与限制。
+
 ### P2：先保留空间
 
 - 子 Agent 使用宿主工具。上游目前会拒绝，第一版由宿主为每个子 Agent 启动独立进程。
-- Gemini 原生协议和 Google Search Grounding。代码里只有协议名称，没有实现。搜索能否和自定义工具共用，Google 的文档说法不一：[Gemini API](https://ai.google.dev/gemini-api/docs/tool-combination) 说可以（预览功能），[Google Cloud](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-with-google-search) 说不行。有用户需要时再排期。
-- 其他厂商的原生搜索。
+- 当前协议表之外的厂商搜索能力，以及 Google Vertex 等单独的云端认证方式。
 - 图片和文件输入。
 
 ## 实时事件和用户输入（R17、R18）
@@ -177,7 +184,7 @@ R3 的验收用同一个 RPC 进程注册两个工具。一个使用默认时限
 | --- | --- | --- | --- |
 | OpenAI | Responses 网关已通过搜索后交给宿主工具核对 | 指定 [`tool_choice`](https://developers.openai.com/api/docs/guides/tools-web-search) 已执行。该网关拒绝带 `max_tool_calls` 的请求 | 网关代管，直连待测 |
 | Anthropic | Messages 网关已通过[服务端搜索与宿主工具](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools)串联 | 当前适配器明确拒绝强制搜索，`max_uses: 1` 已实测 | 网关代管，直连待测 |
-| DeepSeek | 网关工具回合通过，搜索未收到执行证据，尚未通过共用验收 | [由模型决定](https://api-docs.deepseek.com/guides/web_tools)，当前适配器拒绝强制搜索 | 独立 Search & Fetch 待实测 |
+| DeepSeek | [OpenCode Go 工具调用通过，搜索未取得执行证据](deepseek-search.md)，官方直连待验 | [由模型决定](https://api-docs.deepseek.com/guides/web_tools)，当前适配器拒绝强制搜索 | 独立 Search & Fetch 待实测 |
 | Z.ai（GLM） | 待实测 | 有 [`require_search`](https://docs.z.ai/api-reference/llm/chat-completion) 参数，效果待实测 | Web Search API 使用 API key，Coding Plan 额度是否适用待确认 |
 
 每个组合按下列七项记录结论，未知能力不自动启用。

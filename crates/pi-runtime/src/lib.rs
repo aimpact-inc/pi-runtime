@@ -35,6 +35,7 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+mod catalog;
 mod config;
 mod exchange;
 mod host;

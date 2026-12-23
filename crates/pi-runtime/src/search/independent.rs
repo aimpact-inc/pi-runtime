@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Same-vendor search when the declared model endpoint lacks a compatible
 //! built-in. Only the configured provider endpoint receives HTTP requests.
-use super::{web_url, Mode, Source, Vendor};
+use super::{web_url, Mode, SearchTerms, Source, Vendor};
 use crate::external::{create_external_tool, ExternalToolBackend, ExternalToolDefinition};
 use crate::{host::Turn, protocol::MAX_FRAME_BYTES, usage::Counts, writer::write_line, Result};
 use rpi_agent::{AgentError, AgentTool, AgentToolResult};
@@ -142,10 +142,11 @@ impl Independent {
             .ok_or("missing search results")?
             .clone()
         };
+        let terms = (!read).then(|| SearchTerms::single(item));
         let sources = values
             .iter()
             .map(|v| {
-                let mut src = Source::from_item(cfg.provider, call_id, (!read).then_some(item), v);
+                let mut src = Source::from_item(cfg.provider, call_id, terms.as_ref(), v);
                 if read {
                     src.snippet = None;
                     if cfg.provider == Vendor::Zai {

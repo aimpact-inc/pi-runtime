@@ -1,4 +1,6 @@
-# pi-runtime 验收记录
+# pi-runtime 初始验收记录
+
+最新版本见[供应商与网关验收记录](provider-verification.md)。
 
 2026-12-23（UTC+8）。运行时源码为 [00d3eb3](https://github.com/aimpact-inc/pi-runtime/commit/00d3eb3e215e0de053ab7d3c1df078bfb8965ee6)，Git tree 为 `ad003426163e0815f407345dadc42f7595d28c84`。本文区分本地测试、真实模型观测和待验收的产品目标。
 

@@ -152,6 +152,10 @@ impl Fixture {
             }
             headers += &line;
         }
+        if headers.starts_with("GET ") {
+            assert!(!headers.contains("ambient-key"));
+            return (reader.into_inner(), headers, Value::Null);
+        }
         let length: usize = headers
             .lines()
             .filter_map(|s| s.split_once(':'))
@@ -467,6 +471,129 @@ async fn deepseek_native_signed_history_replays_and_auth_error_never_reroutes() 
     assert!(!format!("{:?}", p.seen).contains("opaque-provider-signature"));
     p.stop().await;
     f.clean();
+}
+
+#[tokio::test]
+async fn deepseek_search_preserves_queries_and_replays_only_final_step_reasoning() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["thinkingFormat"] = json!("deepseek");
+    f.config["thinking"] = json!("high");
+    f.config["search"] = json!({"provider":"deepseek","mode":"native"});
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    p.prompt("look up the report").await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["tools"][0]["function"]["name"], "apply");
+    assert_eq!(body["tools"][1], json!({"type":"deepseek_web_search"}));
+    let queries = json!(["annual report", "年报"]);
+    let link = "https://example.org/report";
+    let call = json!({"index":0,"id":"search-one","kind":"deep_search","type":"deepseek_web_search",
+        "action":{"type":"search","queries":queries}});
+    let mut completed = call.clone();
+    completed["status"] = json!("completed");
+    completed["sources"] = json!([{"type":"url","url":link,"title":"Report"}]);
+    let next = json!({"index":0,"id":"search-two","kind":"deep_search","type":"deepseek_web_search",
+        "action":{"type":"search","queries":["report updates"]}});
+    let mut latest = next.clone();
+    latest["status"] = json!("completed");
+    latest["sources"] = json!([{"type":"url","url":"https://example.org/updates"}]);
+    let history = json!([
+        {"index":0,"reasoning_content":"before search","calls":[completed]},
+        {"index":1,"reasoning_content":"between steps","calls":[latest]},
+    ]);
+    let event =
+        |value: Value| json!({"choices":[{"index":0,"delta":{},"server_tool_event":value}]});
+    chat(
+        socket,
+        vec![
+            chunk(json!({"reasoning_content":"before search"}), Value::Null),
+            event(json!({"type":"step_reasoning_done","step":0})),
+            event(json!({"type":"call_started","step":0,"call":call})),
+            event(json!({"type":"call_completed","step":0,"call":completed})),
+            chunk(json!({"reasoning_content":"between steps"}), Value::Null),
+            event(json!({"type":"step_reasoning_done","step":1})),
+            event(json!({"type":"call_started","step":1,"call":next})),
+            event(json!({"type":"call_completed","step":1,"call":latest})),
+            chunk(json!({"reasoning_content":"last "}), Value::Null),
+            chunk(json!({"reasoning_content":"step"}), Value::Null),
+            chunk(json!({"content":"Report"}), Value::Null),
+            chunk(
+                json!({"server_tool_calls":history,"annotations":[{"type":"url_citation",
+            "url_citation":{"url":link,"start_index":0,"end_index":6}}]}),
+                json!("stop"),
+            ),
+            json!({"choices":[],"usage":{"server_tool_use":{"tool_search":2,"tool_fetch":0}}}),
+        ],
+    )
+    .await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed");
+    assert_eq!(
+        end["search"],
+        json!({"enabled":true,"executed":true,"sourceCount":2})
+    );
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|v| v["type"] == "search_completed")
+            .count(),
+        2
+    );
+    let start = p
+        .seen
+        .iter()
+        .find(|v| v["type"] == "search_started")
+        .unwrap();
+    assert_eq!(start["data"]["queries"], queries);
+    assert!(!format!("{:?}", p.seen).contains("before search"));
+    p.stop().await;
+    let mut p = Peer::spawn(&f, true).await;
+    let saved = p.ok(json!({"type":"get_messages"})).await;
+    p.prompt("continue").await;
+    let (socket, _, body) = f.request().await;
+    let prior = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["role"] == "assistant")
+        .unwrap();
+    assert_eq!(prior["server_tool_calls"], history);
+    assert_eq!(prior["reasoning_content"], "last step");
+    let response = &saved["messages"][1];
+    assert_eq!(response["sources"][0]["queries"], queries);
+    assert!(response["sources"][0]["query"].is_null());
+    assert_eq!(response["citations"][0]["verified"], true);
+    assert_eq!(response["usage"]["searches"], 2);
+    assert_eq!(response["sources"][1]["query"], "report updates");
+    assert!(response["sources"][1].get("queries").is_none());
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn deepseek_unfinished_search_cannot_be_confirmed_by_empty_history() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["search"] = json!({"provider":"deepseek","mode":"native"});
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("verify").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket,vec![
+        json!({"choices":[{"index":0,"delta":{},"server_tool_event":{"type":"call_started","step":0,
+           "call":{"id":"unfinished","type":"deepseek_web_search","action":{"type":"search","queries":["q"]}}}}]}),
+        chunk(json!({"content":"plain response","server_tool_calls":[]}),json!("stop")),
+    ]).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed");
+    assert_eq!(end["search"]["executed"], false);
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|v| v["type"] == "search_failed" && v["callId"] == "unfinished")
+            .count(),
+        1
+    );
+    p.stop().await;
 }
 
 #[tokio::test]
@@ -1136,4 +1263,556 @@ async fn independent_search_and_page_read_use_only_explicit_vendor_endpoints() {
     assert_eq!(sums["searches"]["known"], 1);
     assert_eq!(sums["pageReads"]["known"], 1);
     p.stop().await;
+}
+
+async fn gemini_stream(socket: TcpStream, frames: &[Value]) {
+    let sse = frames
+        .iter()
+        .map(|f| format!("data: {f}\n\n"))
+        .collect::<String>();
+    reply(socket, 200, &sse).await;
+}
+
+#[tokio::test]
+async fn gemini_replays_original_signed_parts_and_groups_parallel_results() {
+    let mut f = Fixture::new("google-generative-ai", "google").await;
+    f.config["baseUrl"] = json!(format!(
+        "http://{}/v1beta",
+        f.listener.local_addr().unwrap()
+    ));
+    f.config["search"] = json!({"provider":"google","mode":"native","readPages":true});
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    p.prompt("verify, then apply").await;
+    let (socket, headers, body) = f.request().await;
+    assert!(headers.starts_with("POST /v1beta/models/fixture:streamGenerateContent?alt=sse "));
+    assert!(headers
+        .to_lowercase()
+        .contains(&format!("x-goog-api-key: {KEY}")));
+    assert!(!headers.to_lowercase().contains("authorization:"));
+    assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "apply");
+    assert_eq!(body["tools"][1], json!({"googleSearch":{}}));
+    assert_eq!(body["tools"][2], json!({"urlContext":{}}));
+    assert_eq!(body["toolConfig"]["includeServerSideToolInvocations"], true);
+    let parts = json!([
+        {"toolCall":{"id":"s","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["results"]}},"thoughtSignature":"server-seal"},
+        {"toolResponse":{"id":"s","toolType":"GOOGLE_SEARCH_WEB","response":{}}},
+        {"text":"报告"},
+        {"functionCall":{"id":"first","name":"apply","args":{"n":7}},"thoughtSignature":"private-seal"},
+        {"functionCall":{"name":"apply","args":{"n":8}}},
+        {"text":"","thoughtSignature":"empty-tail-seal"}
+    ]);
+    gemini_stream(socket,&[
+        json!({"candidates":[{"content":{"role":"model","parts":&parts.as_array().unwrap()[..3]},
+            "groundingMetadata":{"webSearchQueries":["results"],"groundingChunks":[{"web":{"uri":"https://example.org/a","title":"A"}}]}}]}),
+        json!({"candidates":[{"content":{"role":"model","parts":&parts.as_array().unwrap()[3..]},
+            "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.org/b","title":"B"}}],
+            "groundingSupports":[{"segment":{"partIndex":2,"startIndex":0,"endIndex":6},"groundingChunkIndices":[1,9]}],
+            "searchEntryPoint":{"renderedContent":"suggestions"}},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":16,"cachedContentTokenCount":4,"candidatesTokenCount":9,"thoughtsTokenCount":3,"totalTokenCount":28}})
+    ]).await;
+    for n in [7, 8] {
+        let call = p.wait("external_tool_request").await;
+        assert_eq!(call["arguments"]["n"], n);
+        assert_eq!(call["toolName"], "apply");
+        p.ok(json!({"type":"external_tool_response","requestId":call["requestId"],"result":{"content":[{"type":"text","text":format!("saved {n}")}]}})).await;
+    }
+    let (socket, _, follow) = f.request().await;
+    assert_eq!(follow["contents"][1]["parts"], parts);
+    let responses = follow["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0]["functionResponse"]["id"], "first");
+    assert!(responses[1]["functionResponse"].get("id").is_none());
+    assert_eq!(
+        responses[1]["functionResponse"]["response"]["result"],
+        "saved 8"
+    );
+    gemini_stream(
+        socket,
+        &[json!({"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]})],
+    )
+    .await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed");
+    assert_eq!(
+        end["search"],
+        json!({"enabled":true,"executed":true,"sourceCount":2})
+    );
+    let saved = p.ok(json!({"type":"get_messages"})).await;
+    let first = &saved["messages"][1];
+    assert_eq!(first["usage"]["totalTokens"], 28);
+    assert_eq!(first["usage"]["cacheRead"], 4);
+    assert!(first["usage"]["searches"].is_null());
+    assert_eq!(first["citations"][0]["url"], "https://example.org/b");
+    assert_eq!(first["citations"][0]["unit"], "utf8Bytes");
+    assert_eq!(first["citations"][0]["verified"], true);
+    assert_eq!(first["citations"][1]["verified"], false);
+    assert_eq!(first["searchEntryPoint"]["renderedContent"], "suggestions");
+    assert!(!format!("{:?}", p.seen).contains("-seal"));
+    p.stop().await;
+    f.clean();
+}
+
+#[tokio::test]
+async fn gemini_refuses_truncated_or_blocked_tool_calls_before_dispatch() {
+    for reason in ["MAX_TOKENS", "MALFORMED_FUNCTION_CALL", "SAFETY"] {
+        let f = Fixture::new("google-generative-ai", "google").await;
+        let mut p = Peer::spawn(&f, false).await;
+        p.register().await;
+        p.prompt("malformed").await;
+        let (socket, _, body) = f.request().await;
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        gemini_stream(socket,&[json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"apply","args":{"n":7}}}]},"finishReason":reason}]})]).await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["outcome"], "failed");
+        assert!(!p.seen.iter().any(|e| e["type"] == "external_tool_request"));
+        p.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn magpie_discovers_exact_model_and_uses_the_advertised_protocol() {
+    let mut f = Fixture::new("openai-completions", "magpie").await;
+    let id = "gateway/group/name-v1";
+    f.config["model"] = json!(id);
+    for k in ["api", "maxTokens", "contextWindow", "local"] {
+        f.config.as_object_mut().unwrap().remove(k);
+    }
+    let discovery = async {
+        let (socket, h, _) = f.request().await;
+        assert!(h.starts_with("GET /v1/models "));
+        assert!(!h.to_lowercase().contains("authorization:"));
+        reply(
+            socket,
+            200,
+            &json!({"data":[{"id":id,"native_endpoints":["/v1/chat/completions","/v1/messages"],
+            "magpie_prefers":"/v1/messages","context_window":19000,"max_output_tokens":800}]})
+            .to_string(),
+        )
+        .await;
+    };
+    let (mut p, _) = tokio::join!(Peer::spawn(&f, false), discovery);
+    let route = &p.seen[0]["route"];
+    assert_eq!(route["api"], "anthropic-messages");
+    assert_eq!(route["contextWindow"], 19000);
+    assert_eq!(route["maxTokens"], 800);
+    p.prompt("pass this to the selected model").await;
+    let (s, h, b) = f.request().await;
+    assert!(h.starts_with("POST /v1/messages "));
+    assert_eq!(b["model"], id);
+    assert!(b.get("tools").is_none());
+    assert!(!h.to_lowercase().contains("x-api-key"));
+    reply(s, 401, "{}").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "failed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn cc_switch_uses_explicit_request_family_and_never_decodes_model_ids() {
+    for (api, route) in [
+        ("openai-completions", "/v1/chat/completions"),
+        ("openai-responses", "/v1/responses"),
+        ("anthropic-messages", "/v1/messages"),
+        (
+            "google-generative-ai",
+            "/v1beta/models/stack.model:streamGenerateContent?alt=sse",
+        ),
+    ] {
+        let mut f = Fixture::new(api, "cc-switch").await;
+        f.config["model"] = json!("stack.model");
+        f.config.as_object_mut().unwrap().remove("local");
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("pass").await;
+        let (s, h, b) = f.request().await;
+        assert!(h.starts_with(&format!("POST {route} ")), "{api}");
+        assert!(!h.to_lowercase().contains("authorization:"));
+        if api != "google-generative-ai" {
+            assert_eq!(b["model"], "stack.model");
+        }
+        reply(s, 403, "{}").await;
+        assert_eq!(p.wait("agent_settled").await["outcome"], "failed");
+        p.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn cc_switch_catalogue_distinguishes_codex_and_claude() {
+    for (api, body) in [
+        (
+            "openai-responses",
+            json!({"models":[{"slug":"routed-model","display_name":"Test","context_window":12345}]}),
+        ),
+        (
+            "anthropic-messages",
+            json!({"data":[{"id":"routed-model","display_name":"Test"}]}),
+        ),
+    ] {
+        let f = Fixture::new(api, "cc-switch").await;
+        let file = f.path();
+        let receive = async {
+            let (socket, headers, _) = f.request().await;
+            assert!(headers.starts_with("GET /v1/models "));
+            assert_eq!(
+                headers.to_lowercase().contains("anthropic-version:"),
+                api == "anthropic-messages"
+            );
+            reply(socket, 200, &body.to_string()).await;
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-runtime"));
+        cmd.arg("--list-models").arg("--host-config").arg(&file);
+        let (output, _) = tokio::join!(cmd.output(), receive);
+        let output = output.unwrap();
+        assert!(output.status.success());
+        let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["models"][0]["id"], "routed-model");
+        assert_eq!(data["models"][0]["recommended"], api);
+        assert!(!f.root.path().join("state").exists());
+    }
+}
+
+async fn route_model_reply(socket: TcpStream, api: &str, ask_tool: bool) {
+    match api {
+        "openai-completions" if ask_tool => chat(socket, vec![tool()]).await,
+        "openai-completions" => finish(socket, "confirmed").await,
+        "openai-responses" => {
+            let item = if ask_tool {
+                json!({"type":"function_call","name":"apply","id":"fc_A","call_id":"call_A","arguments":"{\"n\":7}","status":"completed"})
+            } else {
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"confirmed"}]})
+            };
+            events(socket,vec![json!({"type":"response.completed","response":{"id":"resp_A","status":"completed","output":[item]}})]).await;
+        }
+        "anthropic-messages" => {
+            let block = if ask_tool {
+                json!({"type":"tool_use","name":"apply","input":{"n":7},"id":"toolu_A"})
+            } else {
+                json!({"type":"text","text":"confirmed"})
+            };
+            let stop = if ask_tool { "tool_use" } else { "end_turn" };
+            events(socket,vec![
+                json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[]}}),
+                json!({"type":"content_block_start","index":0,"content_block":block}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":stop}}),
+                json!({"type":"message_stop"}),
+            ]).await;
+        }
+        "google-generative-ai" => {
+            let part = if ask_tool {
+                json!({"functionCall":{"name":"apply","args":{"n":7}},"thoughtSignature":"test-signature"})
+            } else {
+                json!({"text":"confirmed"})
+            };
+            gemini_stream(
+                socket,
+                &[json!({"candidates":[{"content":{"parts":[part]},"finishReason":"STOP"}]})],
+            )
+            .await;
+        }
+        _ => panic!("unknown protocol {api}"),
+    }
+}
+
+#[tokio::test]
+async fn published_provider_routes_round_trip_a_host_tool_without_real_accounts() {
+    let list = Command::new(env!("CARGO_BIN_EXE_pi-runtime"))
+        .arg("--list-providers")
+        .output()
+        .await
+        .unwrap();
+    assert!(list.status.success());
+    let catalog: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let mut visited = std::collections::HashSet::new();
+    for profile in catalog["providers"].as_array().unwrap() {
+        let provider = profile["provider"].as_str().unwrap();
+        for route in profile["routes"].as_array().unwrap() {
+            let api = route["api"].as_str().unwrap();
+            let label = format!("{provider}/{}/{api}", profile["plan"]);
+            assert!(visited.insert(label.clone()), "{label}");
+            let base = route["baseUrl"].as_str().unwrap();
+            let path = if base.is_empty() {
+                assert_eq!(provider, "azure-openai");
+                "/openai/v1".to_owned()
+            } else {
+                let url = reqwest::Url::parse(base).unwrap();
+                if profile["access"] == "api" {
+                    assert_eq!(url.scheme(), "https");
+                }
+                url.path().trim_end_matches('/').to_owned()
+            };
+            let mut f = Fixture::new(api, provider).await;
+            f.config["baseUrl"] =
+                json!(format!("http://{}{path}", f.listener.local_addr().unwrap()));
+            f.config["plan"] = profile["plan"].clone();
+            let auth = profile["access"] == "api";
+            let mut p = Peer::spawn(&f, auth).await;
+            p.register().await;
+            p.prompt("use the tool").await;
+            for first in [true, false] {
+                let (socket, headers, b) = f.request().await;
+                let root = if path.is_empty() { "/v1" } else { &path };
+                let expected = match api {
+                    "openai-completions" => format!("{root}/chat/completions"),
+                    "openai-responses" => format!("{root}/responses"),
+                    "anthropic-messages" => format!("{path}/v1/messages"),
+                    "google-generative-ai" => {
+                        "/v1beta/models/fixture:streamGenerateContent?alt=sse".into()
+                    }
+                    _ => panic!("unknown protocol"),
+                };
+                assert!(
+                    headers.starts_with(&format!("POST {expected} ")),
+                    "{label} {:?}",
+                    headers.lines().next()
+                );
+                assert!(!b.to_string().contains(KEY));
+                if auth {
+                    let header = match (provider, api) {
+                        ("azure-openai", _) => "api-key: ",
+                        (_, "google-generative-ai") => "x-goog-api-key: ",
+                        (_, "anthropic-messages") => "x-api-key: ",
+                        _ => "authorization: bearer ",
+                    };
+                    assert!(
+                        headers
+                            .to_lowercase()
+                            .lines()
+                            .any(|h| h == format!("{header}{KEY}")),
+                        "{label}"
+                    );
+                    assert_eq!(headers.matches(KEY).count(), 1);
+                } else {
+                    assert!(!headers.contains(KEY));
+                }
+                if !first {
+                    assert!(b.to_string().contains("approved-count-7"), "{label}");
+                }
+                route_model_reply(socket, api, first).await;
+                if first {
+                    let call = p.wait("external_tool_request").await;
+                    assert_eq!(call["arguments"], json!({"n":7}), "{label}");
+                    p.ok(
+                        json!({"type":"external_tool_response","requestId":call["requestId"],
+                        "result":{"content":[{"type":"text","text":"approved-count-7"}]}}),
+                    )
+                    .await;
+                }
+            }
+            assert_eq!(
+                p.wait("agent_settled").await["outcome"],
+                "completed",
+                "{label}"
+            );
+            assert_eq!(
+                p.seen
+                    .iter()
+                    .filter(|e| e["type"] == "external_tool_request")
+                    .count(),
+                1
+            );
+            p.stop().await;
+            f.clean();
+        }
+    }
+    assert!(!visited.is_empty());
+}
+
+#[tokio::test]
+async fn plan_and_gateway_credentials_never_migrate_to_a_different_service() {
+    let mut f = Fixture::new("openai-completions", "zai").await;
+    f.config["plan"] = json!("coding");
+    f.config["thinking"] = json!("high");
+    let mut p = Peer::spawn(&f, true).await;
+    let ready = p.seen.iter().find(|v| v["type"] == "ready").unwrap();
+    assert_eq!(ready["route"]["access"], "api");
+    assert_eq!(ready["route"]["plan"], "coding");
+    p.prompt("test").await;
+    let (s, h, b) = f.request().await;
+    assert!(h.contains(KEY));
+    assert_eq!(b["thinking"]["clear_thinking"], false);
+    reply(s, 429, r#"{"error":{"code":1113}}"#).await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "failed");
+    assert!(!p.seen.iter().any(|e| e["type"] == "retry_scheduled"));
+    p.stop().await;
+    let mut denied = f.config.clone();
+    denied["search"] = json!({"provider":"zai","mode":"independent","shareCredential":true,
+        "independentReason":"notSupported","endpoint":format!("http://{}/search",f.listener.local_addr().unwrap())});
+    for vendor in ["zai", "magpie", "cc-switch"] {
+        f.config = denied.clone();
+        f.config["provider"] = json!(vendor);
+        if vendor != "zai" {
+            f.config.as_object_mut().unwrap().remove("plan");
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_pi-runtime"))
+            .args(["--mode", "rpc", "--host-config"])
+            .arg(f.path())
+            .arg("--rpc-startup-credential")
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{vendor}");
+    }
+    assert!(timeout(Duration::from_millis(120), f.listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn responses_search_keeps_vendor_evidence_and_unreported_usage_separate() {
+    let url = "https://example.org/report";
+    for (provider, vendor, expected) in [
+        ("azure-openai", "azure-openai", Some(3)),
+        ("moonshot-cn", "moonshot", None),
+        ("xai", "xai", None),
+        ("deepseek", "deepseek", Some(1)),
+        ("qwen", "qwen", Some(2)),
+        ("perplexity", "perplexity", Some(2)),
+        ("tokenhub", "tokenhub", Some(1)),
+        ("volcengine", "volcengine", Some(1)),
+        ("minimax", "minimax", None),
+    ] {
+        let mut f = Fixture::new("openai-responses", provider).await;
+        f.config["search"] = json!({"provider":vendor,"mode":"native"});
+        let mut p = Peer::spawn(&f, true).await;
+        p.register().await;
+        p.prompt("verify").await;
+        let (s, _, b) = f.request().await;
+        let search = &b["tools"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            search["type"],
+            if vendor == "deepseek" {
+                "deepseek_web_search"
+            } else {
+                "web_search"
+            }
+        );
+        assert!(b.get("tool_choice").is_none());
+        if vendor == "moonshot" {
+            assert_eq!(b["include"], json!(["web_search_call.action.sources"]));
+        }
+        if vendor == "volcengine" {
+            assert_eq!(search["sources"], json!(["doubao"]));
+        }
+        let mut tool = json!({"type":"web_search_call","id":"w1","status":"completed","action":{
+             "type":"search","query":"report","sources":[{"url":url,"title":"A"}]}});
+        if vendor == "perplexity" {
+            tool = json!({"type":"search_results","queries":["report"],"results":[{"id":"1","url":url,"title":"A"}]});
+        }
+        if matches!(vendor, "xai" | "deepseek") {
+            tool["signature"] = json!("private-state-1");
+            if vendor == "xai" {
+                tool["action"].as_object_mut().unwrap().remove("sources");
+            }
+        }
+        let output = json!([tool,{"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"report","annotations":[{"type":"url_citation","url":url,"start_index":0,"end_index":6}]}]}]);
+        let mut response = json!({"status":"completed","id":"resp_A","output":output,"usage":{}});
+        match vendor {
+            "xai" => response["citations"] = json!([url]),
+            "azure-openai" | "qwen" => {
+                response["tool_usage"] = json!({"web_search":{"num_requests":expected}})
+            }
+            "perplexity" => {
+                response["usage"] = json!({"tool_calls_details":{"search_web":{"invocation":2}}})
+            }
+            "deepseek" => response["usage"] = json!({"server_tool_use":{"tool_search":1}}),
+            "volcengine" => response["usage"] = json!({"tool_usage":{"web_search":1}}),
+            "tokenhub" => response["usage"] = json!({"tool_usage":{"web_search_call":1}}),
+            _ => {}
+        }
+        events(
+            s,
+            vec![json!({"type":"response.completed","response":response})],
+        )
+        .await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["outcome"], "completed", "{provider}");
+        assert_eq!(
+            end["search"],
+            json!({"enabled":true,"executed":true,"sourceCount":1}),
+            "{provider}"
+        );
+        let saved = p.ok(json!({"type":"get_messages"})).await;
+        let answer = &saved["messages"][1];
+        assert_eq!(answer["usage"]["searches"], json!(expected), "{provider}");
+        assert_eq!(answer["citations"][0]["verified"], true, "{provider}");
+        assert!(!format!("{:?}", p.seen).contains("private-state-1"));
+        if matches!(vendor, "xai" | "deepseek") {
+            p.prompt("inspect prior source").await;
+            let (socket, _, next) = f.request().await;
+            assert_eq!(next["input"][1], output[0]);
+            assert_eq!(next["input"][2], output[1]);
+            route_model_reply(socket, "openai-responses", false).await;
+            assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+        }
+        p.stop().await;
+        f.clean();
+    }
+}
+
+#[tokio::test]
+async fn chat_search_controls_counts_and_native_only_openrouter_replay() {
+    for (provider, vendor) in [
+        ("qwen-cn", "qwen"),
+        ("qianfan", "qianfan"),
+        ("tokenhub", "tokenhub"),
+        ("openrouter", "openrouter"),
+    ] {
+        let mut f = Fixture::new("openai-completions", provider).await;
+        f.config["search"] = json!({"provider":vendor,"mode":"native"});
+        f.config["thinking"] = json!("high");
+        let mut p = Peer::spawn(&f, true).await;
+        p.prompt("verify").await;
+        let (s, _, b) = f.request().await;
+        let details = json!([{"type":"reasoning.encrypted","data":"private-state-2","index":0}]);
+        let mut delta = json!({"content":"report"});
+        let usage = match vendor {
+            "qwen" => {
+                assert_eq!(b["enable_search"], true);
+                assert_eq!(b["include_tool_usage"], true);
+                assert_eq!(b["enable_thinking"], true);
+                assert!(b.get("reasoning_effort").is_none());
+                json!({"x_tools":{"search":{"count":2}}})
+            }
+            "qianfan" => {
+                assert_eq!(b["web_search_options"]["search_mode"], "auto");
+                json!({"prompt_tokens_details":{"web_search":2}})
+            }
+            "tokenhub" => {
+                assert_eq!(b["web_search_options"]["enable"], true);
+                json!({"tool_usage":{"web_search_call":2}})
+            }
+            "openrouter" => {
+                assert_eq!(b["plugins"], json!([{"id":"web","engine":"native"}]));
+                delta["reasoning_details"] = details.clone();
+                json!({"server_tool_use":{"web_search_requests":2}})
+            }
+            _ => unreachable!(),
+        };
+        chat(
+            s,
+            vec![
+                chunk(delta, json!("stop")),
+                json!({"choices":[],"usage":usage}),
+            ],
+        )
+        .await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(
+            end["search"],
+            json!({"enabled":true,"executed":true,"sourceCount":0}),
+            "{provider}"
+        );
+        let saved = p.ok(json!({"type":"get_messages"})).await;
+        assert_eq!(saved["messages"][1]["usage"]["searches"], 2);
+        if vendor == "openrouter" {
+            assert!(!format!("{:?}", p.seen).contains("private-state-2"));
+            p.prompt("continue").await;
+            let (s, _, next) = f.request().await;
+            assert_eq!(next["messages"][2]["reasoning_details"], details);
+            finish(s, "confirmed").await;
+            assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+        }
+        p.stop().await;
+    }
 }

@@ -379,11 +379,17 @@ pub async fn run(args: &[String]) -> i32 {
 }
 
 async fn serve(args: &[String]) -> Result<()> {
+    if args.len() == 1 && args[0] == "--list-providers" {
+        println!("{}", crate::catalog::describe());
+        return Ok(());
+    }
     let mut path = None;
+    let mut list_models = false;
     let mut handoff = false;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--list-models" if !list_models => list_models = true,
             "--mode" if args.next().map(String::as_str) == Some("rpc") => {}
             "--host-config" if path.is_none() => path = args.next(),
             "--rpc-startup-credential" if !handoff => handoff = true,
@@ -395,13 +401,20 @@ async fn serve(args: &[String]) -> Result<()> {
             }
         }
     }
-    let config = Config::load(Path::new(path.ok_or("--host-config is required")?))?;
-    let key = if handoff {
-        Some(crate::read_credential().ok_or("invalid startup credential")?)
-    } else {
-        None
-    };
-    let binding = json!([config.provider, config.api, config.model, config.base_url]).to_string();
+    let input = Config::read(Path::new(path.ok_or("--host-config is required")?))?;
+    if list_models {
+        println!("{}", crate::catalog::list_models(input, handoff).await?);
+        return Ok(());
+    }
+    let (config, key) = crate::catalog::resolve(input, handoff).await?;
+    let mut identity = json!([config.provider, config.api, config.model, config.base_url]);
+    if let Some(plan) = &config.plan {
+        identity
+            .as_array_mut()
+            .ok_or("invalid session binding")?
+            .push(json!(plan));
+    }
+    let binding = identity.to_string();
     let target = config.bind(key)?;
     let journal = Journal::open(
         &target.config.session_dir,
@@ -423,6 +436,8 @@ async fn serve(args: &[String]) -> Result<()> {
         "profile": "host",
         "version": 1,
         "sessionId": shared.target.config.session_id,
+        "route":{"access":shared.target.config.access(),"provider":shared.target.config.provider,"plan":shared.target.config.plan,"api":shared.target.config.api,
+            "model":shared.target.config.model,"contextWindow":shared.target.config.context_window,"maxTokens":shared.target.config.max_tokens},
         "pendingOperations": shared.journal.pending()?,
         "pendingResume": shared.journal.active_turn()?.is_some(),
         "queuePaused": shared.journal.paused()?,

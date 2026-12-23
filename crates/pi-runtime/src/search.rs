@@ -22,6 +22,18 @@ pub(crate) enum Vendor {
     Anthropic,
     Deepseek,
     Zai,
+    Google,
+    Xai,
+    #[serde(rename = "azure-openai")]
+    AzureOpenai,
+    Moonshot,
+    Minimax,
+    Qwen,
+    Volcengine,
+    Tokenhub,
+    Qianfan,
+    Openrouter,
+    Perplexity,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,14 +74,21 @@ impl SearchConfig {
         if self.required && self.max_searches == Some(0) {
             return Err("required search cannot have a zero limit".into());
         }
-        let vendor = match self.provider {
-            Vendor::Openai => "openai",
-            Vendor::Anthropic => "anthropic",
-            Vendor::Deepseek => "deepseek",
-            Vendor::Zai => "zai",
-        };
-        if vendor != config.provider {
-            return Err("search and model providers must match".into());
+        let preset = crate::catalog::preset(&config.provider, config.plan.as_deref())
+            .ok_or("search requires an explicit provider preset")?;
+        if preset.access == crate::catalog::Access::Gateway {
+            if self.mode != Mode::Native {
+                return Err("a gateway credential cannot be used for independent search".into());
+            }
+            if !crate::catalog::PRESETS
+                .iter()
+                .flat_map(|p| p.routes)
+                .any(|r| r.api == config.api && r.native_search == Some(self.provider))
+            {
+                return Err("unsupported gateway search protocol".into());
+            }
+        } else if preset.route(Some(&config.api))?.native_search != Some(self.provider) {
+            return Err("search and model providers must match on this protocol".into());
         }
         if self.mode == Mode::Native {
             if self.endpoint.is_some()
@@ -79,17 +98,26 @@ impl SearchConfig {
             {
                 return Err("native search only uses the model endpoint".into());
             }
-            match (self.provider, &config.api) {
-                (Vendor::Openai, Api::OpenaiResponses) => {}
-                (Vendor::Anthropic, Api::AnthropicMessages) => {}
-                (Vendor::Deepseek | Vendor::Zai, Api::OpenaiCompletions) => {
-                    if self.max_searches.is_some_and(|n| n != 0) {
-                        return Err(
-                            "native search cannot enforce a hard limit for this provider".into(),
-                        );
-                    }
-                }
-                _ => return Err("unsupported native search protocol".into()),
+            let capped = matches!(
+                (self.provider, &config.api),
+                (Vendor::Openai, Api::OpenaiResponses)
+                    | (Vendor::Anthropic, Api::AnthropicMessages)
+            ) || (self.provider == Vendor::Deepseek
+                && config.api == Api::AnthropicMessages
+                && !self.read_pages);
+            if self.max_searches.is_some_and(|n| n != 0) && !capped {
+                return Err("native search cannot enforce a hard limit for this provider".into());
+            }
+            if self.read_pages
+                && !matches!(
+                    self.provider,
+                    Vendor::Deepseek | Vendor::Anthropic | Vendor::Google | Vendor::Openai
+                )
+            {
+                return Err("native page reading unavailable on this endpoint".into());
+            }
+            if self.engine.is_some() && self.provider != Vendor::Zai {
+                return Err("this provider does not accept a search engine selection".into());
             }
             if self.provider == Vendor::Zai
                 && self.max_searches != Some(0)
@@ -100,13 +128,18 @@ impl SearchConfig {
             {
                 return Err("explicit Z.ai search engine required".into());
             }
-            if self.provider == Vendor::Zai && self.read_pages {
-                return Err("native page reading unavailable on this endpoint".into());
-            }
-            if self.required && !matches!(self.provider, Vendor::Openai | Vendor::Zai) {
+            if self.required
+                && !matches!(
+                    self.provider,
+                    Vendor::Openai | Vendor::Zai | Vendor::Qianfan
+                )
+            {
                 return Err("forced search is not supported for this model endpoint".into());
             }
         } else {
+            if config.plan.is_some() && self.mode != Mode::CodingPlan {
+                return Err("plan credentials must not be sent to pay-as-you-go search".into());
+            }
             if config.api != Api::OpenaiCompletions {
                 return Err(
                     "independent search requires the Chat Completions tool protocol".into(),
@@ -158,6 +191,7 @@ impl SearchConfig {
 
     pub(crate) fn add_native(
         &self,
+        api: &Api,
         body: &mut Value,
         remaining: Option<u32>,
         force: bool,
@@ -165,56 +199,148 @@ impl SearchConfig {
         if remaining == Some(0) {
             return Ok(());
         }
-        let tools = body
-            .as_object_mut()
-            .ok_or("invalid request body")?
-            .entry("tools")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or("invalid tool catalog")?;
-        match self.provider {
-            Vendor::Openai => {
-                tools.push(json!({"type":"web_search"}));
+        use Vendor::*;
+        match (api, self.provider) {
+            (Api::OpenaiCompletions, Qwen) => {
+                body["enable_search"] = json!(true);
+                body["include_tool_usage"] = json!(true);
+            }
+            (Api::OpenaiCompletions, Qianfan) => {
+                body["web_search_options"] =
+                    json!({"search_mode":if force{"required"}else{"auto"}});
+            }
+            (Api::OpenaiCompletions, Tokenhub) => {
+                body["web_search_options"] = json!({"enable":true})
+            }
+            (Api::OpenaiCompletions, Openrouter) => {
+                // No automatic engine selection: that can send the query to a third party.
+                body["plugins"] = json!([{"id":"web","engine":"native"}]);
+            }
+            (Api::OpenaiCompletions, Zai) => {
+                let engine = self
+                    .engine
+                    .as_deref()
+                    .ok_or("explicit Z.ai search engine required")?;
+                request_tools(body)?.push(json!({"type":"web_search","web_search":{"enable":true,"search_engine":engine,"search_result":true,"require_search":force}}));
+            }
+            (Api::OpenaiCompletions | Api::OpenaiResponses, Deepseek) => {
+                let tools = request_tools(body)?;
+                tools.push(json!({"type":"deepseek_web_search"}));
+                if self.read_pages {
+                    tools.push(json!({"type":"deepseek_read_url"}));
+                }
+            }
+            (Api::AnthropicMessages, Deepseek) if self.read_pages => {
+                let tools = request_tools(body)?;
+                if !tools.is_empty() {
+                    return Err("DeepSeek native page reading cannot be combined with host tools on this route".into());
+                }
+                for name in ["deepseek_web_search", "deepseek_read_url"] {
+                    tools.push(json!({"type":name,"name":name}));
+                }
+            }
+            (Api::AnthropicMessages, Anthropic | Minimax | Deepseek) => {
+                let mut def = json!({"type":"web_search_20250305","name":"web_search"});
+                if let Some(n) = remaining {
+                    def["max_uses"] = json!(n);
+                }
+                let tools = request_tools(body)?;
+                tools.push(def);
+                if self.read_pages {
+                    tools.push(json!({"type":"web_fetch_20250910","name":"web_fetch"}));
+                }
+            }
+            (
+                Api::OpenaiResponses,
+                Openai | Xai | AzureOpenai | Qwen | Moonshot | Minimax | Perplexity | Volcengine
+                | Tokenhub,
+            ) => {
+                request_tools(body)?.push(if self.provider == Volcengine {
+                    json!({"type":"web_search","sources":["doubao"]})
+                } else {
+                    json!({"type":"web_search"})
+                });
                 if force {
                     body["tool_choice"] = json!({"type":"web_search"});
                 }
                 if let Some(n) = remaining {
                     body["max_tool_calls"] = json!(n);
                 }
-                let includes = body
-                    .as_object_mut()
-                    .ok_or("invalid body")?
-                    .entry("include")
-                    .or_insert_with(|| json!([]))
-                    .as_array_mut()
-                    .ok_or("invalid include list")?;
-                includes.push(json!("web_search_call.action.sources"));
-            }
-            Vendor::Anthropic => {
-                let mut def = json!({"type":"web_search_20250305","name":"web_search"});
-                if let Some(n) = remaining {
-                    def["max_uses"] = json!(n);
+                if matches!(self.provider, Openai | AzureOpenai | Moonshot | Qwen | Xai) {
+                    let includes = body
+                        .as_object_mut()
+                        .ok_or("invalid request body")?
+                        .entry("include")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                        .ok_or("invalid include list")?;
+                    includes.push(if self.provider == Xai {
+                        json!("reasoning.encrypted_content")
+                    } else {
+                        json!("web_search_call.action.sources")
+                    });
                 }
-                tools.push(def);
+            }
+            (Api::GoogleGenerativeAi, Google) => {
+                let defs = request_tools(body)?;
+                let with_functions = !defs.is_empty();
+                defs.push(json!({"googleSearch":{}}));
                 if self.read_pages {
-                    tools.push(json!({"type":"web_fetch_20250910","name":"web_fetch"}));
+                    defs.push(json!({"urlContext":{}}));
+                }
+                if with_functions {
+                    body["toolConfig"] = json!({"includeServerSideToolInvocations":true});
                 }
             }
-            Vendor::Deepseek => {
-                tools.push(json!({"type":"deepseek_web_search"}));
-                if self.read_pages {
-                    tools.push(json!({"type":"deepseek_read_url"}));
-                }
-            }
-            Vendor::Zai => {
-                let engine = self
-                    .engine
-                    .as_deref()
-                    .ok_or("explicit Z.ai search engine required")?;
-                tools.push(json!({"type":"web_search","web_search":{"enable":true,"search_engine":engine,"search_result":true,"require_search":force}}));
-            }
+            _ => return Err("native search unavailable on this protocol".into()),
         }
         Ok(())
+    }
+}
+
+fn request_tools(body: &mut Value) -> std::result::Result<&mut Vec<Value>, String> {
+    body.as_object_mut()
+        .ok_or("invalid request body")?
+        .entry("tools")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| "invalid tool catalog".into())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SearchTerms {
+    query: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queries: Vec<String>,
+}
+
+impl SearchTerms {
+    fn single(text: &str) -> Self {
+        Self {
+            query: Some(text.into()),
+            queries: Vec::new(),
+        }
+    }
+
+    fn from_action(action: &Value) -> Result<Option<Self>> {
+        if let Some(query) = action["query"].as_str() {
+            return Ok(Some(Self::single(query)));
+        }
+        let Some(raw) = action.get("queries").filter(|q| !q.is_null()) else {
+            return Ok(None);
+        };
+        let mut queries = Vec::<String>::deserialize(raw)?;
+        Ok(match queries.len() {
+            0 => None,
+            1 => Some(Self {
+                query: queries.pop(),
+                queries,
+            }),
+            _ => Some(Self {
+                query: None,
+                queries,
+            }),
+        })
     }
 }
 
@@ -223,7 +349,8 @@ impl SearchConfig {
 pub(crate) struct Source {
     pub provider: Vendor,
     pub call_id: String,
-    pub query: Option<String>,
+    #[serde(flatten)]
+    terms: SearchTerms,
     pub url: Option<String>,
     pub title: Option<String>,
     pub snippet: Option<String>,
@@ -232,7 +359,7 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    fn from_item(provider: Vendor, call: &str, query: Option<&str>, item: &Value) -> Self {
+    fn from_item(provider: Vendor, call: &str, terms: Option<&SearchTerms>, item: &Value) -> Self {
         let text = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_owned);
         let (url, snippet, published_at) = match provider {
             Vendor::Zai => (text("link"), text("content"), text("publish_date")),
@@ -242,14 +369,23 @@ impl Source {
                 text("published_at").or_else(|| text("date")),
             ),
             Vendor::Anthropic => (text("url"), text("cited_text"), text("page_age")),
-            Vendor::Openai => (text("url"), text("snippet"), text("published_at")),
+            Vendor::Minimax => (text("url"), text("content"), text("page_age")),
+            Vendor::Tokenhub | Vendor::Qianfan | Vendor::Perplexity => {
+                (text("url"), text("snippet"), text("date"))
+            }
+            Vendor::Google => (text("uri"), None, None),
+            _ => (text("url"), text("snippet"), text("published_at")),
         };
         Self {
             provider,
             call_id: call.into(),
-            query: query.map(str::to_owned),
+            terms: terms.cloned().unwrap_or_default(),
             url: url.filter(|u| web_url(u)),
-            title: text("title"),
+            title: if provider == Vendor::Tokenhub {
+                text("name").or_else(|| text("title"))
+            } else {
+                text("title")
+            },
             snippet,
             published_at,
             retrieved_at_ms: crate::now_ms() as u64,
