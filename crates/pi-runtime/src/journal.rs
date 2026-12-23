@@ -228,14 +228,21 @@ impl Journal {
 
     pub(crate) fn history(&self) -> Result<Vec<Record>> {
         self.transaction(|tx| {
-            let mut stmt = tx.prepare("SELECT seq, body, metadata FROM messages WHERE active=1 UNION ALL SELECT seq,body,metadata FROM summaries ORDER BY seq")?;
+            // Out-of-order results are durable immediately. Expose them only when
+            // earlier slots are full so recovering a call cannot insert a row
+            // before a message that a host has already read.
+            let mut stmt = tx.prepare(
+                "SELECT seq, body, metadata FROM messages WHERE active=1
+                 AND NOT EXISTS (SELECT 1 FROM operations WHERE ordinal < messages.seq)
+                 UNION ALL SELECT seq,body,metadata FROM summaries ORDER BY seq",
+            )?;
             let mut rows = stmt.query([])?;
             let mut history = Vec::new();
             while let Some(r) = rows.next()? {
                 history.push(Record {
                     seq: r.get(0)?,
-                    message: serde_json::from_str(&r.get::<_,String>(1)?)?,
-                    metadata: serde_json::from_str(&r.get::<_,String>(2)?)?,
+                    message: serde_json::from_str(&r.get::<_, String>(1)?)?,
+                    metadata: serde_json::from_str(&r.get::<_, String>(2)?)?,
                 });
             }
             Ok(history)

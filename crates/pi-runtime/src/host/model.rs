@@ -542,6 +542,14 @@ impl Turn {
                 self.blame(obs.failure);
                 return Err(msg.into());
             }
+            let mut reply = super::ReplyMetadata {
+                metadata: obs.metadata,
+                replay_safe: ctx
+                    .tools
+                    .iter()
+                    .map(|t| (t.name.clone(), self.registry.safe.contains(&t.name)))
+                    .collect(),
+            };
             if obs.paused {
                 if continuations >= 4 {
                     return Err("server tool continuation limit reached".into());
@@ -550,12 +558,11 @@ impl Turn {
                 let Event::Done { message, .. } = terminal else {
                     return Err("missing continuation message".into());
                 };
-                let mut paused_meta = obs.metadata;
-                paused_meta["paused"] = json!(true);
+                reply.metadata["paused"] = json!(true);
                 shared.journal.append(
                     &AgentMessage::Assistant(Box::new(message)),
-                    &paused_meta,
-                    |name| self.replay_safe(name),
+                    &reply.metadata,
+                    |name| reply.replay_safe.get(name).copied(),
                     None,
                 )?;
                 continue;
@@ -568,9 +575,9 @@ impl Turn {
                     return Err("required search was not executed".into());
                 }
                 *self
-                    .metadata
+                    .reply
                     .lock()
-                    .map_err(|_| "cannot record provider metadata")? = obs.metadata;
+                    .map_err(|_| "cannot record provider metadata")? = reply;
             }
             out.push(terminal).await;
             return Ok(());

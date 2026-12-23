@@ -1402,7 +1402,7 @@ async fn prepare_tool_call(
         Some(t) => t,
         None => {
             return Prepared::Immediate {
-                result: create_error_tool_result(&format!("Tool {} not found", tool_call.name)),
+                result: create_error_tool_result(&unavailable_tool_message(&tool_call.name)),
                 is_error: true,
                 run_result_hooks: true,
             };
@@ -1493,6 +1493,15 @@ async fn prepare_tool_call(
     }
 }
 
+/// Use the same model-visible diagnostic when an interrupted call is recovered.
+pub fn unavailable_tool_message(name: &str) -> String {
+    if name.trim().is_empty() {
+        "Tool call was rejected: provider returned an empty tool name".into()
+    } else {
+        format!("Tool {name} not found")
+    }
+}
+
 /// Reject provider tool-call records that cannot be correlated or dispatched.
 fn invalid_tool_call_reason(tool_call: &ToolCall) -> Option<String> {
     if tool_call.id.trim().is_empty() {
@@ -1502,7 +1511,7 @@ fn invalid_tool_call_reason(tool_call: &ToolCall) -> Option<String> {
         ));
     }
     if tool_call.name.trim().is_empty() {
-        return Some("Tool call was rejected: provider returned an empty tool name".into());
+        return Some(unavailable_tool_message(&tool_call.name));
     }
     None
 }
