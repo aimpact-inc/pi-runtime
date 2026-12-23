@@ -112,13 +112,16 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
         .into_iter()
         .find(|op| op.operation_id == id)
         .ok_or("no matching pending operation")?;
-    if op.tool_name != text_field(msg, "toolName")?
+    if msg["toolName"].as_str() != Some(op.tool_name.as_str())
         || op.arguments_sha256 != text_field(msg, "argumentsSha256")?
     {
         return Err("operation identity mismatch".into());
     }
-    let never_offered = op.never_offered();
-    if op.is_search() && !never_offered {
+    // A pre-migration search reservation can be acknowledged without granting
+    // permission to run it. Resume still checks the original search grant.
+    let acknowledge_only =
+        op.never_offered() || (op.is_search() && !op.dispatched && op.offered.is_none());
+    if op.is_search() && !acknowledge_only {
         return Err("resume built-in search operations without replay".into());
     }
     let status = text_field(msg, "status")?;
@@ -152,7 +155,7 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
             shared.journal.append(&result, &meta, |_| None, None)?;
         }
         // Resuming answers the call itself, so there is no tool to authorize.
-        "notExecuted" if never_offered => {}
+        "notExecuted" if acknowledge_only => {}
         "notExecuted" | "replaySafe" => {
             if !registry
                 .definitions
@@ -251,7 +254,9 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
         } else {
             // The answer an uninterrupted run gives.
             Err(AgentError::StructuredTool(Box::new(
-                AgentToolResult::error_text(format!("Tool {} not found", op.tool_name)),
+                AgentToolResult::error_text(rpi_agent::agent_loop::unavailable_tool_message(
+                    &op.tool_name,
+                )),
             )))
         };
         if turn.signal.is_cancelled() {

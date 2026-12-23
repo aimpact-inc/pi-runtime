@@ -20,9 +20,9 @@ use crate::{
 use rpi_agent::AgentTool;
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
-    sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
+    sync::{atomic::AtomicBool, Arc, Mutex},
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -99,6 +99,13 @@ impl Registry {
     }
 }
 
+#[derive(Default)]
+struct ReplyMetadata {
+    metadata: Value,
+    // Only the tools sent with this request, after search budget filtering.
+    replay_safe: HashMap<String, bool>,
+}
+
 pub(crate) struct Turn {
     pub shared: Arc<Shared>,
     pub id: String,
@@ -106,9 +113,7 @@ pub(crate) struct Turn {
     pub searched: AtomicBool,
     pub(crate) search_in_flight: AtomicBool,
     registry: Registry,
-    // Names of the host and search tools the model is given in this turn.
-    offered: OnceLock<HashSet<String>>,
-    metadata: Mutex<Value>,
+    reply: Mutex<ReplyMetadata>,
     failure: Mutex<Option<String>>,
     blamed: Mutex<Option<Failure>>,
     injecting: Mutex<Option<String>>,
@@ -127,10 +132,9 @@ impl Turn {
             registry,
             id,
             signal: CancellationToken::new(),
-            offered: OnceLock::new(),
             searched: AtomicBool::new(false),
             search_in_flight: AtomicBool::new(false),
-            metadata: Mutex::new(Value::Null),
+            reply: Mutex::default(),
             failure: Mutex::new(None),
             blamed: Mutex::new(None),
             injecting: Mutex::new(None),
@@ -156,7 +160,7 @@ impl Turn {
     }
     /// Concurrent tool failures share one terminal reason. A failed overflow
     /// recovery restores its original provider error in compact_for_request.
-    fn blame(&self, failure: Failure) {
+    pub(crate) fn blame(&self, failure: Failure) {
         if let Ok(mut blamed) = self.blamed.lock() {
             blamed.get_or_insert(failure);
         }
@@ -167,11 +171,6 @@ impl Turn {
             f.get_or_insert_with(|| error.to_owned());
         }
         self.signal.cancel();
-    }
-    /// `None` for a name that is not a tool of this turn.
-    fn replay_safe(&self, name: &str) -> Option<bool> {
-        let offered = self.offered.get().is_some_and(|all| all.contains(name));
-        offered.then(|| self.registry.safe.contains(name))
     }
     fn tools(self: &Arc<Self>) -> Result<Vec<Arc<dyn AgentTool>>> {
         let mut tools = crate::search::tools(self)?;

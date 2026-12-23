@@ -900,13 +900,13 @@ pub async fn finalize_mapper<F>(
         state.output.stop_reason = StopReason::Stop;
     }
     if state.output.stop_reason == StopReason::Pending {
-        emit_terminal_error(
-            prod,
-            state,
-            "Anthropic stream ended without a stop reason".to_string(),
-            false,
-        )
-        .await;
+        let message = "Anthropic stream ended without a stop reason".to_string();
+        if let Some(exchange) = &state.exchange {
+            exchange.failed(&AiError::Interrupted {
+                message: message.clone(),
+            });
+        }
+        emit_terminal_error(prod, state, message, false).await;
         return;
     }
     if matches!(

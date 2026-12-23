@@ -81,7 +81,7 @@ impl AgentEmitter for Emitter {
 impl Turn {
     fn commit_message(&self, message: &AgentMessage) -> Result<()> {
         let db = &self.shared.journal;
-        let meta = match message {
+        let reply = match message {
             AgentMessage::Assistant(a) => {
                 if matches!(
                     a.stop_reason,
@@ -89,10 +89,7 @@ impl Turn {
                 ) {
                     return Ok(());
                 }
-                self.metadata
-                    .lock()
-                    .map_err(|_| "missing request metadata")?
-                    .take()
+                std::mem::take(&mut *self.reply.lock().map_err(|_| "missing request metadata")?)
             }
             // Committed when the call ended. See `commit_result`.
             AgentMessage::ToolResult(_) => return Ok(()),
@@ -105,7 +102,10 @@ impl Turn {
                 {
                     return Ok(());
                 }
-                json!({"steering":true,"turnId":self.id})
+                super::ReplyMetadata {
+                    metadata: json!({"steering":true,"turnId":self.id}),
+                    ..Default::default()
+                }
             }
             AgentMessage::Custom(_) => return Err("unexpected injected message".into()),
         };
@@ -119,8 +119,8 @@ impl Turn {
         };
         db.append(
             message,
-            &meta,
-            |name| self.replay_safe(name),
+            &reply.metadata,
+            |name| reply.replay_safe.get(name).copied(),
             queued.as_deref(),
         )
     }
@@ -336,8 +336,6 @@ impl Turn {
             return Ok("completed");
         }
         let tools = self.tools()?;
-        self.offered
-            .get_or_init(|| tools.iter().map(|t| t.schema().name.clone()).collect());
         if matches!(action, Action::Resume) {
             recovery::dispatch_reserved(&self, &tools).await?;
         }

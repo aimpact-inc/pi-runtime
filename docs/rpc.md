@@ -8,7 +8,7 @@ For authenticated requests, append `--rpc-startup-credential`. The first line on
 
 The next line is `ready`. Its `route` object reports `access`, `provider`, `plan`, `api`, `model`, `contextWindow` and `maxTokens`. An explicitly anonymous local endpoint skips the credential handshake on all four protocols. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
 
-`ready.build` identifies the executable, and `ready.contractVersion` the commands, events and fields described here. The contract version rises by one with each incompatible change. The older `version` field belongs to the `rpi` framing.
+`ready.build` identifies the executable, and `ready.contractVersion` the commands, events and fields described here. The contract version rises by one with each incompatible change. The older `version` field belongs to the `rpi` framing and changes only when the framing itself changes.
 
 ```json
 {"type":"ready","version":1,"contractVersion":1,"build":{"version":"0.1.0","target":"aarch64-apple-darwin","commit":"<40 hex digits>","dirty":false}}
@@ -34,7 +34,7 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `allowModelChange` | `false` by default. Set it to continue an existing session with another model or endpoint. See [changing the model](#changing-the-model) |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
-| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two |
+| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two. A request that timed out is repeated at most once, because the provider may bill every attempt |
 | `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
 | `search` | Optional [provider search contract](search.md) |
 
@@ -88,7 +88,7 @@ A model reply can hold several tool calls. By default they run one at a time, in
 - When every call in the reply names a parallel tool, the host receives all the requests without waiting for an answer, up to 64 at a time. Answer them in any order.
 - When any call names a tool without that declaration, or `web_search` or `web_read`, the whole reply runs one at a time.
 
-Match progress and results by `requestId`, and store outcomes by `operationId`. `tool_execution_end` follows completion order. The model always sees the results in the order of its calls. Each result is stored when its call ends. After a crash or an abort only the unfinished calls are pending.
+Match progress and results by `requestId`, and store outcomes by `operationId`. `tool_execution_end` follows completion order. The model always sees the results in the order of its calls. Each result is stored when its call ends. After a crash or an abort only the unfinished calls are pending. During a parallel batch, `get_messages` stops at the first unresolved result. Later results are already durable and become visible in call order as the gaps close.
 
 Declare `parallel` for reads. If one call without `replaySafe` times out or ends without a confirmed outcome, the turn stops, and the other running calls stay pending for reconciliation too.
 
@@ -141,8 +141,8 @@ By default a call that does not match `inputSchema` goes back to the model as an
 | --- | --- |
 | `kind` | One of the values below. Treat an unknown value as `other` |
 | `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
-| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including credential material |
-| `retryable` | True when the runtime classifies the fault as transient. Remaining budget, prior output and an overflow retry also limit automatic attempts |
+| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including the credential or a part of it |
+| `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up or a second timeout. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
 
 | `kind` | Cause |
 | --- | --- |
@@ -151,11 +151,19 @@ By default a call that does not match `inputSchema` goes back to the model as an
 | `rate_limit` | Too many requests for now |
 | `model_not_found` | The model does not exist, or the account cannot use it |
 | `context_overflow` | The input does not fit. The runtime already tried one compaction where the history allowed it |
-| `connection` | No connection, or the response was cut off (including an EOF before a Responses terminal event) |
+| `connection` | No connection, or the response ended before its final event |
 | `timeout` | No complete response in time |
 | `other` | Everything else, including a failed TLS verification and failures that no model request caused |
 
-The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. When compaction cannot recover an overflow, the turn keeps `kind: "context_overflow"` and the original provider status and code. `error` explains why compression failed, and `compaction_end` reports the summary error separately. The last committed history stays available. For manual compaction or a proactive summary below the input limit, a failed summary has its own failure kind.
+The kind comes from error codes, finish reasons and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`.
+
+Some providers use one code for several causes:
+
+- Gemini reports a used-up daily quota as `RESOURCE_EXHAUSTED`, like any other limit, so it appears as `rate_limit`.
+- Anthropic answers `not_found_error` for an unknown path too. A wrong `baseUrl` can therefore appear as `model_not_found`.
+- Z.ai code 1313 restricts the account under its fair-use policy. It appears as `quota`.
+
+When compaction cannot recover an overflow, the turn keeps `kind: "context_overflow"` and the original provider status and code. `error` explains why compression failed, and `compaction_end` reports the summary error separately. The last committed history stays available. For manual compaction or a proactive summary below the input limit, a failed summary has its own failure kind.
 
 ## Restart and write reconciliation
 
@@ -173,14 +181,14 @@ Reopen the same session and register the current authorized tools. Check `ready.
 | `notExecuted` | The host affirmatively confirms that execution did not occur. A resume may reissue the authorized operation with the same operation ID and a fresh request ID |
 | `replaySafe` | Permitted only for tools declared `replaySafe: true` before the original call and again at recovery |
 
-Only operations with `dispatched: true` need evidence from the host. The others never reached it, and `resume_pending` handles them:
+Only operations with `dispatched: true` need evidence from the host. Use `resume_pending` for the others. Register only the tools the host actually authorizes. The runtime records which tools were offered on each model request, including changes when the search budget runs out.
 
 | Undispatched call | On resume |
 | --- | --- |
 | To a tool the model was given | Issued to the host. If the host has not registered the tool again, the turn fails and the call stays pending. Register the tool and resume |
-| To a name the model invented, including a reserved or malformed one | Answered with the error `Tool <name> not found`, as in an uninterrupted run. It is never issued, even if a tool of that name is registered later. `notExecuted` is also accepted, without a registered tool |
+| To a name the model invented, including a reserved or malformed one | Answered with `Tool <name> not found` or the empty-name error, as in an uninterrupted run. It is never issued, even if a tool of that name is registered later. `notExecuted` is also accepted, without a registered tool |
 
-Sessions saved by an earlier runtime do not record which tools the model was given. There, only reserved and malformed names count as invented. For any other unknown name, register a stand-in tool of that name and answer its request with an `error`.
+Sessions saved by an earlier runtime lack the offered tool list. Malformed names are rejected locally. Reserved searches still require the original search grant. Acknowledging an undispatched legacy search with `notExecuted` grants no permission. An unknown but valid host tool name remains pending until reauthorized. If the host knows that the tool never existed, it can register a stand-in that only returns an `error`.
 
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
 

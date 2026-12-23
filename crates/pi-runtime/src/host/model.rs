@@ -411,6 +411,8 @@ impl Turn {
         let mut compacted = false;
         let mut continuations = 0;
         let mut emitted_start = false;
+        let mut timed_out = false;
+        let mut retried: Option<(Failure, String)> = None;
         loop {
             if opts.signal.is_cancelled() {
                 return Err("run cancelled".into());
@@ -441,7 +443,19 @@ impl Turn {
                 ctx.messages =
                     default_convert_to_llm(records.iter().map(|r| r.message.clone()).collect());
             }
-            let exchange = Exchange::begin(self.clone(), &records, summary)?;
+            let exchange = match (
+                Exchange::begin(self.clone(), &records, summary),
+                retried.take(),
+            ) {
+                (Ok(exchange), _) => exchange,
+                // A search or token limit forbids the repeat. The failed
+                // request is still the reason.
+                (Err(_), Some((failure, error))) => {
+                    self.blame(failure);
+                    return Err(error.into());
+                }
+                (Err(error), None) => return Err(error),
+            };
             exchange.prepare_context(&mut ctx, &mut opts);
             opts.exchange = Some(exchange.clone());
             let mut inner = shared
@@ -459,10 +473,17 @@ impl Turn {
                     return Err("provider closed before a terminal event".into());
                 };
                 for ev in exchange.drain_events() {
+                    // The host saw a paid search. A repeat would pay again.
+                    published = true;
                     write_line(&shared.writer, &ev).await;
                 }
                 if self.shared.target.reveals_credential(event.partial()) {
-                    let _ = exchange.finish(None).await;
+                    if let Ok(obs) = exchange.finish(None).await {
+                        self.blame(Failure {
+                            provider_code: None,
+                            ..obs.failure
+                        });
+                    }
                     return Err("provider echoed private credential material".into());
                 }
                 if event.is_terminal() {
@@ -493,16 +514,6 @@ impl Turn {
                     compacted = true;
                     continue;
                 }
-                if !published && !overflow && obs.failure.retryable && retry < maximum {
-                    let delay = Duration::from_millis(500 * (1u64 << retry));
-                    retry += 1;
-                    write_line(&shared.writer,&json!({"type":"retry_scheduled","turnId":self.id,"attempt":retry,"delayMs":delay.as_millis()})).await;
-                    tokio::select! {
-                        _=opts.signal.cancelled()=>return Err("cancelled during retry".into()),
-                        _=tokio::time::sleep(delay)=>{}
-                    }
-                    continue;
-                }
                 let msg = match obs.failure.kind {
                     Fault::Overflow if overflow => {
                         "context too long after one compression retry".into()
@@ -512,9 +523,33 @@ impl Turn {
                         .error
                         .unwrap_or_else(|| "provider request failed".into()),
                 };
+                // The provider may have done and billed all the work of a
+                // request that timed out.
+                let timeout = obs.failure.kind == Fault::Timeout;
+                if !published && obs.failure.retryable && retry < maximum && !(timeout && timed_out)
+                {
+                    timed_out |= timeout;
+                    retried = Some((obs.failure, msg));
+                    let delay = Duration::from_millis(500 * (1u64 << retry));
+                    retry += 1;
+                    write_line(&shared.writer,&json!({"type":"retry_scheduled","turnId":self.id,"attempt":retry,"delayMs":delay.as_millis()})).await;
+                    tokio::select! {
+                        _=opts.signal.cancelled()=>return Err("cancelled during retry".into()),
+                        _=tokio::time::sleep(delay)=>{}
+                    }
+                    continue;
+                }
                 self.blame(obs.failure);
                 return Err(msg.into());
             }
+            let mut reply = super::ReplyMetadata {
+                metadata: obs.metadata,
+                replay_safe: ctx
+                    .tools
+                    .iter()
+                    .map(|t| (t.name.clone(), self.registry.safe.contains(&t.name)))
+                    .collect(),
+            };
             if obs.paused {
                 if continuations >= 4 {
                     return Err("server tool continuation limit reached".into());
@@ -523,12 +558,11 @@ impl Turn {
                 let Event::Done { message, .. } = terminal else {
                     return Err("missing continuation message".into());
                 };
-                let mut paused_meta = obs.metadata;
-                paused_meta["paused"] = json!(true);
+                reply.metadata["paused"] = json!(true);
                 shared.journal.append(
                     &AgentMessage::Assistant(Box::new(message)),
-                    &paused_meta,
-                    |name| self.replay_safe(name),
+                    &reply.metadata,
+                    |name| reply.replay_safe.get(name).copied(),
                     None,
                 )?;
                 continue;
@@ -541,9 +575,9 @@ impl Turn {
                     return Err("required search was not executed".into());
                 }
                 *self
-                    .metadata
+                    .reply
                     .lock()
-                    .map_err(|_| "cannot record provider metadata")? = obs.metadata;
+                    .map_err(|_| "cannot record provider metadata")? = reply;
             }
             out.push(terminal).await;
             return Ok(());

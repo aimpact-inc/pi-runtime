@@ -1,7 +1,7 @@
 //! Prepare replayable provider requests and bound HTTP error diagnostics.
 use std::time::{Duration, Instant};
 
-const HTTP_ERROR_BODY_LIMIT: usize = 16 * 1024;
+pub(super) const HTTP_ERROR_BODY_LIMIT: usize = 16 * 1024;
 
 pub(super) struct PreparedJsonRequest {
     client: reqwest::Client,
