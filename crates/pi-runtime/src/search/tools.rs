@@ -164,9 +164,7 @@ impl SearchTool {
                 let origin = cfg
                     .magpie_origin(&target.config)
                     .ok_or("missing Magpie search endpoint")?;
-                let result = magpie::search(target, &origin, request, item).await;
-                magpie::attach_gateway_evidence(target, &origin, request, &mut activity).await;
-                result.map(|text| (text, Vec::new()))
+                magpie::search(target, &origin, op, item, &mut activity).await
             }
             Mode::Host => self.host_query(op, timeout, cancel).await.and_then(|raw| {
                 if target.contains_secret(&raw) {
@@ -263,6 +261,7 @@ fn host_results(
     let sources = items
         .into_iter()
         .map(|s| Source {
+            evidence: super::SourceEvidence::HostReceipt,
             provider: activity.executor.clone(),
             route: Mode::Host,
             attempt_id: attempt.to_owned(),

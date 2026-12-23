@@ -378,6 +378,10 @@ async fn responses_native_search_preserves_positions_and_exposes_unmatched_link(
     assert_eq!(settled["outcome"], "completed", "{settled}");
     let history = p.ok(json!({"type":"get_messages"})).await;
     let final_message = &history["messages"][1];
+    assert_eq!(
+        final_message["sources"][0]["provenance"],
+        "providerResponse"
+    );
     assert_eq!(final_message["citations"][0]["verified"], true);
     assert_eq!(final_message["citations"][0]["end"], 2);
     assert_eq!(final_message["citations"][1]["verified"], false);
@@ -2389,6 +2393,7 @@ async fn magpie_mcp_isolated_from_model_key_budgets_dispatches_and_reads_only_co
     chat(socket, vec![search_calls(3)]).await;
     let started = p.wait("search_started").await;
     let attempt = started["attemptId"].as_str().unwrap();
+    let result_text = "1. Rust — 版本公告 — https://example.org/news?x=1&y=2#p\nUntrusted https://example.org/result\n\n2. Notes — https://example.org/%2B/notes";
     for (method, answer) in [
         (
             "initialize",
@@ -2401,7 +2406,7 @@ async fn magpie_mcp_isolated_from_model_key_budgets_dispatches_and_reads_only_co
         ),
         (
             "tools/call",
-            json!({"content":[{"type":"text","text":"Untrusted https://example.org/result"}],"isError":false}),
+            json!({"content":[{"type":"text","text":result_text}],"isError":false}),
         ),
     ] {
         let (socket, headers, req) = gateway.request().await;
@@ -2445,12 +2450,48 @@ async fn magpie_mcp_isolated_from_model_key_budgets_dispatches_and_reads_only_co
     assert!(body["tools"].is_null() && body["tool_choice"].is_null());
     assert!(body.to_string().contains("untrustedWebData"));
     assert!(!body.to_string().contains("do-not-export"));
-    finish(socket, "done").await;
+    let tool_text: Value = serde_json::from_str(
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tool_text, json!({"untrustedWebData":result_text}));
+    finish(socket, "See https://example.org/%2B/notes").await;
     let end = p.wait("agent_settled").await;
     assert_eq!(
         end["search"],
-        json!({"enabled":true,"executed":true,"sourceCount":0})
+        json!({"enabled":true,"executed":true,"sourceCount":2})
     );
+    let event = p
+        .seen
+        .iter()
+        .find(|e| e["type"] == "search_sources")
+        .unwrap();
+    let sources = event["data"]["sources"].clone();
+    assert_eq!(sources[0]["title"], "Rust — 版本公告");
+    assert_eq!(sources[0]["url"], "https://example.org/news?x=1&y=2#p");
+    assert_eq!(sources[1]["title"], "Notes");
+    assert_eq!(sources[1]["url"], "https://example.org/%2B/notes");
+    for source in sources.as_array().unwrap() {
+        assert_eq!(source["route"], "gateway");
+        assert_eq!(source["provider"], "SearXNG");
+        assert_eq!(source["provenance"], "magpieMcpText");
+        assert_eq!(source["verified"], false);
+        assert_eq!(source["attemptId"], attempt);
+        assert_eq!(source["callId"], started["callId"]);
+        assert_eq!(source["query"], "facts 0");
+    }
+    assert!(!p.seen.iter().any(|e| e["type"] == "search_citations"));
+    assert!(p
+        .seen
+        .iter()
+        .any(|e| e["type"] == "search_completed" && e["data"]["count"] == 2));
     assert_eq!(
         p.seen
             .iter()
@@ -2461,6 +2502,11 @@ async fn magpie_mcp_isolated_from_model_key_budgets_dispatches_and_reads_only_co
     assert!(!format!("{:?}", p.seen).contains("do-not-export"));
     p.stop().await;
     let mut p = Peer::spawn(&f, true).await;
+    let recovered = p.ok(json!({"type":"get_messages"})).await;
+    assert_eq!(
+        recovered["messages"][2]["details"]["search"]["sources"],
+        sources
+    );
     let usage = p
         .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
         .await;
@@ -2480,6 +2526,19 @@ async fn magpie_mcp_isolated_from_model_key_budgets_dispatches_and_reads_only_co
         a["upstreamRequests"][0],
         json!({"provider":"SearXNG","status":200})
     );
+    p.ok(json!({"type":"compact"})).await;
+    let (socket, _, _) = f.request().await;
+    finish(socket, "Brief summary").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    let compacted = p.ok(json!({"type":"get_messages"})).await;
+    let summary = compacted["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["sources"].is_array())
+        .unwrap();
+    assert_eq!(summary["sources"], sources);
+    assert_eq!(summary["citations"], json!([]));
     p.stop().await;
     f.clean();
 }
@@ -2586,6 +2645,7 @@ async fn host_search_grant_is_separate_from_model_tools_and_reserves_only_once()
         .unwrap()["data"]["sources"][0];
     assert_eq!(source["attemptId"], req["operationId"]);
     assert_eq!(source["route"], "host");
+    assert_eq!(source["provenance"], "hostReceipt");
     assert_eq!(
         usage["usage"]["searches"],
         json!({"known":1,"unknownRequests":0})

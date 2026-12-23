@@ -368,8 +368,18 @@ impl SearchTerms {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "provenance", rename_all = "camelCase")]
+enum SourceEvidence {
+    ProviderResponse,
+    HostReceipt,
+    MagpieMcpText { verified: bool },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Source {
+    #[serde(flatten)]
+    evidence: SourceEvidence,
     pub provider: Option<String>,
     pub route: Mode,
     pub attempt_id: String,
@@ -409,6 +419,7 @@ impl Source {
             _ => (text("url"), text("snippet"), text("published_at")),
         };
         Self {
+            evidence: SourceEvidence::ProviderResponse,
             provider: (route != Mode::Gateway)
                 .then_some(provider)
                 .and_then(Vendor::label),
