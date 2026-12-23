@@ -65,6 +65,8 @@ fn zai_fault(v: &Value) -> Option<Fault> {
             "1220" | "1315" => Fault::Auth,
             "1211" | "1311" => Fault::ModelNotFound,
             "1261" => Fault::Overflow,
+            "1302" => Fault::RateLimit,
+            "1305" => Fault::Retryable,
             _ => return None,
         })
     })
@@ -309,6 +311,20 @@ impl Exchange {
         })
     }
 
+    fn is_zai(&self) -> bool {
+        matches!(
+            self.turn.shared.target.config.provider.as_str(),
+            "zai" | "zhipu"
+        )
+    }
+
+    fn classify(&self, status: Option<u16>, v: &Value) -> Fault {
+        self.is_zai()
+            .then(|| zai_fault(v))
+            .flatten()
+            .unwrap_or_else(|| Fault::classify(status, v))
+    }
+
     fn prepare_body(&self, body: &mut Value) -> std::result::Result<(), String> {
         self.turn.shared.target.config.shape_request(body);
         if self.kind == "compaction" {
@@ -482,7 +498,7 @@ impl ProviderExchange for Exchange {
         {
             let error = v.get("response").unwrap_or(v);
             state.code = safe_error_code(error);
-            state.fault = Some(Fault::classify(None, error));
+            state.fault = Some(self.classify(None, error));
         }
         if let Some(collector) = &mut state.search {
             collector.observe(kind, v);
@@ -493,6 +509,11 @@ impl ProviderExchange for Exchange {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        // Refused by the runtime itself. What the transport reports afterwards
+        // must not turn that into a retry.
+        if state.reason.is_some() {
+            return;
+        }
         state.fault = Some(match error {
             AiError::Http {
                 status: Some(status),
@@ -501,20 +522,15 @@ impl ProviderExchange for Exchange {
                 state.status = Some(*status);
                 let raw = serde_json::from_str::<Value>(message).unwrap_or_default();
                 state.code = safe_error_code(&raw);
-                let zai = matches!(
-                    self.turn.shared.target.config.provider.as_str(),
-                    "zai" | "zhipu"
-                )
-                .then(|| zai_fault(&raw))
-                .flatten();
+                let fault = self.classify(Some(*status), &raw);
                 state.reason = Some(match &state.code {
-                    _ if zai == Some(Fault::Quota) => {
+                    _ if fault == Fault::Quota && self.is_zai() => {
                         format!("Z.ai quota unavailable (HTTP {status})")
                     }
                     Some(code) => format!("provider HTTP {status} ({code})"),
                     None => format!("provider HTTP {status}"),
                 });
-                zai.unwrap_or_else(|| Fault::classify(Some(*status), &raw))
+                fault
             }
             AiError::Http {
                 status: None,
@@ -568,7 +584,7 @@ impl ProviderExchange for Exchange {
                             format!("provider error ({safe})")
                         });
                         state.code = raw.as_ref().and_then(safe_error_code);
-                        Fault::classify(None, &raw.unwrap_or_else(|| json!({"code":code})))
+                        self.classify(None, &raw.unwrap_or_else(|| json!({"code":code})))
                     }
                 }
             }

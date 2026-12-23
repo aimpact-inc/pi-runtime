@@ -78,7 +78,7 @@ The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1
 | `context_overflow` | The input does not fit. The runtime already tried one compaction where the history allowed it |
 | `connection` | No connection, or the response was cut off |
 | `timeout` | No complete response in time |
-| `other` | Everything else, including failures that no model request caused |
+| `other` | Everything else, including a failed TLS verification and failures that no model request caused |
 
 The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. If a summary request fails, `failure` gives the reason of that request.
 

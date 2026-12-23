@@ -143,6 +143,7 @@ impl Turn {
         }
     }
     pub(crate) fn fail(&self, error: &str) {
+        self.blame(Fault::Terminal.into());
         if let Ok(mut f) = self.failure.lock() {
             f.get_or_insert_with(|| error.to_owned());
         }

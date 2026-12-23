@@ -996,6 +996,10 @@ async fn provider_quota_is_terminal_even_when_429_and_no_auth_is_inherited() {
     assert_eq!(end["outcome"], "failed");
     assert!(!p.seen.iter().any(|e| e["type"] == "retry_scheduled"));
     assert!(!end.to_string().contains("not forwarded"));
+    assert_eq!(
+        end["failure"],
+        json!({"kind":"quota","httpStatus":429,"providerCode":"1113","retryable":false})
+    );
     p.stop().await;
 }
 
