@@ -219,7 +219,10 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
             for (key, value) in object {
                 match key.as_str() {
                     "properties" | "patternProperties" | "definitions" | "$defs"
-                    | "dependentSchemas" | "dependencies" => {
+                    | "dependentSchemas" => {
+                        children.extend(value.as_object().into_iter().flat_map(|m| m.values()));
+                    }
+                    "dependencies" => {
                         if let Some(map) = value.as_object() {
                             children
                                 .extend(map.values().filter(|v| v.is_object() || v.is_boolean()));
@@ -979,5 +982,166 @@ mod tests {
         .unwrap();
         assert!(matches!(result, Err(AgentError::Abort)));
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn draft_2020_12_is_checked_or_refused() {
+        let schema = |v: &Value, referenced: bool| {
+            let mut def = definition();
+            def.input_schema =
+                json!({"$schema":DRAFT_2020_12,"type":"object","properties":{"v":v}});
+            if referenced {
+                def.input_schema["properties"]["v"] = json!({"$ref":"#/$defs/v"});
+                def.input_schema["$defs"] = json!({"v":v});
+            }
+            def
+        };
+        let mut wrong = Vec::new();
+        let refused = [
+            json!({"type":"strng"}),
+            json!({"minLength":"5"}),
+            json!({"minItems":-1}),
+            json!({"maximum":"3"}),
+            json!({"exclusiveMinimum":true}),
+            json!({"multipleOf":0}),
+            json!({"uniqueItems":"x"}),
+            json!({"required":"x"}),
+            json!({"enum":3}),
+            json!({"pattern":"("}),
+            json!({"format":3}),
+            json!({"properties":[]}),
+            json!({"properties":{"a":3}}),
+            json!({"patternProperties":{"(":{}}}),
+            json!({"additionalProperties":3}),
+            json!({"unevaluatedProperties":3}),
+            json!({"unevaluatedItems":false}),
+            json!({"items":3}),
+            json!({"items":[{}]}),
+            json!({"prefixItems":{}}),
+            json!({"prefixItems":[]}),
+            json!({"contains":{},"minContains":"a"}),
+            json!({"allOf":{}}),
+            json!({"anyOf":[]}),
+            json!({"then":3}),
+            json!({"dependentRequired":{"a":"b"}}),
+            json!({"dependentSchemas":{"a":3}}),
+        ];
+        let accepted = [
+            json!(true),
+            json!({"const":1}),
+            json!({"title":"t","default":[],"examples":[1],"deprecated":true,"format":"custom"}),
+            json!({"type":["string","null"],"enum":["a",null]}),
+            json!({"type":"string","pattern":"^\\p{L}+(?=x)"}),
+            json!({"if":{"type":"string"}}),
+        ];
+        let cases = refused.iter().map(|v| (v, false));
+        for (v, ok) in cases.chain(accepted.iter().map(|v| (v, true))) {
+            for referenced in [false, true] {
+                let result = validate_external_tool_definitions(&[schema(v, referenced)], &[]);
+                if result.is_ok() != ok {
+                    wrong.push(format!("{v} referenced={referenced}: {result:?}"));
+                }
+            }
+        }
+
+        let object = json!({"properties":{"k":{"type":"string"}}});
+        let either = json!([{"properties":{"a":true},"required":["a"]},{"properties":{"b":true},"required":["b"]}]);
+        for (v, valid, invalid) in [
+            (json!({"format":"email"}), vec![json!("no-email")], vec![]),
+            (
+                json!({"prefixItems":[{"type":"string"},{"const":1}],"items":{"type":"integer"}}),
+                vec![json!([]), json!(["1"]), json!(["1", 1, 2])],
+                vec![json!([1]), json!(["1", 2]), json!(["1", 1, "2"])],
+            ),
+            (
+                json!({"prefixItems":[true],"items":false}),
+                vec![json!([1])],
+                vec![json!([1, 2])],
+            ),
+            (
+                json!({"contains":{"type":"integer"},"minContains":2,"maxContains":3}),
+                vec![json!([1, 2, "a"])],
+                vec![json!([1, "a"]), json!([1, 2, 3, 4])],
+            ),
+            (
+                json!({"contains":{"type":"integer"},"minContains":0}),
+                vec![json!(["a"])],
+                vec![],
+            ),
+            (
+                json!({"dependentRequired":{"a":["b"]},"dependentSchemas":{"c":{"maxProperties":1}}}),
+                vec![json!({"a":1,"b":1}), json!({"c":1})],
+                vec![json!({"a":1}), json!({"c":1,"b":1})],
+            ),
+            (
+                json!({"$defs":{"o":object},"allOf":[object],"unevaluatedProperties":false}),
+                vec![json!({"k":"s"})],
+                vec![json!({"k":"s","z":1}), json!({"k":1})],
+            ),
+            (
+                json!({"anyOf":either,"unevaluatedProperties":{"type":"string"}}),
+                vec![json!({"a":1}), json!({"a":1,"b":1}), json!({"a":1,"z":"s"})],
+                vec![json!({"a":1,"z":1}), json!({"z":"s"})],
+            ),
+            (
+                json!({"oneOf":either,"unevaluatedProperties":false}),
+                vec![json!({"a":1}), json!({"b":1})],
+                vec![json!({"a":1,"b":1}), json!({"a":1,"z":1})],
+            ),
+            (
+                json!({"if":{"properties":{"k":{"const":"x"}},"required":["k"]},
+                    "then":{"properties":{"t":true}},"else":{"properties":{"e":true}},
+                    "unevaluatedProperties":false}),
+                vec![json!({"k":"x","t":1}), json!({"e":1})],
+                vec![
+                    json!({"k":"x","e":1}),
+                    json!({"t":1}),
+                    json!({"k":"z","e":1}),
+                ],
+            ),
+            (
+                json!({"dependentSchemas":{"a":{"properties":{"b":true}}},"properties":{"a":true},
+                    "patternProperties":{"^x":true},"unevaluatedProperties":false}),
+                vec![json!({"a":1,"b":1}), json!({"x1":1})],
+                vec![json!({"b":1}), json!({"y":1})],
+            ),
+        ] {
+            for referenced in [false, true] {
+                let validator = compile(&schema(&v, referenced)).unwrap();
+                let cases = valid.iter().map(|a| (a, true));
+                for (argument, ok) in cases.chain(invalid.iter().map(|a| (a, false))) {
+                    if validator.is_valid(&json!({"v":argument})) != ok {
+                        wrong.push(format!("{v} referenced={referenced} with {argument}"));
+                    }
+                }
+            }
+        }
+        // A keyword next to $ref counts in 2020-12, also for unevaluatedProperties.
+        let mut def = schema(&object, true);
+        def.input_schema["properties"]["v"]["unevaluatedProperties"] = json!(false);
+        let validator = compile(&def).unwrap();
+        assert!(validator.is_valid(&json!({"v":{"k":"s"}})));
+        assert!(!validator.is_valid(&json!({"v":{"k":"s","z":1}})));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn undeclared_schema_is_draft_7_without_losing_newer_keywords() {
+        let mut def = definition();
+        def.input_schema =
+            json!({"type":"object","properties":{"v":{"type":"string","format":"email"}}});
+        assert!(!compile(&def).unwrap().is_valid(&json!({"v":"no-email"})));
+        for keyword in ["unevaluatedProperties", "unevaluatedItems", "minContains"] {
+            def.input_schema = json!({"type":"object",keyword:0});
+            if keyword != "minContains" {
+                def.input_schema[keyword] = json!(false);
+            }
+            let error = validate_external_tool_definitions(&[def.clone()], &[]).unwrap_err();
+            let error = error.to_string();
+            assert!(
+                error.contains(keyword) && error.contains(&def.name),
+                "{error}"
+            );
+        }
     }
 }
