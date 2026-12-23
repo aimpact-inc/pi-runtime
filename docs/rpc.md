@@ -172,6 +172,15 @@ Reopen the same session and register the current authorized tools. Check `ready.
 | `notExecuted` | The host affirmatively confirms that execution did not occur. A resume may reissue the authorized operation with the same operation ID and a fresh request ID |
 | `replaySafe` | Permitted only for tools declared `replaySafe: true` before the original call and again at recovery |
 
+Only operations with `dispatched: true` need evidence from the host. The others never reached it, and `resume_pending` handles them:
+
+| Undispatched call | On resume |
+| --- | --- |
+| To a tool the model was given | Issued to the host. If the host has not registered the tool again, the turn fails and the call stays pending. Register the tool and resume |
+| To a name the model invented, including a reserved or malformed one | Answered with the error `Tool <name> not found`, as in an uninterrupted run. It is never issued, even if a tool of that name is registered later. `notExecuted` is also accepted, without a registered tool |
+
+Sessions saved by an earlier runtime do not record which tools the model was given. There, only reserved and malformed names count as invented. For any other unknown name, register a stand-in tool of that name and answer its request with an `error`.
+
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
 
 Reserved searches follow a separate rule. A paid read can finish while the runtime is offline. The runtime records the reservation before dispatch and will never replay it automatically. Use `resume_pending` with the same search grant and limit. `resolve_external_tool` cannot replace a reserved search with an invented result. A changed grant is allowed on a new turn. Interrupted searches keep their request ID and unknown usage. A hard limit with unresolved usage stops further capped requests. If the host reports multiple searches on a single grant, the turn fails. The runtime records the overrun and closes the remaining undispatched operations in that batch as errors. Restarting cannot authorize those writes.
