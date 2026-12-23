@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(counts.cache_write, None);
         assert_eq!(counts.reasoning, Some(4));
         let root = tempfile::tempdir().unwrap();
-        let db = Journal::open(root.path(), "s", "model").unwrap();
+        let db = Journal::open(root.path(), "s", "model", false).unwrap();
         let request = db.start_request("turn", "model", Some(17)).unwrap();
         db.finish_request("turn", &request, "model", &counts)
             .unwrap();

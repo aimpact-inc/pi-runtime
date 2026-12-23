@@ -31,13 +31,14 @@ For model selection before opening a session, use [discovery](providers.md#选�
 | `compactAt` | Optional estimated input threshold, capped at the available input window |
 | `cacheRetention` | `short` by default, `long` or `none`. See [prompt caching](#prompt-caching) |
 | `sessionDir`, `sessionId` | Absolute host state directory and identifier using 1–128 ASCII letters, digits, underscores or hyphens |
+| `allowModelChange` | `false` by default. Set it to continue an existing session with another model or endpoint. See [changing the model](#changing-the-model) |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
 | `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two |
 | `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
 | `search` | Optional [provider search contract](search.md) |
 
-Use a fresh session for a different model, protocol, provider, plan or endpoint. Gemini replies keep their original signed model parts in this session, including the order and optional IDs of parallel function calls. Only client function calls reach the host. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
+A session belongs to one model, protocol, provider, plan and endpoint. Opening it with another is refused unless the host [declares the change](#changing-the-model). Gemini replies keep their original signed model parts in this session, including the order and optional IDs of parallel function calls. Only client function calls reach the host. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
 
 ### Prompt caching
 
@@ -161,6 +162,26 @@ Reopen the same session and register the current authorized tools. Check `ready.
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
 
 Reserved searches follow a separate rule. A paid read can finish while the runtime is offline. The runtime records the reservation before dispatch and will never replay it automatically. Use `resume_pending` with the same search grant and limit. `resolve_external_tool` cannot replace a reserved search with an invented result. A changed grant is allowed on a new turn. Interrupted searches keep their request ID and unknown usage. A hard limit with unresolved usage stops further capped requests. If the host reports multiple searches on a single grant, the turn fails. The runtime records the overrun and closes the remaining undispatched operations in that batch as errors. Restarting cannot authorize those writes.
+
+## Changing the model
+
+Stop the process, then reopen the same `sessionId` with the new model settings and `"allowModelChange": true`. The new model sees the earlier messages, tool calls and tool results. `ready.modelChanged` is true when this start changed the model. The session now belongs to the new model, and later starts need no declaration. While the field stays set, every start may change the model, so set it only when the user asked for one. Changing `thinking` alone never needed it.
+
+The change is refused, and the session keeps its model, in two cases:
+
+- Tool operations are pending. Reopen with the previous model and [resolve them](#restart-and-write-reconciliation).
+- A turn is unfinished after a crash or a paused search. Reopen with the previous model and send `resume_pending`. A turn that ended with `failed` and left no pending operations, such as one stopped by `quota`, does not block the change.
+
+The stored messages stay as they are, and `get_messages` returns them unchanged. Requests to the new model differ from them:
+
+- Signatures, encrypted or redacted reasoning and search replay data of the previous model are left out. This also applies after changing back. Readable reasoning is only sent as `reasoning_content`, to Chat Completions endpoints that ask for it.
+- Earlier tool calls carry new call IDs, because vendors disagree on their form.
+- Results of a provider's own search are left out. The answer that used them stays.
+- Images are replaced with a note when `inputModalities` has no `image`, and in earlier tool results sent to Gemini.
+
+When the history exceeds the new model's input window, the next `prompt` compacts it first. A history larger than the window takes several summaries, each with its own `compaction_start`, `compaction_end` and usage. A single tool result that does not fit loses its middle in the summary request. The first message, the newest one and steering input are never summarized. If these alone exceed the window, the turn fails with `context_overflow`.
+
+The new model has no cached prefix, so its first request pays for the whole history.
 
 ## Search outcome
 

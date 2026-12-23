@@ -3774,3 +3774,405 @@ async fn more_parallel_calls_than_the_request_limit_wait_instead_of_failing() {
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     p.stop().await;
 }
+
+// Changing the model of a session.
+
+fn aim(f: &mut Fixture, api: &str, provider: &str, model: &str) {
+    let origin = format!("http://{}", f.listener.local_addr().unwrap());
+    let suffix = match api {
+        "anthropic-messages" => "",
+        "google-generative-ai" => "/v1beta",
+        _ => "/v1",
+    };
+    f.config["api"] = json!(api);
+    f.config["provider"] = json!(provider);
+    f.config["model"] = json!(model);
+    f.config["baseUrl"] = json!(format!("{origin}{suffix}"));
+}
+
+async fn refused(f: &Fixture) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-runtime"));
+    cmd.args(["--mode", "rpc", "--host-config"]).arg(f.path());
+    cmd.stdin(Stdio::null());
+    let out = timeout(WAIT, cmd.output()).await.unwrap().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn ready(p: &Peer) -> &Value {
+    p.seen.iter().find(|v| v["type"] == "ready").unwrap()
+}
+
+async fn answer_call(p: &mut Peer, n: usize, text: &str) {
+    let call = p.nth("external_tool_request", n).await;
+    p.ok(
+        json!({"type":"external_tool_response","requestId":call["requestId"],
+        "result":{"content":[{"type":"text","text":text}]}}),
+    )
+    .await;
+}
+
+async fn settle(p: &mut Peer) {
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+}
+
+/// One turn that leaves private data of every kind that the protocol has:
+/// signed reasoning, a call with a vendor ID and an encrypted search result.
+async fn private_turn(f: &mut Fixture, api: &str) {
+    let provider = match api {
+        "openai-completions" => "deepseek",
+        "openai-responses" => "openai",
+        "anthropic-messages" => "anthropic",
+        _ => "google",
+    };
+    aim(f, api, provider, "old");
+    f.config["search"] = json!({"provider":provider,"mode":"native"});
+    let mut p = Peer::spawn(f, true).await;
+    p.register().await;
+    p.prompt("the goal").await;
+    let (socket, _, _) = f.request().await;
+    match api {
+        "openai-completions" => {
+            let mut frame = tool();
+            frame["choices"][0]["delta"]["content"] = json!("checked");
+            frame["choices"][0]["delta"]["server_tool_calls"] = json!([{"index":0,"calls":[{
+                "id":"srv","action":{"type":"search","queries":["facts"]},"signature":"PRIVATE-search"}]}]);
+            chat(socket, vec![frame]).await;
+        }
+        "openai-responses" => {
+            let output = json!([
+                {"type":"reasoning","id":"rs_PRIVATE","summary":[{"type":"summary_text","text":"private summary"}],"encrypted_content":"PRIVATE-reasoning"},
+                {"type":"web_search_call","id":"ws_PRIVATE","status":"completed","action":{"type":"search","query":"facts"}},
+                {"type":"message","id":"msg_PRIVATE","role":"assistant","status":"completed","content":[{"type":"output_text","text":"checked","annotations":[]}]},
+                {"type":"function_call","name":"apply","id":"fc_PRIVATE","call_id":"call_A","arguments":"{\"n\":7}","status":"completed"}
+            ]);
+            let mut frames: Vec<_> = output
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, item)| json!({"type":"response.output_item.done","output_index":i,"item":item}))
+                .collect();
+            frames.push(json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":output}}));
+            events(socket, frames).await;
+        }
+        "anthropic-messages" => {
+            let mut frames = vec![
+                json!({"type":"message_start","message":{"id":"msg_1","role":"assistant","type":"message","content":[]}}),
+            ];
+            for (i, (block, delta)) in [
+                (json!({"type":"thinking","thinking":"","signature":""}), json!({"type":"signature_delta","signature":"PRIVATE-thinking"})),
+                (json!({"type":"redacted_thinking","data":"PRIVATE-redacted"}), Value::Null),
+                (json!({"type":"server_tool_use","id":"srvtoolu_PRIVATE","name":"web_search","input":{"query":"facts"}}), Value::Null),
+                (json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu_PRIVATE","content":[{"type":"web_search_result","url":"https://example.org","title":"facts","encrypted_content":"PRIVATE-search"}]}), Value::Null),
+                (json!({"type":"text","text":""}), json!({"type":"text_delta","text":"checked"})),
+                (json!({"type":"tool_use","name":"apply","input":{"n":7},"id":"toolu_A"}), Value::Null),
+            ].into_iter().enumerate() {
+                frames.push(json!({"type":"content_block_start","index":i,"content_block":block}));
+                if !delta.is_null() {
+                    frames.push(json!({"type":"content_block_delta","index":i,"delta":delta}));
+                }
+                frames.push(json!({"type":"content_block_stop","index":i}));
+            }
+            frames.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+            frames.push(json!({"type":"message_stop"}));
+            events(socket, frames).await;
+        }
+        _ => {
+            gemini_stream(socket, &[json!({"candidates":[{"content":{"role":"model","parts":[
+                {"toolCall":{"id":"s","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["facts"]}},"thoughtSignature":"PRIVATE-server"},
+                {"toolResponse":{"id":"s","toolType":"GOOGLE_SEARCH_WEB","response":{}}},
+                {"text":"checked"},
+                {"functionCall":{"id":"g1","name":"apply","args":{"n":7}},"thoughtSignature":"PRIVATE-call"}
+            ]},"finishReason":"STOP"}]})]).await;
+        }
+    }
+    answer_call(&mut p, 0, "saved seven").await;
+    let (socket, _, follow) = f.request().await;
+    assert!(
+        follow.to_string().contains("PRIVATE"),
+        "the old model gets its own data back: {follow}"
+    );
+    route_model_reply(socket, api, false).await;
+    settle(&mut p).await;
+    p.stop().await;
+    f.config.as_object_mut().unwrap().remove("search");
+}
+
+/// Reopen with the model that `aim` selected. The first request must hold the
+/// conversation and nothing that only the previous model can read.
+async fn takes_over(f: &mut Fixture) -> Value {
+    let refusal = refused(f).await;
+    assert!(refusal.contains("allowModelChange"), "{refusal}");
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(f, true).await;
+    assert_eq!(ready(&p)["modelChanged"], true);
+    p.register().await;
+    let before = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    p.prompt("carry on").await;
+    let (socket, _, body) = f.request().await;
+    let text = body.to_string();
+    for part in [
+        "the goal",
+        "checked",
+        "saved seven",
+        "confirmed",
+        "carry on",
+    ] {
+        assert!(text.contains(part), "{part} is missing: {body}");
+    }
+    assert!(!text.contains("PRIVATE"), "{body}");
+    let api = f.config["api"].as_str().unwrap().to_owned();
+    route_model_reply(socket, &api, true).await;
+    // The new model replays its own data as before.
+    answer_call(&mut p, 0, "saved again").await;
+    let (socket, _, next) = f.request().await;
+    assert!(next.to_string().contains("saved again"));
+    if api == "google-generative-ai" {
+        assert!(next.to_string().contains("test-signature"));
+    }
+    route_model_reply(socket, &api, false).await;
+    settle(&mut p).await;
+    let after = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    let kept = before.as_array().unwrap();
+    assert_eq!(&after.as_array().unwrap()[..kept.len()], kept);
+    p.stop().await;
+
+    // The declaration is needed once. The boundary outlives the process.
+    f.config["allowModelChange"] = json!(false);
+    let mut p = Peer::spawn(f, true).await;
+    assert_eq!(ready(&p)["modelChanged"], false);
+    p.prompt("once more").await;
+    let (socket, _, later) = f.request().await;
+    assert!(!later.to_string().contains("PRIVATE"), "{later}");
+    route_model_reply(socket, &api, false).await;
+    settle(&mut p).await;
+    p.stop().await;
+    f.clean();
+    body
+}
+
+#[tokio::test]
+async fn another_model_of_the_same_vendor_continues_the_session() {
+    for (api, provider) in [
+        ("openai-responses", "openai"),
+        ("anthropic-messages", "anthropic"),
+        ("google-generative-ai", "google"),
+    ] {
+        let mut f = Fixture::new(api, provider).await;
+        private_turn(&mut f, api).await;
+        aim(&mut f, api, provider, "new");
+        takes_over(&mut f).await;
+    }
+}
+
+#[tokio::test]
+async fn another_vendor_of_the_same_protocol_continues_the_session() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    private_turn(&mut f, "openai-completions").await;
+    aim(&mut f, "openai-completions", "moonshot", "new");
+    let body = takes_over(&mut f).await;
+    let call = &body["messages"][2];
+    // Readable reasoning is no secret, and Kimi asks for it beside each call.
+    assert_eq!(call["reasoning_content"], "fixture thought");
+    let id = call["tool_calls"][0]["id"].as_str().unwrap();
+    assert!(id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(body["messages"][3]["tool_call_id"], id);
+}
+
+#[tokio::test]
+async fn another_protocol_continues_the_session() {
+    for (from, to, provider) in [
+        ("openai-responses", "anthropic-messages", "anthropic"),
+        ("anthropic-messages", "google-generative-ai", "google"),
+        ("google-generative-ai", "openai-completions", "deepseek"),
+        ("openai-completions", "openai-responses", "openai"),
+    ] {
+        let mut f = Fixture::new(from, "local").await;
+        private_turn(&mut f, from).await;
+        aim(&mut f, to, provider, "new");
+        let body = takes_over(&mut f).await;
+        match to {
+            "anthropic-messages" => {
+                let call = &body["messages"][1]["content"][1];
+                assert_eq!(call["type"], "tool_use", "{body}");
+                let result = &body["messages"][2]["content"][0];
+                assert_eq!(result["tool_use_id"], call["id"]);
+            }
+            "google-generative-ai" => {
+                assert_eq!(
+                    body["contents"][1]["parts"],
+                    json!([{"text":"checked"},{"functionCall":{"name":"apply","args":{"n":7}}}])
+                );
+                assert_eq!(
+                    body["contents"][2]["parts"][0]["functionResponse"]["response"]["result"],
+                    "saved seven"
+                );
+            }
+            "openai-responses" => {
+                let items = body["input"].as_array().unwrap();
+                let of = |kind: &str| items.iter().find(|i| i["type"] == kind).unwrap();
+                assert_eq!(
+                    of("function_call")["call_id"],
+                    of("function_call_output")["call_id"]
+                );
+            }
+            _ => assert_eq!(
+                body["messages"][2]["tool_calls"][0]["id"],
+                body["messages"][3]["tool_call_id"]
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_change_waits_for_pending_operations_and_the_unfinished_turn() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("edit").await;
+    chat(f.request().await.0, vec![tool()]).await;
+    let op = p.wait("external_tool_request").await;
+    p.child.kill().await.unwrap();
+
+    f.config["model"] = json!("new");
+    let reason = refused(&f).await;
+    assert!(reason.contains("operations are pending"), "{reason}");
+
+    f.config["model"] = json!("fixture");
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.ok(
+        json!({"type":"resolve_external_tool","operationId":op["operationId"],
+        "toolName":"apply","argumentsSha256":op["argumentsSha256"],"status":"completed",
+        "result":{"content":[{"type":"text","text":"saved once"}]}}),
+    )
+    .await;
+    p.stop().await;
+    f.config["model"] = json!("new");
+    let reason = refused(&f).await;
+    assert!(reason.contains("unfinished turn"), "{reason}");
+
+    // The refusals left the session with its model. A turn that failed there,
+    // as with an exhausted balance, is over and does not block the change.
+    f.config["model"] = json!("fixture");
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    reply(
+        f.request().await.0,
+        402,
+        r#"{"error":{"code":"insufficient_quota"}}"#,
+    )
+    .await;
+    assert_eq!(p.wait("agent_settled").await["failure"]["kind"], "quota");
+    p.stop().await;
+    f.config["model"] = json!("new");
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("go on").await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["model"], "new");
+    assert!(body.to_string().contains("saved once"));
+    finish(socket, "done").await;
+    settle(&mut p).await;
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn a_smaller_model_summarizes_the_history_in_parts_that_fit() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["contextWindow"] = json!(200_000);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("the goal").await;
+    chat(f.request().await.0, vec![tool()]).await;
+    // Alone larger than the whole window of the next model.
+    let huge = format!("HEAD {} TAIL", "数据 ".repeat(6000));
+    answer_call(&mut p, 0, &huge).await;
+    finish(f.request().await.0, "stored").await;
+    settle(&mut p).await;
+    for n in 0..4 {
+        p.prompt(&format!("question {n}")).await;
+        finish(
+            f.request().await.0,
+            &format!("answer {n} {}", "word ".repeat(1600)),
+        )
+        .await;
+        settle(&mut p).await;
+    }
+    p.stop().await;
+
+    f.config["model"] = json!("small");
+    f.config["contextWindow"] = json!(6000);
+    f.config["maxTokens"] = json!(1000);
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("newest question").await;
+    let mut parts = String::new();
+    let mut summaries = 0;
+    let last = loop {
+        let (socket, _, body) = f.request().await;
+        let text = body.to_string();
+        // Four ASCII bytes or two others to a token, as the runtime counts.
+        let (ascii, other) =
+            text.bytes().fold(
+                (0, 0),
+                |(a, o), b| if b.is_ascii() { (a + 1, o) } else { (a, o + 1) },
+            );
+        assert!(ascii / 4 + other / 2 < 5000, "{ascii} {other}");
+        if body.get("tools").is_some() {
+            finish(socket, "done").await;
+            break text;
+        }
+        summaries += 1;
+        assert!(summaries < 8);
+        parts += &text;
+        finish(socket, &format!("summary {summaries}")).await;
+    };
+    settle(&mut p).await;
+    assert!(summaries > 1);
+    for part in ["HEAD", "TAIL", "bytes omitted", "answer 0", "summary 1"] {
+        assert!(parts.contains(part), "{part}");
+    }
+    for part in [
+        "the goal",
+        "newest question",
+        &format!("summary {summaries}"),
+    ] {
+        assert!(last.contains(part), "{part}: {last}");
+    }
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn images_are_named_but_not_sent_to_a_model_without_them() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["inputModalities"] = json!(["text", "image"]);
+    let mut p = Peer::spawn(&f, false).await;
+    let image = json!({"type":"image","data":"AA==","mimeType":"image/png"});
+    p.register().await;
+    p.ok(json!({"type":"prompt","content":[{"type":"text","text":"look"},image]}))
+        .await;
+    chat(f.request().await.0, vec![tool()]).await;
+    let call = p.wait("external_tool_request").await;
+    p.ok(json!({"type":"external_tool_response","requestId":call["requestId"],"result":{"content":[image]}})).await;
+    finish(f.request().await.0, "seen").await;
+    settle(&mut p).await;
+    p.stop().await;
+
+    f.config["model"] = json!("text-only");
+    f.config["inputModalities"] = json!(["text"]);
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("go on").await;
+    let (socket, _, body) = f.request().await;
+    let text = body.to_string();
+    assert!(!text.contains("AA=="), "{body}");
+    assert_eq!(text.matches("image omitted").count(), 2, "{body}");
+    finish(socket, "done").await;
+    settle(&mut p).await;
+    p.stop().await;
+}
