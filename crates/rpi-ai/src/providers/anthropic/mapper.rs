@@ -853,6 +853,9 @@ async fn run_mapper_impl<F>(
                 }
             }
             Err(err) => {
+                if let Some(exchange) = &state.exchange {
+                    exchange.failed(&err);
+                }
                 let aborted = matches!(err, AiError::Abort { .. });
                 emit_terminal_error(prod, state, err.to_string(), aborted).await;
                 return;

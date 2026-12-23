@@ -54,6 +54,34 @@ Use exactly one outcome per reply, either `result`, `error`, or `cancelled: true
 
 The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1 through 86,400,000. Treat writes with an unknown outcome as unresolved even after a timeout.
 
+## Failure reason
+
+`agent_settled` has a `failure` object when `outcome` is `failed`. It is null for every other outcome. Choose the next step from this object. `error` is text for people.
+
+```json
+{"type":"agent_settled","outcome":"failed","error":"provider HTTP 429 (insufficient_quota)","failure":{"kind":"quota","httpStatus":429,"providerCode":"insufficient_quota","retryable":false}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | One of the values below. Treat an unknown value as `other` |
+| `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
+| `providerCode` | The provider's own machine-readable code, unchanged. Absent if there was none, or if it contained the credential |
+| `retryable` | The decision behind the runtime's own retry. True means that `maxRetries` was used up, or that part of the answer had already been streamed |
+
+| `kind` | Cause |
+| --- | --- |
+| `auth` | The provider rejected the key, or the key has no permission |
+| `quota` | The balance, plan or spend limit is used up |
+| `rate_limit` | Too many requests for now |
+| `model_not_found` | The model does not exist, or the account cannot use it |
+| `context_overflow` | The input does not fit. The runtime already tried one compaction where the history allowed it |
+| `connection` | No connection, or the response was cut off |
+| `timeout` | No complete response in time |
+| `other` | Everything else, including failures that no model request caused |
+
+The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. If a summary request fails, `failure` gives the reason of that request.
+
 ## Restart and write reconciliation
 
 Reopen the same session and register the current authorized tools. Check `ready.pendingOperations` or call `get_pending_operations`. Resolve in returned order. Bind each receipt to the original operation ID, tool name and argument digest. Do not infer success from a missing record.

@@ -330,11 +330,16 @@ impl Turn {
                 let threshold = config.compact_at.unwrap_or(allowed).min(allowed);
                 let tokens = size(&records) + extra;
                 if !compacted && tokens >= threshold {
-                    self.compact(false).await?;
+                    self.compact(false).await.inspect_err(|_| {
+                        if tokens > allowed {
+                            self.blame(Fault::Overflow.into());
+                        }
+                    })?;
                     compacted = true;
                     continue;
                 }
                 if tokens > allowed {
+                    self.blame(Fault::Overflow.into());
                     return Err("required context exceeds model input window".into());
                 }
                 ctx.messages =
@@ -385,14 +390,15 @@ impl Turn {
             let success = reply.is_some();
             let obs = exchange.finish(reply).await?;
             if !success || obs.error.is_some() {
-                if !published && !summary && obs.fault == Some(Fault::Overflow) && !overflow {
-                    self.compact(false).await?;
+                if !published && !summary && obs.failure.kind == Fault::Overflow && !overflow {
+                    self.compact(false)
+                        .await
+                        .inspect_err(|_| self.blame(obs.failure.clone()))?;
                     overflow = true;
                     compacted = true;
                     continue;
                 }
-                if !published && !overflow && obs.fault == Some(Fault::Retryable) && retry < maximum
-                {
+                if !published && !overflow && obs.failure.retryable && retry < maximum {
                     let delay = Duration::from_millis(500 * (1u64 << retry));
                     retry += 1;
                     write_line(&shared.writer,&json!({"type":"retry_scheduled","turnId":self.id,"attempt":retry,"delayMs":delay.as_millis()})).await;
@@ -402,15 +408,16 @@ impl Turn {
                     }
                     continue;
                 }
-                let msg = match obs.fault {
-                    Some(Fault::Overflow) if overflow => {
+                let msg = match obs.failure.kind {
+                    Fault::Overflow if overflow => {
                         "context too long after one compression retry".into()
                     }
-                    Some(Fault::Overflow) => "context too long".into(),
+                    Fault::Overflow => "context too long".into(),
                     _ => obs
                         .error
                         .unwrap_or_else(|| "provider request failed".into()),
                 };
+                self.blame(obs.failure);
                 return Err(msg.into());
             }
             if obs.paused {

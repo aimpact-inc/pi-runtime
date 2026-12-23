@@ -1649,6 +1649,9 @@ async fn run_stream(
                 return;
             }
             Err(e) => {
+                if let Some(exchange) = &opts.exchange {
+                    exchange.failed(&e);
+                }
                 emit_error(p, &mut out, e.to_string(), e.is_abort()).await;
                 return;
             }

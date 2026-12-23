@@ -5,6 +5,7 @@ use crate::external::{
 };
 use crate::{
     config::{Config, Target},
+    exchange::{Failure, Fault},
     external_tools::ExternalTools,
     framing::read_frame,
     journal::{id, Journal},
@@ -95,6 +96,7 @@ pub(crate) struct Turn {
     registry: Registry,
     metadata: Mutex<Value>,
     failure: Mutex<Option<String>>,
+    blamed: Mutex<Option<Failure>>,
     injecting: Mutex<Option<String>>,
     interrupted: AtomicBool,
 }
@@ -112,6 +114,7 @@ impl Turn {
             searched: AtomicBool::new(false),
             metadata: Mutex::new(Value::Null),
             failure: Mutex::new(None),
+            blamed: Mutex::new(None),
             injecting: Mutex::new(None),
             interrupted: AtomicBool::new(false),
         })
@@ -131,6 +134,13 @@ impl Turn {
             }
         }
         Ok(json!({"enabled":enabled,"executed":executed,"sourceCount":sources}))
+    }
+    /// Record why the turn is about to fail. The first cause wins: a failed
+    /// summary request is the reason, not the overflow that asked for it.
+    fn blame(&self, failure: Failure) {
+        if let Ok(mut blamed) = self.blamed.lock() {
+            blamed.get_or_insert(failure);
+        }
     }
     pub(crate) fn fail(&self, error: &str) {
         if let Ok(mut f) = self.failure.lock() {
@@ -375,6 +385,10 @@ impl Host {
             Ok(status) => (status, None),
             Err(error) => ("failed", Some(error.to_string())),
         };
+        let failure = error.is_some().then(|| {
+            let blamed = turn.blamed.lock().ok().and_then(|mut f| f.take());
+            blamed.unwrap_or_else(|| Fault::Terminal.into())
+        });
         let pending = db.pending()?;
         db.settle(&turn.id, !pending.is_empty() || result != "completed")?;
         while let Some((qid, _)) = db.next_queued("steer")? {
@@ -395,7 +409,7 @@ impl Host {
         write_line(
             &self.shared.writer,
             &json!({"type":"agent_settled","turnId":turn.id,"outcome":result,
-            "error":error,"queuePaused":db.paused()?,"pendingOperations":pending,"search":search}),
+            "error":error,"failure":failure,"queuePaused":db.paused()?,"pendingOperations":pending,"search":search}),
         )
         .await;
         if result == "completed" && !db.paused()? {

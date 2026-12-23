@@ -2122,6 +2122,52 @@ async fn non_http_and_http_errors_surface_sanitized_reason() {
     let settled = p.wait("agent_settled").await;
     assert_eq!(settled["outcome"], "failed");
     assert_eq!(settled["error"], "provider connection failed");
+    assert_eq!(
+        settled["failure"],
+        json!({"kind":"connection","retryable":true})
+    );
+    p.stop().await;
+}
+
+/// The host picks its next step from `failure`. `retryable` must be what the
+/// runtime itself did with the budget of one retry.
+#[tokio::test]
+async fn failed_turns_report_a_typed_reason() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["maxRetries"] = json!(1);
+    for (status, code, kind, retryable) in [
+        (401, "invalid_api_key", "auth", false),
+        (429, "rate_limit_exceeded", "rate_limit", true),
+        (429, "insufficient_quota", "quota", false),
+        (404, "model_not_found", "model_not_found", false),
+        (400, "context_length_exceeded", "context_overflow", false),
+    ] {
+        f.config["sessionId"] = json!(code);
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("hi").await;
+        // The message contradicts the code on purpose.
+        let body = json!({"error":{"code":code,"message":"http error 401: insufficient_quota"}});
+        for _ in 0..=u8::from(retryable) {
+            reply(f.request().await.0, status, &body.to_string()).await;
+        }
+        let settled = p.wait("agent_settled").await;
+        assert_eq!(settled["outcome"], "failed", "{settled}");
+        assert_eq!(
+            settled["failure"],
+            json!({"kind":kind,"httpStatus":status,"providerCode":code,"retryable":retryable})
+        );
+        let retries = p.seen.iter().filter(|e| e["type"] == "retry_scheduled");
+        assert_eq!(retries.count(), usize::from(retryable), "{code}");
+        p.stop().await;
+    }
+
+    f.config["sessionId"] = json!("quoted");
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("hi").await;
+    finish(f.request().await.0, "http error 401: invalid_api_key").await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+    assert_eq!(settled["failure"], Value::Null);
     p.stop().await;
 }
 
@@ -2150,6 +2196,10 @@ async fn cli_requires_mode_rpc_idle_timeout_proxy_and_search_compaction() {
     .unwrap();
     let stalled = p.wait("agent_settled").await;
     assert_eq!(stalled["outcome"], "failed");
+    assert_eq!(
+        stalled["failure"],
+        json!({"kind":"timeout","retryable":true})
+    );
     drop(sock);
     p.stop().await;
 
