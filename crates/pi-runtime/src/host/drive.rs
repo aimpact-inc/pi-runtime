@@ -127,7 +127,12 @@ impl Turn {
 
     // A finished call is durable while others of the same reply still run, so
     // a crash or an abort leaves only the unfinished ones to reconcile.
-    fn commit_result(&self, call: &str, result: &AgentToolResult, is_error: bool) -> Result<()> {
+    async fn commit_result(
+        &self,
+        call: &str,
+        result: &AgentToolResult,
+        is_error: bool,
+    ) -> Result<()> {
         if self.signal.is_cancelled() || self.interrupted.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -146,7 +151,9 @@ impl Turn {
             &meta,
             |_| false,
             None,
-        )
+        )?;
+        self.publish_committed_search(&meta).await;
+        Ok(())
     }
 
     async fn emit_event(&self, event: AgentEvent) -> Result<()> {
@@ -157,7 +164,7 @@ impl Turn {
                 result,
                 is_error,
                 ..
-            } => self.commit_result(tool_call_id, result, *is_error)?,
+            } => self.commit_result(tool_call_id, result, *is_error).await?,
             _ => {}
         }
         let keep_thinking = self.shared.target.config.stream_reasoning;
