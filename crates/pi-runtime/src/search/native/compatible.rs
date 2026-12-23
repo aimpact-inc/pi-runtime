@@ -4,9 +4,12 @@ use serde_json::Value;
 
 impl Collector {
     pub(super) fn compatible(&mut self, frame: &Value) {
+        let Some(vendor) = self.route.protocol_provider else {
+            return;
+        };
         let delta = &frame["choices"][0]["delta"];
         let id = self.attempt.clone();
-        let items = match self.vendor {
+        let items = match vendor {
             Vendor::Zai => frame["web_search"].as_array(),
             Vendor::Tokenhub | Vendor::Qianfan => delta["search_results"].as_array(),
             Vendor::Openrouter => {
@@ -22,7 +25,7 @@ impl Collector {
         // A usage counter can establish execution even when the streaming
         // endpoint offers no source list. Never extract URLs from answer text.
         let usage = &frame["usage"];
-        let n = match self.vendor {
+        let n = match vendor {
             Vendor::Qwen => usage.pointer("/x_tools/search/count"),
             Vendor::Qianfan => usage.pointer("/prompt_tokens_details/web_search"),
             Vendor::Tokenhub => usage.pointer("/tool_usage/web_search_call"),

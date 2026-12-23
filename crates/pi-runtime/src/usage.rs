@@ -2,7 +2,8 @@
 //! RPC usage counts preserve absence, including failed requests. Totals are
 //! vendor totals. Cached and reasoning tokens may already be included in them.
 use crate::{
-    journal::{id, Journal},
+    journal::{id, Journal, Operation},
+    search::{Activity, Route, SearchConfig, Vendor},
     Result,
 };
 use rpi_ai::Api;
@@ -20,12 +21,16 @@ pub(crate) struct Counts {
     pub reasoning: Option<u64>,
     pub total_tokens: Option<u64>,
     pub searches: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_attempts: Option<u64>,
     pub page_reads: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Activity>,
 }
 
 impl Counts {
     // Streamed usage may be partial, cumulative, or repeated verbatim.
-    pub(crate) fn observe(&mut self, api: &Api, v: &Value) {
+    pub(crate) fn observe(&mut self, api: &Api, v: &Value, vendor: Option<Vendor>) {
         let count = |field: &str| v.pointer(field).and_then(Value::as_u64);
         if *api == Api::GoogleGenerativeAi {
             self.input = count("/promptTokenCount").or(self.input);
@@ -70,14 +75,22 @@ impl Counts {
             "/output_tokens_details/reasoning_tokens"
         })
         .or(self.reasoning);
-        self.searches = count("/server_tool_use/web_search_requests")
-            .or_else(|| count("/server_tool_use/tool_search"))
-            .or_else(|| count("/x_tools/search/count"))
-            .or_else(|| count("/tool_usage/web_search"))
-            .or_else(|| count("/tool_usage/web_search_call"))
-            .or_else(|| count("/prompt_tokens_details/web_search"))
-            .or_else(|| count("/tool_calls_details/search_web/invocation"))
-            .or(self.searches);
+        // DeepSeek Messages includes rejected and empty attempts in
+        // web_search_requests. Only tool_search reports non-empty successes.
+        if vendor == Some(Vendor::Deepseek) && *api == Api::AnthropicMessages {
+            self.search_attempts =
+                count("/server_tool_use/web_search_requests").or(self.search_attempts);
+            self.searches = count("/server_tool_use/tool_search").or(self.searches);
+        } else {
+            self.searches = count("/server_tool_use/web_search_requests")
+                .or_else(|| count("/server_tool_use/tool_search"))
+                .or_else(|| count("/x_tools/search/count"))
+                .or_else(|| count("/tool_usage/web_search"))
+                .or_else(|| count("/tool_usage/web_search_call"))
+                .or_else(|| count("/prompt_tokens_details/web_search"))
+                .or_else(|| count("/tool_calls_details/search_web/invocation"))
+                .or(self.searches);
+        }
         self.page_reads = count("/server_tool_use/tool_fetch")
             .or_else(|| count("/server_tool_use/web_fetch_requests"))
             .or(self.page_reads);
@@ -101,6 +114,17 @@ impl Total {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchUsage {
+    attempt_id: String,
+    search: Activity,
+    searches: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_attempts: Option<u64>,
+    page_reads: Option<u64>,
+}
+
 #[derive(Default, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Totals {
@@ -113,10 +137,25 @@ pub(crate) struct Totals {
     pub total_tokens: Total,
     pub searches: Total,
     pub page_reads: Total,
+    pub search_dispatches: u64,
+    pub gateway_search_requests: Total,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub search_activity: Vec<SearchUsage>,
+    #[serde(skip)]
+    pub budget_used: u64,
+    #[serde(skip)]
+    pub execution_reported: bool,
 }
 
 impl Totals {
-    fn add(&mut self, kind: &str, u: Counts) {
+    pub(crate) fn rejected_host_search(&self) -> Option<&str> {
+        self.search_activity
+            .iter()
+            .find(|entry| entry.search.exceeds_host_grant())
+            .map(|entry| entry.attempt_id.as_str())
+    }
+
+    fn add(&mut self, attempt: &str, kind: &str, u: Counts) {
         self.requests += 1;
         if !matches!(kind, "web_search" | "web_read") {
             self.input.add(u.input);
@@ -126,10 +165,49 @@ impl Totals {
             self.reasoning.add(u.reasoning);
             self.total_tokens.add(u.total_tokens);
         }
-        if matches!(kind, "web_search" | "native_search") {
+        if kind == "web_search" {
+            self.search_dispatches += 1;
+        }
+        // Keep a rejected host's count for budgeting without treating an
+        // unidentified executor as proof that a search happened.
+        self.execution_reported |= u.searches.is_some_and(|n| n > 0)
+            && (kind != "web_search" || u.search.as_ref().is_some_and(|s| s.executor.is_some()));
+        let observed = u
+            .search
+            .as_ref()
+            .and_then(|a| a.observed_calls)
+            .unwrap_or(0);
+        if let Some(activity) = u.search {
+            if activity.route.gateway.is_some()
+                && (activity.observed_calls != Some(0)
+                    || activity.reported_searches.is_some_and(|n| n > 0))
+            {
+                let n = activity.upstream_requests.len();
+                self.gateway_search_requests
+                    .add((n > 0).then_some(n as u64));
+            }
+            self.search_activity.push(SearchUsage {
+                attempt_id: attempt.to_owned(),
+                search: activity,
+                searches: u.searches,
+                search_attempts: u.search_attempts,
+                page_reads: u.page_reads,
+            });
+        }
+        if matches!(kind, "web_search" | "native_search" | "gateway_search")
+            || observed > 0
+            || u.searches.is_some_and(|n| n > 0)
+        {
+            self.budget_used = self.budget_used.saturating_add(
+                u.searches
+                    .unwrap_or(0)
+                    .max(u.search_attempts.unwrap_or(0))
+                    .max(observed)
+                    .max(u64::from(kind == "web_search")),
+            );
             self.searches.add(u.searches);
         }
-        if matches!(kind, "web_read" | "native_search") {
+        if matches!(kind, "web_read" | "native_search" | "gateway_search") {
             self.page_reads.add(u.page_reads);
         }
     }
@@ -137,15 +215,30 @@ impl Totals {
 
 fn totals(db: &rusqlite::Connection, turn: &str) -> Result<Totals> {
     let mut totals = Totals::default();
-    let mut stmt = db.prepare("SELECT kind,usage FROM requests WHERE turn=?")?;
+    let mut stmt = db.prepare(
+        "SELECT r.kind,r.usage,r.id,CASE WHEN r.usage IS NULL THEN g.route END
+        FROM requests r LEFT JOIN search_grants g ON g.turn=r.turn WHERE r.turn=? ORDER BY r.rowid",
+    )?;
     let mut rows = stmt.query([turn])?;
     while let Some(row) = rows.next()? {
-        let usage = row
+        let kind: String = row.get(0)?;
+        let mut usage: Counts = row
             .get::<_, Option<String>>(1)?
             .map(|s| serde_json::from_str(&s))
             .transpose()?
             .unwrap_or_default();
-        totals.add(&row.get::<_, String>(0)?, usage);
+        if matches!(
+            kind.as_str(),
+            "web_search" | "web_read" | "native_search" | "gateway_search"
+        ) {
+            if let Some(raw) = row.get::<_, Option<String>>(3)? {
+                let route: Route = serde_json::from_str(&raw)?;
+                let mut pending = route.activity(0, None);
+                pending.observed_calls = None;
+                usage.search = Some(pending);
+            }
+        }
+        totals.add(&row.get::<_, String>(2)?, &kind, usage);
     }
     Ok(totals)
 }
@@ -153,6 +246,27 @@ fn totals(db: &rusqlite::Connection, turn: &str) -> Result<Totals> {
 impl Journal {
     pub(crate) fn usage(&self, turn: &str) -> Result<Totals> {
         self.transaction(|tx| totals(tx, turn))
+    }
+
+    // A paid read is reserved with its durable operation. An interrupted
+    // dispatch cannot get a fresh allowance by starting the process again.
+    pub(crate) fn start_search(
+        &self,
+        turn: &str,
+        op: &Operation,
+        policy: &SearchConfig,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            if policy.remaining(&totals(tx, turn)?)? == Some(0) {
+                return Err("search limit reached".into());
+            }
+            Self::mark_dispatched(tx, op)?;
+            tx.execute(
+                "INSERT INTO requests (id,turn,kind) VALUES (?,?,?)",
+                params![op.operation_id, turn, op.tool_name],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn start_request(
@@ -205,10 +319,11 @@ mod tests {
         counts.observe(
             &Api::OpenaiCompletions,
             &json!({"prompt_tokens":7,"prompt_tokens_details":{"cached_tokens":0}}),
+            None,
         );
         let end = json!({"completion_tokens":10,"completion_tokens_details":{"reasoning_tokens":4},"total_tokens":17});
         for _ in 0..2 {
-            counts.observe(&Api::OpenaiCompletions, &end);
+            counts.observe(&Api::OpenaiCompletions, &end, None);
         }
         assert_eq!(counts.cache_read, Some(0));
         assert_eq!(counts.cache_write, None);
