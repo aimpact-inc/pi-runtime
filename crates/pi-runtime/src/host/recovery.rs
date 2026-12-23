@@ -29,15 +29,13 @@ impl ExternalToolBackend for Turn {
         if cancel.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
         }
+        let _slot = self.slots.acquire().await.map_err(|_| AgentError::Abort)?;
         let reserved = self.shared.journal.pending().and_then(|pending| {
             let op = pending
                 .into_iter()
-                .next()
+                .find(|op| op.tool_call_id == call_id)
                 .ok_or("missing tool reservation")?;
-            if op.tool_call_id != call_id
-                || op.tool_name != name
-                || op.arguments_sha256 != digest(&args)
-            {
+            if op.tool_name != name || op.arguments_sha256 != digest(&args) {
                 return Err("tool does not match the pending operation".into());
             }
             self.shared.journal.reserve_dispatch(&op)?;
@@ -91,29 +89,36 @@ fn tool_result(
         Err(AgentError::StructuredTool(value)) => (*value, true),
         Err(err) => (AgentToolResult::error_text(err.to_string()), true),
     };
-    let details = Some(output.details.clone());
-    AgentMessage::ToolResult(Box::new(ToolResultMessage {
+    AgentMessage::ToolResult(Box::new(result_message(op, output, is_error)))
+}
+
+pub(super) fn result_message(
+    op: &Operation,
+    output: AgentToolResult,
+    is_error: bool,
+) -> ToolResultMessage {
+    ToolResultMessage {
         role: ToolResultRole,
         tool_call_id: op.tool_call_id.clone(),
         tool_name: op.tool_name.clone(),
         timestamp: crate::now_ms(),
+        details: Some(output.details.clone()),
         content: output.into_content(),
         is_error,
-        details,
         usage: None,
         added_tool_names: vec![],
-    }))
+    }
 }
 
 pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Result<Value> {
+    let id = text_field(msg, "operationId")?;
     let op = shared
         .journal
         .pending()?
         .into_iter()
-        .next()
-        .ok_or("no pending operation")?;
-    if op.operation_id != text_field(msg, "operationId")?
-        || op.tool_name != text_field(msg, "toolName")?
+        .find(|op| op.operation_id == id)
+        .ok_or("no matching pending operation")?;
+    if op.tool_name != text_field(msg, "toolName")?
         || op.arguments_sha256 != text_field(msg, "argumentsSha256")?
     {
         return Err("operation identity mismatch".into());

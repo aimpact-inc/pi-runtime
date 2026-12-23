@@ -194,7 +194,7 @@ impl Journal {
     pub(crate) fn reserve_dispatch(&self, op: &Operation) -> Result<()> {
         self.transaction(|tx| {
             let changed = tx.execute(
-                "UPDATE operations SET dispatched=1 WHERE operation_id=? AND tool=? AND digest=? AND dispatched=0 AND ordinal=(SELECT min(ordinal) FROM operations)",
+                "UPDATE operations SET dispatched=1 WHERE operation_id=? AND tool=? AND digest=? AND dispatched=0",
                 params![op.operation_id, op.tool_name, op.arguments_sha256],
             )?;
             if changed != 1 {return Err("operation is not authorized for dispatch".into());}
@@ -205,10 +205,12 @@ impl Journal {
     pub(crate) fn authorize_replay(&self, op: &Operation) -> Result<()> {
         self.transaction(|tx| {
             let changed = tx.execute(
-                "UPDATE operations SET dispatched=0 WHERE operation_id=? AND tool=? AND digest=? AND ordinal=(SELECT min(ordinal) FROM operations)",
+                "UPDATE operations SET dispatched=0 WHERE operation_id=? AND tool=? AND digest=?",
                 params![op.operation_id, op.tool_name, op.arguments_sha256],
             )?;
-            if changed != 1 {return Err("no matching pending operation".into());}
+            if changed != 1 {
+                return Err("no matching pending operation".into());
+            }
             Ok(())
         })
     }
@@ -226,29 +228,35 @@ impl Journal {
                     return Err("queued input already consumed".into());
                 }
             }
+            // An operation's ordinal is the place its result takes in the history.
+            // Results are committed as they arrive and still read in model order.
+            let mut seq: Option<i64> = None;
+            let mut calls = vec![];
             match message {
                 AgentMessage::Assistant(a) if !matches!(a.stop_reason, StopReason::Aborted|StopReason::Error|StopReason::Length) => {
                     if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
                         return Err("unresolved tool operation".into());
                     }
-                    for block in &a.content {
-                        if let Content::ToolCall(call) = block {
-                            tx.execute("INSERT INTO operations(operation_id, tool_call, tool, args, digest, safe) VALUES (?,?,?,?,?,?)",
-                                params![id(),call.id,call.name,serde_json::to_string(&call.arguments)?,digest(&call.arguments),safe(&call.name)])?;
-                        }
-                    }
+                    calls.extend(a.content.iter().filter_map(|block| match block {
+                        Content::ToolCall(call) => Some(call),
+                        _ => None,
+                    }));
                 }
                 AgentMessage::ToolResult(r) => {
-                    let changed = tx.execute("DELETE FROM operations WHERE tool_call=? AND tool=? AND ordinal=(SELECT min(ordinal) FROM operations)",
-                        params![r.tool_call_id,r.tool_name])?;
-                    if changed != 1 {
-                        return Err("unexpected or out-of-order tool result".into());
+                    seq = tx.query_row("DELETE FROM operations WHERE tool_call=? AND tool=? RETURNING ordinal",
+                        params![r.tool_call_id,r.tool_name], |row| row.get(0)).optional()?;
+                    if seq.is_none() {
+                        return Err("unexpected tool result".into());
                     }
                 }
                 _ => {}
             }
-            tx.execute("INSERT INTO messages(body,metadata) VALUES (?,?)",
-                params![serde_json::to_string(message)?,serde_json::to_string(metadata)?])?;
+            tx.execute("INSERT INTO messages(seq,body,metadata) VALUES (?,?,?)",
+                params![seq,serde_json::to_string(message)?,serde_json::to_string(metadata)?])?;
+            for (ordinal, call) in (tx.last_insert_rowid() + 1..).zip(calls) {
+                tx.execute("INSERT INTO operations(ordinal, operation_id, tool_call, tool, args, digest, safe) VALUES (?,?,?,?,?,?,?)",
+                    params![ordinal,id(),call.id,call.name,serde_json::to_string(&call.arguments)?,digest(&call.arguments),safe(&call.name)])?;
+            }
             Ok(())
         })
     }
