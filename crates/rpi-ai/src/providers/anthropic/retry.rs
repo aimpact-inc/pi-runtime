@@ -57,6 +57,13 @@ impl From<&AiError> for ProviderRequestError {
                 retry_after_ms: None,
                 x_should_retry: None,
             },
+            AiError::Timeout { message } => ProviderRequestError {
+                status: None,
+                message: message.clone(),
+                retry_after: None,
+                retry_after_ms: None,
+                x_should_retry: None,
+            },
             other => ProviderRequestError {
                 status: None,
                 message: other.to_string(),

@@ -6,10 +6,13 @@ use crate::external::{
 use crate::{
     client_requests::MAX_PENDING,
     config::{Config, Target},
+    exchange::{Failure, Fault},
     external_tools::ExternalTools,
     framing::read_frame,
     journal::{id, Journal},
-    protocol::{response, MAX_CLIENT_PROMPT_BYTES, MAX_FRAME_BYTES},
+    protocol::{
+        build_identity, response, MAX_CLIENT_PROMPT_BYTES, MAX_FRAME_BYTES, RPC_CONTRACT_VERSION,
+    },
     search::SearchConfig,
     writer::{start_rpc_writer_with_secret, write_line, RpcWriter},
     Result, RpcMessageUpdates,
@@ -52,14 +55,18 @@ impl Registry {
             .iter()
             .cloned()
         {
+            let name = raw["name"].clone();
+            let named = |e: crate::Error| format!("external tool {name}: {e}");
             let replay = raw
                 .as_object_mut()
                 .ok_or("invalid tool definition")?
                 .remove("replaySafe")
                 .map(serde_json::from_value::<bool>)
-                .transpose()?
+                .transpose()
+                .map_err(|e| named(e.into()))?
                 .unwrap_or(false);
-            let definition: ExternalToolDefinition = serde_json::from_value(raw)?;
+            let definition: ExternalToolDefinition =
+                serde_json::from_value(raw).map_err(|e| named(e.into()))?;
             if replay {
                 safe.insert(definition.name.clone());
             }
@@ -100,6 +107,7 @@ pub(crate) struct Turn {
     registry: Registry,
     metadata: Mutex<Value>,
     failure: Mutex<Option<String>>,
+    blamed: Mutex<Option<Failure>>,
     injecting: Mutex<Option<String>>,
     interrupted: AtomicBool,
     // A reply with more calls than the host can be asked at once waits here.
@@ -120,6 +128,7 @@ impl Turn {
             search_in_flight: AtomicBool::new(false),
             metadata: Mutex::new(Value::Null),
             failure: Mutex::new(None),
+            blamed: Mutex::new(None),
             injecting: Mutex::new(None),
             interrupted: AtomicBool::new(false),
             slots: Semaphore::new(MAX_PENDING),
@@ -141,7 +150,15 @@ impl Turn {
         }
         Ok(json!({"enabled":enabled,"executed":executed,"sourceCount":sources}))
     }
+    /// Concurrent tool failures share one terminal reason. A failed overflow
+    /// recovery restores its original provider error in compact_for_request.
+    fn blame(&self, failure: Failure) {
+        if let Ok(mut blamed) = self.blamed.lock() {
+            blamed.get_or_insert(failure);
+        }
+    }
     pub(crate) fn fail(&self, error: &str) {
+        self.blame(Fault::Terminal.into());
         if let Ok(mut f) = self.failure.lock() {
             f.get_or_insert_with(|| error.to_owned());
         }
@@ -416,6 +433,10 @@ impl Host {
             Ok(status) => (status, None),
             Err(error) => ("failed", Some(error.to_string())),
         };
+        let failure = error.is_some().then(|| {
+            let blamed = turn.blamed.lock().ok().and_then(|mut f| f.take());
+            blamed.unwrap_or_else(|| Fault::Terminal.into())
+        });
         db.settle(&turn.id, !pending.is_empty() || result != "completed")?;
         while let Some((qid, _)) = db.next_queued("steer")? {
             db.cancel_queued(&qid)?;
@@ -439,7 +460,7 @@ impl Host {
         write_line(
             &self.shared.writer,
             &json!({"type":"agent_settled","turnId":turn.id,"outcome":result,
-            "error":error,"queuePaused":db.paused()?,"pendingOperations":pending,"search":search}),
+            "error":error,"failure":failure,"queuePaused":db.paused()?,"pendingOperations":pending,"search":search}),
         )
         .await;
         if result == "completed" && !db.paused()? {
@@ -535,6 +556,8 @@ async fn serve(args: &[String]) -> Result<()> {
         "protocol": "rpi",
         "profile": "host",
         "version": 1,
+        "contractVersion": RPC_CONTRACT_VERSION,
+        "build": build_identity(),
         "sessionId": shared.target.config.session_id,
         "route":{"access":shared.target.config.access(),"provider":shared.target.config.provider,"plan":shared.target.config.plan,"api":shared.target.config.api,
             "model":shared.target.config.model,"contextWindow":shared.target.config.context_window,"maxTokens":shared.target.config.max_tokens},

@@ -291,6 +291,35 @@ async fn local_anonymous_retry_streaming_and_explicit_context() {
 }
 
 #[tokio::test]
+async fn ready_identifies_the_build_and_the_contract() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    let ready = p.seen.iter().find(|v| v["type"] == "ready").unwrap();
+    assert_eq!(ready["contractVersion"], 1);
+    let build = &ready["build"];
+    assert_eq!(build["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(build["target"], env!("PI_RUNTIME_TARGET"));
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
+    };
+    // The same question as in build.rs: is this repository ours?
+    if git(&["rev-parse", "--show-prefix"]).as_deref() == Some("crates/pi-runtime/") {
+        assert_eq!(build["commit"], json!(git(&["rev-parse", "HEAD"])));
+        let status = git(&["status", "--porcelain=v1", "--untracked-files=normal"]).unwrap();
+        assert_eq!(build["dirty"], !status.is_empty(), "{build}");
+    } else {
+        assert!(
+            build["commit"].is_null() && build["dirty"].is_null(),
+            "{build}"
+        );
+    }
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn interrupted_write_requires_matching_receipt_and_never_reuses_vendor_id() {
     let mut f = Fixture::new("openai-completions", "zai").await;
     f.config["thinkingFormat"] = json!("zai");
@@ -882,6 +911,75 @@ async fn declared_not_executed_reissues_only_after_authorization_with_the_same_i
 }
 
 #[tokio::test]
+async fn tools_follow_their_declared_dialect_and_a_refused_batch_names_the_tool() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    let dialect = "https://json-schema.org/draft/2020-12/schema";
+    let plain = json!({"name":"plain","description":"d","inputSchema":{"type":"object"}});
+    let row = json!({"name":"row","description":"d","inputSchema":{"$schema":dialect,"type":"object",
+        "properties":{"row":{"type":"array","prefixItems":[{"type":"integer"}],"items":false}}}});
+    let mut cyclic = row.clone();
+    cyclic["inputSchema"]["properties"]["row"] = json!({"$ref":"#"});
+    let mut unknown_field = row.clone();
+    unknown_field["annotations"] = json!({});
+    for refused in [cyclic, unknown_field] {
+        let reply = p
+            .command(json!({"type":"configure_external_tools","tools":[plain,refused]}))
+            .await;
+        assert_eq!(reply["success"], false);
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains("external tool \"row\""), "{error}");
+    }
+    let tools = p
+        .ok(json!({"type":"configure_external_tools","tools":[plain,row]}))
+        .await;
+    assert_eq!(tools["tools"], json!(["plain", "row"]));
+
+    p.prompt("go").await;
+    for (index, (name, arguments, accepted)) in [
+        ("row", r#"{"row":["one"]}"#, false),
+        ("row", r#"{"row":["5"]}"#, false),
+        ("row", r#"{"row":[1]}"#, true),
+        ("plain", "{}", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (socket, _, _) = f.request().await;
+        let call = json!({"role":"assistant","tool_calls":[{"index":0,"type":"function",
+            "id":format!("call-{index}"),"function":{"name":name,"arguments":arguments}}]});
+        chat(socket, vec![chunk(call, json!("tool_calls"))]).await;
+        if accepted {
+            let request = p.wait("external_tool_request").await;
+            assert_eq!(request["toolName"], name);
+            assert_eq!(request["arguments"].to_string(), arguments);
+            p.ok(
+                json!({"type":"external_tool_response","requestId":request["requestId"],
+                "result":{"content":[{"type":"text","text":"done"}]}}),
+            )
+            .await;
+        }
+    }
+    let (socket, _, _) = f.request().await;
+    finish(socket, "settled").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|event| event["type"] == "external_tool_request")
+            .count(),
+        2
+    );
+    assert!(
+        p.ok(json!({"type":"get_pending_operations"})).await["operations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn timed_out_write_pauses_until_confirmed_and_rejects_late_reply() {
     let f = Fixture::new("openai-completions", "local").await;
     let mut p = Peer::spawn(&f, false).await;
@@ -1014,6 +1112,10 @@ async fn provider_quota_is_terminal_even_when_429_and_no_auth_is_inherited() {
     assert_eq!(end["outcome"], "failed");
     assert!(!p.seen.iter().any(|e| e["type"] == "retry_scheduled"));
     assert!(!end.to_string().contains("not forwarded"));
+    assert_eq!(
+        end["failure"],
+        json!({"kind":"quota","httpStatus":429,"providerCode":"1113","retryable":false})
+    );
     p.stop().await;
 }
 
@@ -2140,6 +2242,208 @@ async fn non_http_and_http_errors_surface_sanitized_reason() {
     let settled = p.wait("agent_settled").await;
     assert_eq!(settled["outcome"], "failed");
     assert_eq!(settled["error"], "provider connection failed");
+    assert_eq!(
+        settled["failure"],
+        json!({"kind":"connection","retryable":true})
+    );
+    p.stop().await;
+}
+
+/// The host picks its next step from `failure`. `retryable` must be what the
+/// runtime itself did with the budget of one retry.
+#[tokio::test]
+async fn failed_turns_report_a_typed_reason() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["maxRetries"] = json!(1);
+    for (status, code, kind, retryable) in [
+        (401, "invalid_api_key", "auth", false),
+        (429, "rate_limit_exceeded", "rate_limit", true),
+        (429, "insufficient_quota", "quota", false),
+        (404, "model_not_found", "model_not_found", false),
+        (400, "context_length_exceeded", "context_overflow", false),
+    ] {
+        f.config["sessionId"] = json!(code);
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("hi").await;
+        // The message contradicts the code on purpose.
+        let body = json!({"error":{"code":code,"message":"http error 401: insufficient_quota"}});
+        for _ in 0..=u8::from(retryable) {
+            reply(f.request().await.0, status, &body.to_string()).await;
+        }
+        let settled = p.wait("agent_settled").await;
+        assert_eq!(settled["outcome"], "failed", "{settled}");
+        assert_eq!(
+            settled["failure"],
+            json!({"kind":kind,"httpStatus":status,"providerCode":code,"retryable":retryable})
+        );
+        let retries = p.seen.iter().filter(|e| e["type"] == "retry_scheduled");
+        assert_eq!(retries.count(), usize::from(retryable), "{code}");
+        p.stop().await;
+    }
+
+    f.config["sessionId"] = json!("quoted");
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("hi").await;
+    finish(f.request().await.0, "http error 401: invalid_api_key").await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+    assert_eq!(settled["failure"], Value::Null);
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn responses_failure_frames_drive_the_same_recovery_as_http_errors() {
+    let mut f = Fixture::new("openai-responses", "openai").await;
+    f.config["maxRetries"] = json!(0);
+    for (id, frames, failure) in [
+        (
+            "nested",
+            vec![json!({"type":"response.done","response":{"status":"failed",
+            "error":{"code":"context_length_exceeded"}}})],
+            json!({"kind":"context_overflow","providerCode":"context_length_exceeded","retryable":false}),
+        ),
+        (
+            "status",
+            vec![
+                json!({"type":"response.code_interpreter_call_code.done","code":"rate_limit"}),
+                json!({"type":"response.failed","response":{"status":"failed"}}),
+            ],
+            json!({"kind":"other","retryable":false}),
+        ),
+        (
+            "eof",
+            vec![json!({"type":"response.created","response":{"status":"in_progress"}})],
+            json!({"kind":"connection","retryable":true}),
+        ),
+    ] {
+        f.config["sessionId"] = json!(id);
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("go").await;
+        events(f.request().await.0, frames).await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["failure"], failure, "{id}: {end}");
+        if id == "nested" {
+            assert!(p
+                .seen
+                .iter()
+                .any(|e| e["type"] == "compaction_end" && e["success"] == false));
+        }
+        p.stop().await;
+    }
+
+    f.config["sessionId"] = json!("rate");
+    f.config["maxRetries"] = json!(1);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("go").await;
+    events(
+        f.request().await.0,
+        vec![json!({"type":"response.failed",
+        "response":{"status":"failed","error":null},"error":{"code":"rate_limit_exceeded"}})],
+    )
+    .await;
+    assert_eq!(p.wait("retry_scheduled").await["attempt"], 1);
+    events(
+        f.request().await.0,
+        vec![json!({"type":"error","code":"rate_limit","message":"busy"})],
+    )
+    .await;
+    assert_eq!(
+        p.wait("agent_settled").await["failure"],
+        json!({"kind":"rate_limit","providerCode":"rate_limit","retryable":true})
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn first_message_overflow_keeps_the_original_failure_without_a_summary_request() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["maxRetries"] = json!(0);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("first input").await;
+    reply(
+        f.request().await.0,
+        400,
+        r#"{"error":{"code":"context_length_exceeded"}}"#,
+    )
+    .await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(
+        end["failure"],
+        json!({"kind":"context_overflow","httpStatus":400,
+        "providerCode":"context_length_exceeded","retryable":false})
+    );
+    assert!(end["error"].as_str().unwrap().contains("context too long"));
+    assert!(end["error"]
+        .as_str()
+        .unwrap()
+        .contains("no complete history segment"));
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|e| e["type"] == "request_usage")
+            .count(),
+        1
+    );
+    assert!(!p.seen.iter().any(|e| e["type"] == "retry_scheduled"));
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn failed_overflow_recovery_keeps_the_primary_reason_and_committed_history() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["maxRetries"] = json!(1);
+    let mut p = Peer::spawn(&f, false).await;
+    let large = "detailed-history ".repeat(180);
+    let overflow = r#"{"error":{"code":"context_length_exceeded"}}"#;
+    let limited = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+    p.prompt("goal").await;
+    finish(f.request().await.0, &large).await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+
+    p.prompt("second").await;
+    reply(f.request().await.0, 400, overflow).await;
+    reply(f.request().await.0, 429, limited).await;
+    finish(f.request().await.0, "short summary").await;
+    finish(f.request().await.0, &large).await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+    assert_eq!(settled.get("failure"), Some(&Value::Null));
+
+    let previous = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    p.prompt("third").await;
+    reply(f.request().await.0, 400, overflow).await;
+    for _ in 0..2 {
+        reply(f.request().await.0, 429, limited).await;
+    }
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "failed", "{settled}");
+    assert_eq!(
+        settled["failure"],
+        json!({"kind":"context_overflow","httpStatus":400,
+        "providerCode":"context_length_exceeded","retryable":false})
+    );
+    let error = settled["error"].as_str().unwrap();
+    assert!(
+        error.contains("context too long") && error.contains("429"),
+        "{error}"
+    );
+    let history = p.ok(json!({"type":"get_messages"})).await;
+    let before = previous.as_array().unwrap();
+    assert_eq!(
+        &history["messages"].as_array().unwrap()[..before.len()],
+        before
+    );
+    // Manual compaction has no overflow to preserve.
+    p.ok(json!({"type":"compact"})).await;
+    for _ in 0..2 {
+        reply(f.request().await.0, 429, limited).await;
+    }
+    let manual = p.wait("agent_settled").await;
+    assert_eq!(manual["outcome"], "failed");
+    assert_eq!(
+        manual["failure"],
+        json!({"kind":"rate_limit","httpStatus":429,"providerCode":"rate_limit_exceeded","retryable":true})
+    );
     p.stop().await;
 }
 
@@ -2168,6 +2472,10 @@ async fn cli_requires_mode_rpc_idle_timeout_proxy_and_search_compaction() {
     .unwrap();
     let stalled = p.wait("agent_settled").await;
     assert_eq!(stalled["outcome"], "failed");
+    assert_eq!(
+        stalled["failure"],
+        json!({"kind":"timeout","retryable":true})
+    );
     drop(sock);
     p.stop().await;
 
@@ -3040,6 +3348,9 @@ async fn rejected_coding_plan_handshake_does_not_report_a_search() {
     assert!(body["messages"].is_array());
     finish(socket, "unavailable").await;
     let end = p.wait("agent_settled").await;
+    // The model was told and went on, so the turn has no failure.
+    assert_eq!(end["outcome"], "completed");
+    assert_eq!(end.get("failure"), Some(&Value::Null));
     assert_eq!(end["search"]["executed"], false);
     let usage = p
         .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
@@ -3358,6 +3669,45 @@ async fn a_crash_among_parallel_calls_leaves_only_the_unfinished_to_reconcile() 
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     let asked = |e: &&Value| e["type"] == "external_tool_request";
     assert_eq!(p.seen.iter().filter(asked).count(), 1);
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_writes_among_parallel_calls_give_one_failure() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.ok(json!({"type":"configure_external_tools","tools":[
+        {"name":"look","description":"host read","inputSchema":{"type":"object"},
+            "parallel":true,"replaySafe":true},
+        {"name":"send","description":"host write","inputSchema":{"type":"object"},
+            "parallel":true,"timeoutMs":80}]}))
+        .await;
+    p.prompt("read and send").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![calls(&["send", "look", "send"])]).await;
+    // The first write to run out of time ends the others, asked or not.
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed", "{end}");
+    assert_eq!(end["failure"], json!({"kind":"other","retryable":false}));
+    let pending = end["pendingOperations"].as_array().unwrap();
+    assert_eq!(pending.len(), 3);
+    for call_id in ["call-0", "call-2"] {
+        assert!(pending
+            .iter()
+            .any(|op| op["toolCallId"] == call_id && op["toolName"] == "send"));
+    }
+    for asked in p
+        .seen
+        .iter()
+        .filter(|ev| ev["type"] == "external_tool_request")
+    {
+        assert!(pending
+            .iter()
+            .any(|op| op["operationId"] == asked["operationId"] && op["dispatched"] == true));
+    }
+    p.ok(json!({"type":"ping"})).await;
+    let settled = |e: &&Value| e["type"] == "agent_settled";
+    assert_eq!(p.seen.iter().filter(settled).count(), 1);
     p.stop().await;
 }
 

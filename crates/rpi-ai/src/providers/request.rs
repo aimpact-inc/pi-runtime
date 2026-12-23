@@ -248,6 +248,11 @@ fn transport_error(error: reqwest::Error) -> crate::AiError {
         }
         source = cause.source();
     }
+    if error.is_timeout() {
+        return crate::AiError::Timeout {
+            message: format!("http error: {message}"),
+        };
+    }
     crate::AiError::Http {
         status: None,
         message,

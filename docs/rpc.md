@@ -8,6 +8,14 @@ For authenticated requests, append `--rpc-startup-credential`. The first line on
 
 The next line is `ready`. Its `route` object reports `access`, `provider`, `plan`, `api`, `model`, `contextWindow` and `maxTokens`. An explicitly anonymous local endpoint skips the credential handshake on all four protocols. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
 
+`ready.build` identifies the executable, and `ready.contractVersion` the commands, events and fields described here. The contract version rises by one with each incompatible change. The older `version` field belongs to the `rpi` framing.
+
+```json
+{"type":"ready","version":1,"contractVersion":1,"build":{"version":"0.1.0","target":"aarch64-apple-darwin","commit":"<40 hex digits>","dirty":false}}
+```
+
+Pin the archive digest before starting the process. Check the expected package version, target triple, full commit and RPC contract in `ready`, and require `dirty` to be `false`. Tracked changes, staged files and untracked files visible to Git anywhere in the worktree set `dirty` to true. A build without Git metadata reports null for both `commit` and `dirty`. See [local packaging](distribution.md).
+
 For model selection before opening a session, use [discovery](providers.md#选择与发现). `--list-providers` is local. `--list-models --host-config <absolute path>` accepts the startup credential flag and exits after its `models` frame. It does not open a session or send prompts.
 
 ### Configuration
@@ -91,6 +99,48 @@ Declare `parallel` for reads. If one call without `replaySafe` times out or ends
 Use exactly one outcome per reply, either `result`, `error`, or `cancelled: true`. A valid response is accepted once. Late or duplicate replies return `accepted: false`. A successful `result` must include a `content` array. An optional `structuredContent` object is kept for the host and projected to the model as JSON text unless that value is already present in `content`. Keep host-private metadata outside these fields.
 
 The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1 through 86,400,000. Treat writes with an unknown outcome as unresolved even after a timeout.
+
+### Input schemas
+
+Arguments are validated by the dialect that the root `$schema` of `inputSchema` names: `https://json-schema.org/draft/2020-12/schema`, or `http://json-schema.org/draft-07/schema`, `draft-06` or `draft-04`. A schema without `$schema` is read as Draft 7. MCP defaults to 2020-12, so a host that forwards an MCP schema without `$schema` adds the 2020-12 URI itself.
+
+Registration refuses what the validator cannot check, instead of ignoring it:
+
+- Any other dialect, and a nested `$schema` that switches between 2020-12 and an older draft.
+- References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
+- In an undeclared schema, `prefixItems`, `dependentRequired`, `dependentSchemas`, `unevaluatedItems`, `unevaluatedProperties`, `minContains` and `maxContains` require an explicit 2020-12 declaration.
+
+`format` is an annotation in 2020-12 and is checked in the older drafts. For 2020-12 tuples use `prefixItems` for the fixed positions, `items` for the remainder and `unevaluatedItems` to restrict entries left over after applying subschemas. External calls use the original JSON values before authorization and again at execution, including recovery. An integer slot rejects a string such as `"5"`. The host only receives a request for valid arguments.
+
+When a definition or its schema is refused, no tool of the batch is registered and the error names a refused tool, for example `external tool "save": ...`. When several tools are invalid, the order of diagnostics is unspecified.
+
+## Failure reason
+
+`agent_settled` has a `failure` object when `outcome` is `failed`. It is null for every other outcome. A search or tool call that fails goes back to the model as an error result, so it is a failure only if it ends the turn. Choose the next step from this object. `error` is text for people.
+
+```json
+{"type":"agent_settled","outcome":"failed","error":"provider HTTP 429 (insufficient_quota)","failure":{"kind":"quota","httpStatus":429,"providerCode":"insufficient_quota","retryable":false}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | One of the values below. Treat an unknown value as `other` |
+| `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
+| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including credential material |
+| `retryable` | True when the runtime classifies the fault as transient. Remaining budget, prior output and an overflow retry also limit automatic attempts |
+
+| `kind` | Cause |
+| --- | --- |
+| `auth` | The provider rejected the key, or the key has no permission |
+| `quota` | The balance, plan or spend limit is used up |
+| `rate_limit` | Too many requests for now |
+| `model_not_found` | The model does not exist, or the account cannot use it |
+| `context_overflow` | The input does not fit. The runtime already tried one compaction where the history allowed it |
+| `connection` | No connection, or the response was cut off (including an EOF before a Responses terminal event) |
+| `timeout` | No complete response in time |
+| `other` | Everything else, including a failed TLS verification and failures that no model request caused |
+
+The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. When compaction cannot recover an overflow, the turn keeps `kind: "context_overflow"` and the original provider status and code. `error` explains why compression failed, and `compaction_end` reports the summary error separately. The last committed history stays available. For manual compaction or a proactive summary below the input limit, a failed summary has its own failure kind.
 
 ## Restart and write reconciliation
 

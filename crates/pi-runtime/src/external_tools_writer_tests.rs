@@ -97,7 +97,8 @@ async fn writer_redacts_escaped_secret_at_output_boundary() {
         start_rpc_writer_with_secret(Capture(buf.clone()), Default::default(), Some(secret));
     write_line(
         &writer,
-        &serde_json::json!({"type":"agent_settled","outcome":"failed","error":"echo sk-\"a\\b"}),
+        &serde_json::json!({"type":"agent_settled","outcome":"failed","error":"echo sk-\"a\\b",
+            "failure":{"kind":"auth","httpStatus":401,"providerCode":"sk-\"a\\b","retryable":false}}),
     )
     .await;
     write_line(
@@ -120,6 +121,10 @@ async fn writer_redacts_escaped_secret_at_output_boundary() {
         .collect();
     assert_eq!(lines[0]["type"], "agent_settled");
     assert_eq!(lines[0]["error"], "credential material rejected");
+    assert_eq!(
+        lines[0]["failure"],
+        serde_json::json!({"kind":"auth","httpStatus":401,"retryable":false})
+    );
     assert_eq!(lines[1]["type"], "error");
     assert_eq!(lines[2]["type"], "response");
     assert_eq!(lines[2]["error"], "credential material rejected");

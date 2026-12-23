@@ -21,6 +21,10 @@ pub enum AiError {
         status: Option<u16>,
         message: String,
     },
+    /// The client gave up waiting. `message` is the complete display text.
+    Timeout { message: String },
+    /// The response body was cut off. `message` is the complete display text.
+    Interrupted { message: String },
     /// SSE body read, parse, or stream-corruption failure.
     Sse { message: String },
     /// Auth failure (401/403, missing/expired key).
@@ -48,6 +52,9 @@ impl fmt::Display for AiError {
                 status: None,
                 message,
             } => write!(f, "http error: {message}"),
+            AiError::Timeout { message } | AiError::Interrupted { message } => {
+                write!(f, "{message}")
+            }
             AiError::Sse { message } => write!(f, "{SSE_ERROR_PREFIX}{message}"),
             AiError::Auth { message } => write!(f, "auth error: {message}"),
             AiError::Abort { message } => write!(f, "abort error: {message}"),
@@ -74,14 +81,16 @@ impl AiError {
     }
 
     #[cfg(feature = "providers")]
-    pub(crate) fn sse_body_read_error(detail: String, interrupted: bool) -> Self {
-        let prefix = if interrupted {
-            SSE_BODY_INTERRUPTED
+    pub(crate) fn sse_body_read_error(detail: String, timed_out: bool, interrupted: bool) -> Self {
+        let message = format!("{SSE_ERROR_PREFIX}{SSE_BODY_INTERRUPTED}{detail}");
+        if timed_out {
+            Self::Timeout { message }
+        } else if interrupted {
+            Self::Interrupted { message }
         } else {
-            SSE_BODY_READ_FAILED
-        };
-        Self::Sse {
-            message: format!("{prefix}{detail}"),
+            Self::Sse {
+                message: format!("{SSE_BODY_READ_FAILED}{detail}"),
+            }
         }
     }
 
@@ -110,7 +119,7 @@ impl AiError {
             AiError::Http {
                 status: Some(s), ..
             } => Self::is_retryable_http_status(*s),
-            AiError::Http { status: None, .. } => true,
+            AiError::Http { status: None, .. } | AiError::Timeout { .. } => true,
             _ => false,
         }
     }

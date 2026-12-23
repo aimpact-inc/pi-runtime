@@ -279,9 +279,8 @@ impl SseEventStream {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    return Err(AiError::Http {
-                        status: Some(408),
-                        message: "stream idle timeout: no response bytes received; retry the request or increase --stream-idle-timeout".into(),
+                    return Err(AiError::Timeout {
+                        message: "http error 408: stream idle timeout: no response bytes received; retry the request or increase --stream-idle-timeout".into(),
                     });
                 }
             };
@@ -303,22 +302,23 @@ impl SseEventStream {
                     }
                     use std::io::{Error, ErrorKind};
 
-                    let mut interrupted = e.is_timeout();
+                    let mut timed_out = e.is_timeout();
+                    let mut interrupted = false;
                     let mut source = String::new();
                     let mut current: &(dyn std::error::Error + 'static) = &e;
                     while let Some(next) = current.source() {
                         // Hyper uses the same wrapper for an interrupted body
                         // and for invalid framing. Inspect their I/O causes.
-                        interrupted |= next.downcast_ref::<Error>().is_some_and(|cause| {
-                            matches!(
+                        if let Some(cause) = next.downcast_ref::<Error>() {
+                            timed_out |= cause.kind() == ErrorKind::TimedOut;
+                            interrupted |= matches!(
                                 cause.kind(),
                                 ErrorKind::ConnectionAborted
                                     | ErrorKind::ConnectionReset
                                     | ErrorKind::BrokenPipe
                                     | ErrorKind::UnexpectedEof
-                                    | ErrorKind::TimedOut
-                            )
-                        });
+                            );
+                        }
                         if !source.is_empty() {
                             source.push_str("; ");
                         }
@@ -330,7 +330,7 @@ impl SseEventStream {
                     } else {
                         format!("{} (caused by: {source})", e)
                     };
-                    return Err(AiError::sse_body_read_error(detail, interrupted));
+                    return Err(AiError::sse_body_read_error(detail, timed_out, interrupted));
                 }
                 Some(Ok(chunk)) => {
                     if !chunk.is_empty() {

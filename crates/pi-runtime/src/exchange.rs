@@ -9,67 +9,137 @@ use crate::{
     writer::write_line,
     Result,
 };
-use rpi_ai::{provider::ProviderExchange, AiError, Api};
+use rpi_ai::{
+    provider::ProviderExchange, providers::openai_responses::response_error_payload, AiError, Api,
+};
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// What a failed request means. This one value decides the retry and the
+/// compaction, and names the `kind` that the host sees.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Fault {
+    Auth,
+    Quota,
+    RateLimit,
+    ModelNotFound,
+    #[serde(rename = "context_overflow")]
     Overflow,
+    Connection,
+    Timeout,
+    #[serde(rename = "other")]
     Retryable,
+    #[serde(rename = "other")]
     Terminal,
 }
 
+/// `agent_settled.failure`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Failure {
+    pub kind: Fault,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
+    pub retryable: bool,
+}
+
+impl From<Fault> for Failure {
+    fn from(kind: Fault) -> Self {
+        Self {
+            kind,
+            http_status: None,
+            provider_code: None,
+            retryable: kind.retryable(),
+        }
+    }
+}
+
 // Z.ai uses HTTP 429 both for rate limits and for exhausted resource packages.
-fn zai_quota_code(v: &Value) -> Option<u64> {
-    let error = v.get("error").unwrap_or(v);
-    ["code", "type"]
-        .into_iter()
-        .filter_map(|field| error.get(field))
-        .find_map(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str()?.parse().ok())
-                .filter(|c| matches!(c, 1113 | 1308 | 1313 | 1316..=1319))
+fn zai_fault(v: &Value) -> Option<Fault> {
+    error_codes(v).iter().find_map(|code| {
+        Some(match code.as_str() {
+            "1113" | "1308" | "1309" | "1310" | "1313" | "1314" | "1316" | "1317" | "1318"
+            | "1319" | "1320" | "1321" => Fault::Quota,
+            "1220" | "1315" => Fault::Auth,
+            "1211" | "1311" => Fault::ModelNotFound,
+            "1261" => Fault::Overflow,
+            "1302" => Fault::RateLimit,
+            "1305" => Fault::Retryable,
+            _ => return None,
         })
+    })
 }
 
 impl Fault {
+    pub(crate) fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimit | Self::Connection | Self::Timeout | Self::Retryable
+        )
+    }
+
     fn classify(status: Option<u16>, v: &Value) -> Self {
-        let error = v.get("error").unwrap_or(v);
-        let code = error.get("code").and_then(Value::as_str);
-        let kind = error.get("type").and_then(Value::as_str);
-        for code in [code, kind].into_iter().flatten() {
-            match code {
+        let codes = error_codes(v);
+        for code in &codes {
+            match code.as_str() {
                 "context_length_exceeded"
                 | "model_context_window_exceeded"
                 | "context_window_exceeded"
                 | "prompt_too_long"
                 | "input_too_long" => return Self::Overflow,
                 "insufficient_quota"
-                | "billing_error"
-                | "invalid_api_key"
+                | "quota_exceeded"
+                | "credit_balance_exhausted"
+                | "organization_spend_limit_exceeded"
+                | "project_spend_limit_exceeded"
+                | "api_key_spend_limit_exceeded"
+                | "organization_usage_limit_exceeded"
+                | "enforced_spend_limit_reached"
+                | "billing_error" => return Self::Quota,
+                "invalid_api_key"
                 | "authentication_error"
                 | "permission_error"
-                | "quota_exceeded" => return Self::Terminal,
+                | "API_KEY_INVALID"
+                | "PERMISSION_DENIED" => return Self::Auth,
+                // Anthropic and Gemini have no code for the model alone. It is
+                // the only resource that a generation request names.
+                "model_not_found" | "not_found_error" | "NOT_FOUND" => return Self::ModelNotFound,
                 _ => {}
             }
         }
-        if matches!(status, Some(400 | 401 | 402 | 403 | 404 | 422)) {
-            return Self::Terminal;
+        // An error inside a stream can carry its HTTP status as the code.
+        let status = status.or_else(|| http_status(v.get("error").unwrap_or(v).get("code")?));
+        match status {
+            Some(401) => return Self::Auth,
+            Some(402) => return Self::Quota,
+            Some(400 | 403 | 404 | 422) => return Self::Terminal,
+            _ => {}
         }
-        if matches!(status, Some(408 | 409 | 429 | 500..=599))
-            || [code, kind].iter().any(|code| {
-                matches!(
-                    code,
-                    Some(
-                        "rate_limit_exceeded"
-                            | "rate_limit_error"
-                            | "overloaded_error"
-                            | "server_error"
-                            | "api_error"
-                    )
-                )
-            })
+        let has = |known: &[&str]| codes.iter().any(|code| known.contains(&code.as_str()));
+        if status == Some(429)
+            || has(&[
+                "rate_limit",
+                "rate_limit_exceeded",
+                "rate_limit_error",
+                "slow_down",
+                "RESOURCE_EXHAUSTED",
+            ])
+        {
+            Self::RateLimit
+        } else if matches!(status, Some(408 | 504)) || has(&["timeout_error"]) {
+            Self::Timeout
+        } else if matches!(status, Some(409 | 500..=599))
+            || has(&[
+                "overloaded_error",
+                "server_error",
+                "api_error",
+                "UNAVAILABLE",
+            ])
         {
             Self::Retryable
         } else {
@@ -86,6 +156,7 @@ struct Observed {
     search: Option<Collector>,
     fault: Option<Fault>,
     status: Option<u16>,
+    code: Option<String>,
     reason: Option<String>,
 }
 
@@ -101,7 +172,7 @@ pub(crate) struct Exchange {
 
 pub(crate) struct Observation {
     pub metadata: Value,
-    pub fault: Option<Fault>,
+    pub failure: Failure,
     pub error: Option<String>,
     pub paused: bool,
 }
@@ -311,10 +382,28 @@ impl Exchange {
             .or_else(|| state.status.map(|status| format!("provider HTTP {status}")));
         Ok(Observation {
             metadata,
-            fault: state.fault,
+            failure: Failure {
+                http_status: state.status,
+                provider_code: state.code,
+                ..state.fault.unwrap_or(Fault::Terminal).into()
+            },
             error,
             paused,
         })
+    }
+
+    fn is_zai(&self) -> bool {
+        matches!(
+            self.turn.shared.target.config.provider.as_str(),
+            "zai" | "zhipu"
+        )
+    }
+
+    fn classify(&self, status: Option<u16>, v: &Value) -> Fault {
+        self.is_zai()
+            .then(|| zai_fault(v))
+            .flatten()
+            .unwrap_or_else(|| Fault::classify(status, v))
     }
 
     fn prepare_body(&self, body: &mut Value) -> std::result::Result<(), String> {
@@ -490,10 +579,16 @@ impl ProviderExchange for Exchange {
         {
             state.counts.searches = Some(n);
         }
-        if v.get("error").is_some_and(|e| !e.is_null())
-            || matches!(kind, "error" | "response.failed")
-        {
-            state.fault = Some(Fault::classify(None, v.get("response").unwrap_or(v)));
+        let error = match api {
+            Api::OpenaiResponses => response_error_payload(kind, v),
+            _ if kind == "error" || v.get("error").is_some_and(|e| !e.is_null()) => {
+                Some(Cow::Borrowed(v))
+            }
+            _ => None,
+        };
+        if let Some(error) = error {
+            state.code = safe_error_code(&error);
+            state.fault = Some(self.classify(None, &error));
         }
         if let Some(collector) = &mut state.search {
             collector.observe(kind, v);
@@ -504,6 +599,11 @@ impl ProviderExchange for Exchange {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        // Refused by the runtime itself. What the transport reports afterwards
+        // must not turn that into a retry.
+        if state.reason.is_some() {
+            return;
+        }
         state.fault = Some(match error {
             AiError::Http {
                 status: Some(status),
@@ -511,30 +611,23 @@ impl ProviderExchange for Exchange {
             } => {
                 state.status = Some(*status);
                 let raw = serde_json::from_str::<Value>(message).unwrap_or_default();
-                if matches!(
-                    self.turn.shared.target.config.provider.as_str(),
-                    "zai" | "zhipu"
-                ) && zai_quota_code(&raw).is_some()
-                {
-                    state.reason = Some(format!("Z.ai quota unavailable (HTTP {status})"));
-                    Fault::Terminal
-                } else {
-                    if let Some(code) = safe_error_code(&raw) {
-                        state.reason = Some(format!("provider HTTP {status} ({code})"));
-                    } else {
-                        state.reason = Some(format!("provider HTTP {status}"));
+                state.code = safe_error_code(&raw);
+                let fault = self.classify(Some(*status), &raw);
+                state.reason = Some(match &state.code {
+                    _ if fault == Fault::Quota && self.is_zai() => {
+                        format!("Z.ai quota unavailable (HTTP {status})")
                     }
-                    Fault::classify(Some(*status), &raw)
-                }
+                    Some(code) => format!("provider HTTP {status} ({code})"),
+                    None => format!("provider HTTP {status}"),
+                });
+                fault
             }
             AiError::Http {
                 status: None,
                 message,
             } => {
                 state.reason = Some(
-                    if message.contains("timed_out=true") {
-                        "provider request timed out"
-                    } else if message.contains("connect=true") {
+                    if message.contains("connect=true") {
                         "provider connection failed"
                     } else if message.contains("body=true") {
                         "provider response stream interrupted"
@@ -543,11 +636,18 @@ impl ProviderExchange for Exchange {
                     }
                     .into(),
                 );
-                Fault::Retryable
+                Fault::Connection
+            }
+            AiError::Timeout { .. } => {
+                state.reason = Some("provider request timed out".into());
+                Fault::Timeout
+            }
+            AiError::Interrupted { .. } => {
+                state.reason = Some("provider response stream interrupted".into());
+                Fault::Connection
             }
             AiError::Provider { code, message } => {
-                let raw =
-                    serde_json::from_str::<Value>(message).unwrap_or_else(|_| json!({"code":code}));
+                let raw = serde_json::from_str::<Value>(message).ok();
                 match code.as_str() {
                     "tls_error" => {
                         state.reason =
@@ -573,7 +673,8 @@ impl ProviderExchange for Exchange {
                         } else {
                             format!("provider error ({safe})")
                         });
-                        Fault::classify(None, &raw)
+                        state.code = raw.as_ref().and_then(safe_error_code);
+                        self.classify(None, &raw.unwrap_or_else(|| json!({"code":code})))
                     }
                 }
             }
@@ -583,7 +684,7 @@ impl ProviderExchange for Exchange {
             }
             AiError::Auth { .. } => {
                 state.reason = Some("provider authentication failed".into());
-                Fault::Terminal
+                Fault::Auth
             }
             AiError::Schema { .. } => {
                 state.reason = Some("provider tool arguments failed schema validation".into());
@@ -601,18 +702,39 @@ impl ProviderExchange for Exchange {
     }
 }
 
-fn safe_error_code(v: &Value) -> Option<String> {
+fn http_status(code: &Value) -> Option<u16> {
+    let status = u16::try_from(code.as_u64()?).ok()?;
+    (400..600).contains(&status).then_some(status)
+}
+
+/// Machine-readable codes in an error payload, most specific first. A code is
+/// one short ASCII word, so provider prose never passes.
+fn error_codes(v: &Value) -> Vec<String> {
     let error = v.get("error").unwrap_or(v);
-    ["code", "type"]
+    // Google error details carry a `reason`.
+    let reasons = error["details"].as_array().into_iter().flatten();
+    [error.pointer("/details/error_code")]
         .into_iter()
-        .filter_map(|field| error.get(field).and_then(Value::as_str))
-        .find(|s| {
-            !s.is_empty()
+        .chain(reasons.map(|detail| detail.get("reason")))
+        .chain(["code", "type", "status"].map(|field| error.get(field)))
+        .flatten()
+        .filter_map(|code| match code {
+            Value::String(code) => Some(code.clone()),
+            Value::Number(_) if http_status(code).is_none() => Some(code.to_string()),
+            _ => None,
+        })
+        .filter(|s| {
+            // The type of a flat error event names the event.
+            !matches!(s.as_str(), "" | "error")
                 && s.len() <= 64
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         })
-        .map(str::to_owned)
+        .collect()
+}
+
+fn safe_error_code(v: &Value) -> Option<String> {
+    error_codes(v).into_iter().next()
 }
 
 #[cfg(test)]
@@ -621,18 +743,21 @@ mod tests {
     #[test]
     fn fault_classification_ignores_provider_prose() {
         assert_eq!(
-            zai_quota_code(&json!({"error":{"code":"1113"}})),
-            Some(1113)
+            zai_fault(&json!({"error":{"code":"1113"}})),
+            Some(Fault::Quota)
         );
-        assert_eq!(zai_quota_code(&json!({"error":{"code":1113}})), Some(1113));
-        assert!(zai_quota_code(&json!({"error":{"message":"1113"}})).is_none());
+        assert_eq!(
+            zai_fault(&json!({"error":{"code":1113}})),
+            Some(Fault::Quota)
+        );
+        assert!(zai_fault(&json!({"error":{"message":"1113"}})).is_none());
         assert_eq!(
             Fault::classify(Some(403), &json!({"message":"429 overloaded"})),
             Fault::Terminal
         );
         assert_eq!(
             Fault::classify(Some(429), &json!({"error":{"code":"insufficient_quota"}})),
-            Fault::Terminal
+            Fault::Quota
         );
         assert_eq!(
             Fault::classify(
@@ -641,7 +766,21 @@ mod tests {
             ),
             Fault::Overflow
         );
-        assert_eq!(Fault::classify(Some(429), &Value::Null), Fault::Retryable);
+        assert_eq!(Fault::classify(Some(429), &Value::Null), Fault::RateLimit);
+        for (error, fault) in [
+            (
+                json!({"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}),
+                Fault::Auth,
+            ),
+            (
+                json!({"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}),
+                Fault::Quota,
+            ),
+            (json!({"code":503,"message":"overloaded"}), Fault::Retryable),
+            (json!({"message":"rate_limit_error"}), Fault::Terminal),
+        ] {
+            assert_eq!(Fault::classify(None, &json!({"error":error})), fault);
+        }
     }
 
     #[test]

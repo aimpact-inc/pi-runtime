@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::Turn;
 use crate::{
-    exchange::{Exchange, Fault},
+    exchange::{Exchange, Failure, Fault},
     journal::Record,
     now_ms,
     writer::write_line,
@@ -172,6 +172,22 @@ impl Turn {
         outcome
     }
 
+    async fn compact_for_request(self: &Arc<Self>, overflow: Option<Failure>) -> Result<()> {
+        let Err(detail) = self.compact(false).await else {
+            return Ok(());
+        };
+        let Some(primary) = overflow else {
+            return Err(detail);
+        };
+        // A nested summary can have its own failure. Only a failed recovery
+        // restores the original error. A successful retry must not inherit it.
+        *self
+            .blamed
+            .lock()
+            .map_err(|_| "cannot save overflow reason")? = Some(primary);
+        Err(format!("context too long (compaction failed: {detail})").into())
+    }
+
     async fn summarize(self: &Arc<Self>) -> Result<()> {
         let s = &self.shared;
         if !s.journal.pending()?.is_empty() {
@@ -249,7 +265,11 @@ impl Turn {
             .await
             .map_err(|_| "compaction interrupted")?;
         if result.stop_reason != StopReason::Stop {
-            return Err("compaction failed; previous history retained".into());
+            let detail = result
+                .error_message
+                .as_deref()
+                .unwrap_or("summary did not finish");
+            return Err(format!("{detail} (previous history retained)").into());
         }
         let summary = result
             .content
@@ -340,11 +360,13 @@ impl Turn {
                 let threshold = config.compact_at.unwrap_or(allowed).min(allowed);
                 let tokens = size(&records) + extra;
                 if !compacted && tokens >= threshold {
-                    self.compact(false).await?;
+                    self.compact_for_request((tokens > allowed).then(|| Fault::Overflow.into()))
+                        .await?;
                     compacted = true;
                     continue;
                 }
                 if tokens > allowed {
+                    self.blame(Fault::Overflow.into());
                     return Err("required context exceeds model input window".into());
                 }
                 ctx.messages =
@@ -396,14 +418,13 @@ impl Turn {
             let success = reply.is_some();
             let obs = exchange.finish(reply).await?;
             if !success || obs.error.is_some() {
-                if !published && !summary && obs.fault == Some(Fault::Overflow) && !overflow {
-                    self.compact(false).await?;
+                if !published && !summary && obs.failure.kind == Fault::Overflow && !overflow {
+                    self.compact_for_request(Some(obs.failure)).await?;
                     overflow = true;
                     compacted = true;
                     continue;
                 }
-                if !published && !overflow && obs.fault == Some(Fault::Retryable) && retry < maximum
-                {
+                if !published && !overflow && obs.failure.retryable && retry < maximum {
                     let delay = Duration::from_millis(500 * (1u64 << retry));
                     retry += 1;
                     write_line(&shared.writer,&json!({"type":"retry_scheduled","turnId":self.id,"attempt":retry,"delayMs":delay.as_millis()})).await;
@@ -413,15 +434,16 @@ impl Turn {
                     }
                     continue;
                 }
-                let msg = match obs.fault {
-                    Some(Fault::Overflow) if overflow => {
+                let msg = match obs.failure.kind {
+                    Fault::Overflow if overflow => {
                         "context too long after one compression retry".into()
                     }
-                    Some(Fault::Overflow) => "context too long".into(),
+                    Fault::Overflow => "context too long".into(),
                     _ => obs
                         .error
                         .unwrap_or_else(|| "provider request failed".into()),
                 };
+                self.blame(obs.failure);
                 return Err(msg.into());
             }
             if obs.paused {

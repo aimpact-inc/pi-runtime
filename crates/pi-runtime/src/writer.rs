@@ -90,6 +90,10 @@ impl RpcWriter {
                 let replacement = if value["type"] == "agent_settled" {
                     let mut redacted = value.clone();
                     redacted["error"] = serde_json::json!("credential material rejected");
+                    // The rest of `failure` cannot hold provider text.
+                    if let Some(failure) = redacted["failure"].as_object_mut() {
+                        failure.remove("providerCode");
+                    }
                     if crate::config::includes_secret(&redacted, needle) {
                         serde_json::json!({"type":"error","error":"credential material rejected"})
                     } else {

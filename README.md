@@ -72,7 +72,7 @@ For an API key, add `--rpc-startup-credential` and use the [private stdin handsh
 | [rpi-agent](crates/rpi-agent) | Provider-neutral agent loop, tool validation and ordered events |
 | [rpi-ai](crates/rpi-ai) | Streaming Chat Completions, Responses, Anthropic Messages and Gemini adapters |
 
-See [RPC and recovery](docs/rpc.md), [search capabilities](docs/search.md), the [product requirements](docs/prd.md), [initial acceptance record](docs/verification.md) and [source history](UPSTREAM.md). Run the offline checks locally with `cargo test --workspace --locked`. They use loopback providers and do not require an account. Passing the fixtures does not certify a live endpoint or plan.
+See [RPC and recovery](docs/rpc.md), [local packaging and verification](docs/distribution.md), [search capabilities](docs/search.md), the [product requirements](docs/prd.md), [initial acceptance record](docs/verification.md) and [source history](UPSTREAM.md). Run the offline checks locally with `cargo test --workspace --locked`. They use loopback providers and do not require an account. Passing the fixtures does not certify a live endpoint or plan.
 
 ## License
 

@@ -283,6 +283,9 @@ async fn run_stream(
                 return;
             }
             Err(error) => {
+                if let Some(exchange) = &opts.exchange {
+                    exchange.failed(&error);
+                }
                 state
                     .error(producer, error.to_string(), error.is_abort())
                     .await;
