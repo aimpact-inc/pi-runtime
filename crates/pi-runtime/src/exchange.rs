@@ -159,6 +159,7 @@ struct Observed {
     status: Option<u16>,
     code: Option<String>,
     reason: Option<String>,
+    content: bool,
 }
 
 pub(crate) struct Exchange {
@@ -176,6 +177,8 @@ pub(crate) struct Observation {
     pub failure: Failure,
     pub error: Option<String>,
     pub paused: bool,
+    /// The provider reported usage or content, so it can bill this request.
+    pub worked: bool,
 }
 
 impl Exchange {
@@ -302,6 +305,7 @@ impl Exchange {
                 .lock()
                 .map_err(|_| "provider observation unavailable")?,
         );
+        let worked = state.content || state.counts != Counts::default();
         let mut paused = false;
         let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
         let mut search_events = Vec::new();
@@ -378,9 +382,11 @@ impl Exchange {
                 .finish_request(&self.turn.id, &self.attempt, self.kind, &state.counts)?;
         write_line(&s.writer, &event).await;
         metadata["usage"] = json!(state.counts);
+        // A provider can report an error and still end its stream normally.
         let error = state
             .reason
-            .or_else(|| state.status.map(|status| format!("provider HTTP {status}")));
+            .or_else(|| state.status.map(|status| format!("provider HTTP {status}")))
+            .or_else(|| state.fault.map(|_| provider_error(state.code.as_deref())));
         Ok(Observation {
             metadata,
             failure: Failure {
@@ -390,6 +396,7 @@ impl Exchange {
             },
             error,
             paused,
+            worked,
         })
     }
 
@@ -514,7 +521,7 @@ impl ProviderExchange for Exchange {
         let api = &self.turn.shared.target.model.api;
         let error = match api {
             Api::OpenaiResponses => response_error_payload(kind, v),
-            _ if kind == "error" || v.get("error").is_some_and(|e| !e.is_null()) => {
+            _ if kind == "error" || v.get("error").is_some_and(|e| !is_blank(e)) => {
                 Some(Cow::Borrowed(v))
             }
             _ => None,
@@ -534,11 +541,15 @@ impl ProviderExchange for Exchange {
                 .pointer("/candidates/0/content/parts")
                 .and_then(Value::as_array)
             {
+                state.content |= !parts.is_empty();
                 state.model_parts.extend(parts.iter().cloned());
             }
         }
         if *api == Api::OpenaiCompletions {
             let delta = &v["choices"][0]["delta"];
+            state.content |= delta
+                .as_object()
+                .is_some_and(|d| d.iter().any(|(key, v)| key != "role" && !is_blank(v)));
             let vendor = self.turn.shared.target.config.provider.as_str();
             if vendor == "openrouter"
                 || self
@@ -694,10 +705,7 @@ impl ProviderExchange for Exchange {
                     _ => {
                         let raw = raw.unwrap_or_else(|| json!({"code":code}));
                         state.code = self.public_code(&raw);
-                        state.reason = Some(match &state.code {
-                            Some(code) => format!("provider error ({code})"),
-                            None => "provider error".into(),
-                        });
+                        state.reason = Some(provider_error(state.code.as_deref()));
                         self.classify(None, &raw)
                     }
                 }
@@ -723,6 +731,24 @@ impl ProviderExchange for Exchange {
                 Fault::Terminal
             }
         });
+    }
+}
+
+fn provider_error(code: Option<&str>) -> String {
+    match code {
+        Some(code) => format!("provider error ({code})"),
+        None => "provider error".into(),
+    }
+}
+
+/// Some gateways send every field in each chunk, also the unused ones.
+fn is_blank(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
     }
 }
 

@@ -444,7 +444,7 @@ impl Turn {
         let mut compacted = false;
         let mut continuations = 0;
         let mut emitted_start = false;
-        let mut timed_out = false;
+        let mut repeated_work = false;
         let mut retried: Option<(Failure, String)> = None;
         loop {
             if opts.signal.is_cancelled() {
@@ -557,11 +557,19 @@ impl Turn {
                         .unwrap_or_else(|| "provider request failed".into()),
                 };
                 // The provider may have done and billed all the work of a
-                // request that timed out.
-                let timeout = obs.failure.kind == Fault::Timeout;
-                if !published && obs.failure.retryable && retry < maximum && !(timeout && timed_out)
+                // request that timed out, or that broke off after it began.
+                // Gemini does not even show that it was thinking.
+                let work = match obs.failure.kind {
+                    Fault::Timeout => true,
+                    Fault::Connection => obs.worked,
+                    _ => false,
+                };
+                if !published
+                    && obs.failure.retryable
+                    && retry < maximum
+                    && !(work && repeated_work)
                 {
-                    timed_out |= timeout;
+                    repeated_work |= work;
                     retried = Some((obs.failure, msg));
                     let delay = Duration::from_millis(500 * (1u64 << retry));
                     retry += 1;

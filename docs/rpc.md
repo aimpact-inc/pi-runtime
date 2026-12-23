@@ -34,7 +34,7 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `allowModelChange` | `false` by default. Set it to continue an existing session with another model or endpoint. See [changing the model](#changing-the-model) |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
-| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two. A request that timed out is repeated at most once, because the provider may bill every attempt |
+| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two. A request that timed out, or whose stream broke off after the provider had reported usage or content, is repeated at most once, because the provider may bill every attempt |
 | `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
 | `search` | Optional [provider search contract](search.md) |
 
@@ -142,8 +142,8 @@ By default an argument object that fails `inputSchema` validation goes back to t
 | --- | --- |
 | `kind` | One of the values below. Treat an unknown value as `other` |
 | `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
-| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including the credential or a part of it |
-| `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up or a second timeout. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
+| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including one that shares six or more characters in a row with the credential |
+| `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up. After a timeout, or a stream that broke off after the provider had begun its work, it repeats once. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
 
 | `kind` | Cause |
 | --- | --- |
