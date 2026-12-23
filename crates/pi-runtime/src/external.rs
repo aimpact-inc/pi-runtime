@@ -40,11 +40,15 @@ pub struct ExternalToolDefinition {
     /// May run at the same time as other parallel tools of one model reply.
     #[serde(default)]
     pub parallel: bool,
+    /// The host checks the arguments itself and gets any JSON object the model sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_validates: bool,
 }
 
 /// The backend owns any resources it creates and must honor cancellation.
 /// Its execution future may be dropped on cancellation; detached resources must
-/// still be cleaned up. Arguments are forwarded unchanged after validation.
+/// still be cleaned up. Arguments are forwarded unchanged after validation,
+/// which for a `host_validates` tool only requires a JSON object.
 #[async_trait]
 pub trait ExternalToolBackend: Send + Sync {
     async fn execute(
@@ -97,13 +101,15 @@ fn check_keywords(root: &Value, schemas: &[&Value]) -> Result<(), AgentError> {
 fn check_refs(root: &Value) -> Result<(), AgentError> {
     const MAX_NODES: usize = 4096;
     const MAX_EXPANDED_NODES: usize = 16384;
+    const MAX_REPEATED_CHECKS: usize = 16 * MAX_EXPANDED_NODES;
     const MAX_DEPTH: usize = 64;
 
     // A node is an actual schema, not an arbitrary JSON object. In particular,
     // const/default/enum/examples and extension annotations are opaque data.
     let mut schemas = vec![root];
     let mut indices = HashMap::from([(root as *const Value, 0usize)]);
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new()];
+    // Each edge says whether an unevaluated* keyword applies its target again.
+    let mut edges: Vec<Vec<(usize, bool)>> = vec![Vec::new()];
     let mut references = Vec::new();
     let mut cursor = 0;
     while cursor < schemas.len() {
@@ -188,6 +194,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
             }
 
             let mut children = Vec::new();
+            let mut repeats = Vec::new();
             for (key, value) in object {
                 match key.as_str() {
                     "properties" | "patternProperties" | "definitions" | "$defs"
@@ -227,8 +234,22 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                     }
                     _ => {}
                 }
+                let again = matches!(
+                    key.as_str(),
+                    "allOf"
+                        | "anyOf"
+                        | "oneOf"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "dependentSchemas"
+                        | "contains"
+                        | "unevaluatedProperties"
+                        | "unevaluatedItems"
+                );
+                repeats.resize(children.len(), again);
             }
-            for child in children {
+            for (child, again) in children.into_iter().zip(repeats) {
                 if !child.is_object() && !child.is_boolean() {
                     return Err(invalid(
                         "external tool subschemas must be objects or booleans",
@@ -243,7 +264,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                     schemas.push(child);
                     edges.push(Vec::new());
                 }
-                edges[cursor].push(index);
+                edges[cursor].push((index, again));
             }
         }
         cursor += 1;
@@ -253,7 +274,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
         let index = indices.get(&target).ok_or_else(|| {
             invalid("external tool $ref must target a recognized schema position")
         })?;
-        edges[source].push(*index);
+        edges[source].push((*index, true));
     }
 
     // An annotation ID must not shadow one of our root-pointer targets. This is
@@ -296,6 +317,15 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
     // Bound expansion as well as depth: a small acyclic ref DAG can otherwise
     // expand exponentially in the validator. This is not hard preemption of
     // arbitrary validator work (e.g. regular-expression execution).
+    //
+    // To learn what the subschemas for the same instance evaluated, an
+    // unevaluated* keyword validates them again and walks down into each. Below
+    // another such keyword this repeats at every level, so a chain of a few
+    // hundred bytes never finishes a call. `walks` is that second pass, and
+    // `checks` everything one validation does. Both are upper bounds, so their
+    // limit is larger than the one for the expansion.
+    let mut checks = vec![1usize; schemas.len()];
+    let mut walks = vec![1usize; schemas.len()];
     let mut colors = vec![0u8; schemas.len()];
     let mut costs = vec![1usize; schemas.len()];
     let mut depths = vec![1usize; schemas.len()];
@@ -307,11 +337,22 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
         let mut stack = vec![(start, 0usize)];
         while let Some((node, next)) = stack.last_mut() {
             if *next == edges[*node].len() {
+                if ["unevaluatedProperties", "unevaluatedItems"]
+                    .iter()
+                    .any(|key| schemas[*node].get(key).is_some())
+                {
+                    checks[*node] = checks[*node].saturating_add(walks[*node]);
+                    if checks[*node] > MAX_REPEATED_CHECKS {
+                        return Err(invalid(
+                            "external tool schema exceeds the budget for nested unevaluated keywords",
+                        ));
+                    }
+                }
                 colors[*node] = 2;
                 stack.pop();
                 continue;
             }
-            let child = edges[*node][*next];
+            let (child, again) = edges[*node][*next];
             if colors[child] == 1 {
                 return Err(invalid(
                     "external tool schema reference cycles are not supported",
@@ -326,6 +367,12 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                 continue;
             }
             costs[*node] = costs[*node].saturating_add(costs[child]);
+            checks[*node] = checks[*node].saturating_add(checks[child]);
+            if again {
+                walks[*node] = walks[*node]
+                    .saturating_add(checks[child])
+                    .saturating_add(walks[child]);
+            }
             depths[*node] = depths[*node].max(depths[child] + 1);
             if costs[*node] > MAX_EXPANDED_NODES || depths[*node] > MAX_DEPTH {
                 return Err(invalid(
@@ -418,6 +465,7 @@ struct ExternalTool {
     validator: Result<Validator, AgentError>,
     timeout: Duration,
     parallel: bool,
+    host_validates: bool,
     backend: Arc<dyn ExternalToolBackend>,
 }
 
@@ -444,15 +492,22 @@ pub fn create_external_tool(
                 .unwrap_or(DEFAULT_EXTERNAL_TOOL_TIMEOUT_MS),
         ),
         parallel: definition.parallel,
+        host_validates: definition.host_validates,
         backend,
     })
 }
 
 impl ExternalTool {
     fn validate_raw(&self, params: &Value) -> Result<(), AgentError> {
-        self.validator
-            .as_ref()
-            .map_err(Clone::clone)?
+        let validator = self.validator.as_ref().map_err(Clone::clone)?;
+        if self.host_validates {
+            return if params.is_object() {
+                Ok(())
+            } else {
+                Err(invalid("tool arguments must be a JSON object"))
+            };
+        }
+        validator
             .validate(params)
             .map_err(|e| invalid(e.to_string()))
     }
@@ -521,6 +576,7 @@ mod tests {
             input_schema: json!({"type":"object", "properties":{"value":{"type":"integer"}}, "required":["value"], "additionalProperties":false}),
             timeout_ms: None,
             parallel: false,
+            host_validates: false,
         }
     }
 
@@ -863,6 +919,59 @@ mod tests {
             def.input_schema = json!({"type":"object","$ref":"#/$defs/n0","$defs":defs});
             let error = validate_external_tool_definitions(&[def], &[]).unwrap_err();
             assert!(error.to_string().contains("budget"), "{error}");
+        }
+
+        // Nested on one instance, validation repeats at every level. Nested
+        // through object members it does not.
+        let chain = |levels, nest: fn(Value) -> Value| (0..levels).fold(json!({}), |v, _| nest(v));
+        // A flattened tagged enum with `deny_unknown_fields`, as schemars writes
+        // it: `nested` of its 10 variants flatten the next level.
+        let tagged = |levels: usize, nested: usize| {
+            let level = |level: usize| {
+                let variant = |i: usize| {
+                    let mut variant = json!({"type":"object","required":[format!("t{level}")],
+                        "properties":{format!("t{level}"):{"const":i},"a":{"type":"integer"}}});
+                    if level + 1 < levels && i < nested {
+                        variant["$ref"] = json!(format!("#/$defs/l{}", level + 1));
+                    }
+                    variant
+                };
+                json!({"oneOf":(0..10).map(variant).collect::<Vec<_>>(),"unevaluatedProperties":false})
+            };
+            let defs = (0..levels).map(|n| (format!("l{n}"), level(n)));
+            json!({"$ref":"#/$defs/l0","$defs":defs.collect::<serde_json::Map<_, _>>()})
+        };
+        let schemas = [
+            (
+                chain(8, |v| json!({"allOf":[v],"unevaluatedProperties":{}})),
+                true,
+            ),
+            (
+                chain(16, |v| json!({"allOf":[v],"unevaluatedProperties":{}})),
+                false,
+            ),
+            (
+                chain(16, |v| json!({"anyOf":[v],"unevaluatedItems":{}})),
+                false,
+            ),
+            (
+                chain(
+                    16,
+                    |v| json!({"properties":{"a":v},"unevaluatedProperties":false}),
+                ),
+                true,
+            ),
+            (tagged(6, 1), true),
+            (tagged(4, 2), true),
+        ];
+        for (mut schema, accepted) in schemas {
+            schema["$schema"] = json!(DRAFT_2020_12);
+            schema["type"] = json!("object");
+            let mut def = definition();
+            def.input_schema = schema;
+            let result = validate_external_tool_definitions(&[def.clone()], &[]);
+            let refused = result.is_err_and(|error| error.to_string().contains("budget"));
+            assert_eq!(refused, !accepted, "{}", def.input_schema);
         }
     }
 
