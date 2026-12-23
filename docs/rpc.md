@@ -70,20 +70,6 @@ Check `cacheRead` and `cacheWrite` in `request_usage` to see what the vendor rep
 {"id":"start","type":"prompt","message":"Save the approved change."}
 ```
 
-### Input schemas
-
-Arguments are validated by the dialect that the root `$schema` of `inputSchema` names: `https://json-schema.org/draft/2020-12/schema`, or `http://json-schema.org/draft-07/schema`, `draft-06` or `draft-04`. A schema without `$schema` is read as Draft 7. MCP defaults to 2020-12, so a host that forwards an MCP schema without `$schema` adds the 2020-12 URI itself.
-
-Registration refuses what the validator cannot check, instead of ignoring it:
-
-- Any other dialect, and a nested `$schema` that switches between 2020-12 and an older draft.
-- References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
-- `unevaluatedItems`. In a schema without `$schema` also `unevaluatedProperties`, `minContains` and `maxContains`, which Draft 7 does not know.
-
-`format` is an annotation in 2020-12 and is checked in the older drafts. `prefixItems`, `dependentRequired` and `dependentSchemas` apply in every dialect.
-
-When a definition or its schema is refused, no tool of the batch is registered and the error names the first refused tool, for example `external tool "save": ...`.
-
 `external_tool_request` carries `requestId`, `operationId`, `toolCallId`, `toolName`, `arguments` and `argumentsSha256`. The transport request ID expires with its waiter. The model's tool call ID may repeat. The runtime reserves its own operation ID before execution. The digest covers the JSON argument value with object keys sorted recursively. Store both runtime fields verbatim.
 
 ### Parallel tool calls
@@ -105,6 +91,20 @@ Declare `parallel` for reads. If one call without `replaySafe` times out or ends
 Use exactly one outcome per reply, either `result`, `error`, or `cancelled: true`. A valid response is accepted once. Late or duplicate replies return `accepted: false`. A successful `result` must include a `content` array. An optional `structuredContent` object is kept for the host and projected to the model as JSON text unless that value is already present in `content`. Keep host-private metadata outside these fields.
 
 The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1 through 86,400,000. Treat writes with an unknown outcome as unresolved even after a timeout.
+
+### Input schemas
+
+Arguments are validated by the dialect that the root `$schema` of `inputSchema` names: `https://json-schema.org/draft/2020-12/schema`, or `http://json-schema.org/draft-07/schema`, `draft-06` or `draft-04`. A schema without `$schema` is read as Draft 7. MCP defaults to 2020-12, so a host that forwards an MCP schema without `$schema` adds the 2020-12 URI itself.
+
+Registration refuses what the validator cannot check, instead of ignoring it:
+
+- Any other dialect, and a nested `$schema` that switches between 2020-12 and an older draft.
+- References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
+- `unevaluatedItems`. In a schema without `$schema` also `unevaluatedProperties`, `minContains` and `maxContains`, which Draft 7 does not know.
+
+`format` is an annotation in 2020-12 and is checked in the older drafts. `prefixItems`, `dependentRequired` and `dependentSchemas` apply in every dialect.
+
+When a definition or its schema is refused, no tool of the batch is registered and the error names the first refused tool, for example `external tool "save": ...`.
 
 ## Restart and write reconciliation
 
