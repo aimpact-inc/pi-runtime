@@ -72,7 +72,7 @@ Reopen the same session and register the current authorized tools. Check `ready.
 
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
 
-Reserved searches follow a separate rule. A paid read can finish while the runtime is offline. The runtime records the reservation before dispatch and will never replay it automatically. Use `resume_pending` with the same search grant and limit. `resolve_external_tool` cannot replace a reserved search with an invented result. A changed grant is allowed on a new turn. Interrupted searches keep their request ID and unknown usage. A hard limit with unresolved usage stops further capped requests.
+Reserved searches follow a separate rule. A paid read can finish while the runtime is offline. The runtime records the reservation before dispatch and will never replay it automatically. Use `resume_pending` with the same search grant and limit. `resolve_external_tool` cannot replace a reserved search with an invented result. A changed grant is allowed on a new turn. Interrupted searches keep their request ID and unknown usage. A hard limit with unresolved usage stops further capped requests. If the host reports multiple searches on a single grant, the turn fails. The runtime records the overrun and closes the remaining undispatched operations in that batch as errors. Restarting cannot authorize those writes.
 
 ## Search outcome
 
@@ -82,7 +82,9 @@ Every `agent_settled` frame includes a `search` object. Read it together with th
 {"enabled":true,"executed":true,"sourceCount":0}
 ```
 
-This example describes a completed search without structured results. `enabled` reflects the session setting after applying a zero cap. `executed` records searches performed during the turn. `sourceCount` counts records, including repeats, missing URLs and unverified Magpie results. It does not count verified citations.
+This example describes a completed search without structured results. `enabled` reflects the session setting after applying a zero cap. `executed` records execution evidence, including a provider-reported overrun on a failed turn. A provider that reports a search after its grant is exhausted stops the turn before dependent host calls can run. `sourceCount` counts records, including repeats, missing URLs and unverified Magpie results. It does not count verified citations.
+
+A client-side `search_completed` event is published after the tool result is committed to the session. A cancelled or failed client search ends with `search_failed` and can be paired with its start using `attemptId` and `callId`. MCP initialization and tool discovery consume a reservation but contribute no observed query. If they fail, search usage stays unknown.
 
 The live list is at `search_sources.data.sources`. For Magpie, read the same list from the `web_search` tool result at `get_messages.data.messages[].details.search.sources` after restart. A compacted group preserves its records at `messages[].sources` on the summary. Match the attempt and call IDs to the original search. A result can have the following fields.
 

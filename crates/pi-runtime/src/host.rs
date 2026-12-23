@@ -92,6 +92,7 @@ pub(crate) struct Turn {
     pub id: String,
     pub signal: CancellationToken,
     pub searched: AtomicBool,
+    pub(crate) search_in_flight: AtomicBool,
     registry: Registry,
     metadata: Mutex<Value>,
     failure: Mutex<Option<String>>,
@@ -110,6 +111,7 @@ impl Turn {
             id,
             signal: CancellationToken::new(),
             searched: AtomicBool::new(false),
+            search_in_flight: AtomicBool::new(false),
             metadata: Mutex::new(Value::Null),
             failure: Mutex::new(None),
             injecting: Mutex::new(None),
@@ -119,7 +121,7 @@ impl Turn {
     fn search_state(&self) -> Result<Value> {
         let enabled = self.search().is_some_and(|c| c.max_searches != Some(0));
         let mut sources = 0usize;
-        let mut executed = false;
+        let mut executed = self.searched.load(std::sync::atomic::Ordering::Acquire);
         if enabled {
             for r in self.shared.journal.history()? {
                 if r.metadata["turnId"] != self.id {
@@ -376,11 +378,33 @@ impl Host {
         let active = self.active.take().ok_or("missing active turn")?;
         let turn = &active.turn;
         let db = &self.shared.journal;
+        let totals = db.usage(&turn.id)?;
+        let mut pending = db.pending()?;
+        let rejected = totals.rejected_host_search();
+        if turn
+            .search_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Some(op) = pending.first().filter(|op| op.dispatched && op.is_search()) {
+                let reason = if rejected.is_some() {
+                    "host exceeded the one-search grant"
+                } else {
+                    "search cancelled"
+                };
+                turn.search_failed(op, reason).await;
+            }
+        }
+        let outcome = if let Some(attempt) = rejected {
+            recovery::retire_rejected_batch(turn, &pending, attempt)?;
+            pending.clear();
+            Err("host exceeded the one-search grant".into())
+        } else {
+            outcome
+        };
         let (result, error) = match outcome {
             Ok(status) => (status, None),
             Err(error) => ("failed", Some(error.to_string())),
         };
-        let pending = db.pending()?;
         db.settle(&turn.id, !pending.is_empty() || result != "completed")?;
         while let Some((qid, _)) = db.next_queued("steer")? {
             db.cancel_queued(&qid)?;
@@ -390,8 +414,12 @@ impl Host {
             )
             .await;
         }
-        let totals = db.usage(&turn.id)?;
-        let search = turn.search_state()?;
+        let mut search = turn.search_state()?;
+        // Provider-reported execution survives even when an over-limit
+        // response cannot be committed as assistant history.
+        if totals.searches.known > 0 {
+            search["executed"] = json!(true);
+        }
         write_line(
             &self.shared.writer,
             &json!({"type":"turn_usage","turnId":turn.id,"usage":totals}),

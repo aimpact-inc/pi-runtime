@@ -161,7 +161,40 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
     Ok(json!({"resolved":true,"operationId":op.operation_id}))
 }
 
+// A recorded overrun terminates the whole batch. Run this on settlement,
+// including after a crash between saving the receipt and closing the turn.
+pub(super) fn retire_rejected_batch(
+    turn: &Turn,
+    pending: &[Operation],
+    rejected: &str,
+) -> Result<()> {
+    let journal = &turn.shared.journal;
+    for op in pending {
+        if op.dispatched && (op.operation_id != rejected || !op.is_search()) {
+            return Err("cannot cancel an unconfirmed host write".into());
+        }
+        let reason = if op.operation_id == rejected {
+            "host exceeded the one-search grant"
+        } else {
+            "not dispatched because a prior search exceeded its grant"
+        };
+        let message = tool_result(op, Err(AgentError::Tool(reason.into())));
+        let meta = json!({"operationId":op.operation_id, "turnId":turn.id});
+        journal.append(&message, &meta, |_| false, None)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>]) -> Result<()> {
+    if turn
+        .shared
+        .journal
+        .usage(&turn.id)?
+        .rejected_host_search()
+        .is_some()
+    {
+        return Err("host exceeded the one-search grant".into());
+    }
     for op in turn.shared.journal.pending()? {
         if op.dispatched && !op.is_search() {
             return Err("operation outcome is unknown".into());
@@ -212,6 +245,7 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
         turn.shared
             .journal
             .append(&message, &meta, |_| false, None)?;
+        turn.publish_committed_search(&meta).await;
         if let AgentMessage::ToolResult(tr) = &message {
             let result_json = serde_json::to_value(tr.as_ref()).unwrap_or(Value::Null);
             write_line(

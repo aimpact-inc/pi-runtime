@@ -5,7 +5,7 @@ use crate::external::{create_external_tool, ExternalToolBackend, ExternalToolDef
 use crate::{host::Turn, journal::Operation, usage::Counts, writer::write_line, Result};
 use rpi_agent::{AgentError, AgentTool, AgentToolResult};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -79,16 +79,7 @@ impl ExternalToolBackend for SearchTool {
         match result {
             Ok(value) => Ok(value),
             Err(e) => {
-                write_line(
-                    &turn.shared.writer,
-                    &json!({
-                        "type":"search_failed", "turnId":turn.id, "callId":call_id,
-                        "operationId":op.operation_id,
-                        "searchRoute":turn.search().map(|c| c.route(&turn.shared.target.config)),
-                        "error":e.to_string()
-                    }),
-                )
-                .await;
+                turn.search_failed(&op, &e.to_string()).await;
                 Err(AgentError::Tool(e.to_string()))
             }
         }
@@ -154,9 +145,10 @@ impl SearchTool {
             &json!({"type":"search_started","turnId":turn.id,"provider":route.direct_executor(),
             "searchRoute":route,"attemptId":request,"callId":call_id,"operation":name,"input":args}),
         ).await;
-        let mut activity = route.activity(u64::from(!read), None);
-        if read {
-            activity.executor = route.direct_executor();
+        turn.search_in_flight.store(true, Ordering::Release);
+        let mut activity = route.activity(0, None);
+        if !read && matches!(cfg.mode, Mode::Host | Mode::Independent) {
+            activity.observed_calls = Some(1);
         }
         let mut searches = None;
         let response = match cfg.mode {
@@ -175,21 +167,23 @@ impl SearchTool {
                 result
             }),
             Mode::Independent | Mode::CodingPlan => {
-                searches = Some(u64::from(!read));
-                independent::query(target, cfg, read, item)
+                independent::query(target, cfg, read, item, &mut activity)
                     .await
                     .and_then(|raw| {
                         if target.contains_secret(&raw) {
                             return Err("search service echoed private credential material".into());
                         }
-                        independent::results(cfg, request, call_id, read, item, raw)
+                        let output = independent::results(cfg, request, call_id, read, item, raw)?;
+                        searches = Some(u64::from(!read));
+                        activity.executor = route.direct_executor();
+                        Ok(output)
                     })
             }
             _ => return Err("invalid search route".into()),
         };
         let usage = Counts {
             searches,
-            page_reads: Some(u64::from(read)),
+            page_reads: (!read || response.is_ok()).then_some(u64::from(read)),
             search: Some(activity.clone()),
             ..Default::default()
         };
@@ -197,7 +191,7 @@ impl SearchTool {
             .journal
             .finish_request(&turn.id, request, name, &usage)?;
         write_line(&shared.writer, &event).await;
-        if cfg.mode == Mode::Host && searches.is_some_and(|n| n > 1) {
+        if activity.exceeds_host_grant() {
             turn.fail("host exceeded the one-search grant");
             return Err("host exceeded the one-search grant".into());
         }
@@ -212,19 +206,55 @@ impl SearchTool {
         if serde_json::to_vec(&output)?.len() + 1024 > crate::protocol::MAX_FRAME_BYTES {
             return Err("search result exceeds RPC limit".into());
         }
+        Ok(output)
+    }
+}
+
+impl Turn {
+    pub(crate) async fn search_failed(&self, op: &Operation, error: &str) {
         write_line(
-            &shared.writer,
-            &json!({"type":"search_sources","turnId":turn.id,"data":details,
-            "attemptId":request,"searchRoute":route,"callId":call_id}),
+            &self.shared.writer,
+            &json!({
+                "type":"search_failed","turnId":self.id,"callId":op.tool_call_id,
+                "attemptId":op.operation_id,"operationId":op.operation_id,
+                "searchRoute":self.search().map(|cfg| cfg.route(&self.shared.target.config)),
+                "error":error
+            }),
         )
         .await;
-        write_line(&shared.writer,&json!({"type":"search_completed","turnId":turn.id,"callId":call_id,
-            "attemptId":request,"provider":activity.executor,"searchRoute":route,"data":{"count":sources.len()}})).await;
-        if !read {
-            turn.searched
-                .store(true, std::sync::atomic::Ordering::Release);
+        self.search_in_flight.store(false, Ordering::Release);
+    }
+
+    // The live and recovery paths must make the result durable before the
+    // caller sees a successful search and can stop the runtime.
+    pub(crate) async fn publish_committed_search(&self, meta: &Value) {
+        let Some(details) = meta.get("search") else {
+            return;
+        };
+        self.search_in_flight.store(false, Ordering::Release);
+        if details["searches"].as_u64().is_some_and(|n| n > 0) {
+            self.searched.store(true, Ordering::Release);
         }
-        Ok(output)
+        let route = self
+            .search()
+            .map(|cfg| cfg.route(&self.shared.target.config));
+        write_line(
+            &self.shared.writer,
+            &json!({
+                "type":"search_sources", "turnId":self.id, "data":details,
+                "attemptId":details["attemptId"], "searchRoute":route, "callId":details["callId"]
+            }),
+        )
+        .await;
+        write_line(
+            &self.shared.writer,
+            &json!({
+                "type":"search_completed","turnId":self.id,"callId":details["callId"],
+                "attemptId":details["attemptId"],"provider":details["provider"],"searchRoute":route,
+                "data":{"count":details["sources"].as_array().map_or(0,Vec::len)}
+            }),
+        )
+        .await;
     }
 }
 

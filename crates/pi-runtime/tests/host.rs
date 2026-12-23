@@ -2367,6 +2367,7 @@ async fn auto_uses_native_first_and_stops_if_vendor_exceeds_a_grant() {
         .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
         .await;
     assert_eq!(totals["usage"]["searches"]["known"], 3);
+    assert_eq!(end["search"]["executed"], true);
     let record = &totals["usage"]["searchActivity"][0]["search"];
     assert_eq!(record["route"], "native");
     assert_eq!(record["executor"], "openai");
@@ -2784,4 +2785,203 @@ async fn auto_never_sends_a_failed_native_query_to_the_fallback_and_zero_disable
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn host_search_overrun_stops_reserved_writes_across_restart() {
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"host"},"maxSearches":1});
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("search then apply").await;
+    let (socket, _, _) = f.request().await;
+    let mut calls = search_calls(1);
+    let mut write = tool()["choices"][0]["delta"]["tool_calls"][0].clone();
+    write["index"] = json!(1);
+    calls["choices"][0]["delta"]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(write);
+    chat(socket, vec![calls]).await;
+    let req = p.wait("external_tool_request").await;
+    assert_eq!(req["toolName"], "web_search");
+    p.ok(json!({"type":"external_tool_response","requestId":req["requestId"],
+        "result":{"content":[],"structuredContent":{"provider":"fixture","searches":2,"sources":[]}}})).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed");
+    assert_eq!(end["search"]["executed"], true);
+    p.stop().await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    let resumed = p.ok(json!({"type":"resume_pending"})).await;
+    assert_eq!(resumed["resumed"], false);
+    let usage = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    assert_eq!(usage["usage"]["searches"]["known"], 2);
+    let history = p.ok(json!({"type":"get_messages"})).await;
+    assert_eq!(history["messages"][3]["toolName"], "apply");
+    assert_eq!(history["messages"][3]["isError"], true);
+    assert!(!p.seen.iter().any(|e| e["type"] == "external_tool_request"));
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn abort_closes_the_active_search_once_and_keeps_usage_unknown() {
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"host"},"maxSearches":1});
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("query").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let started = p.wait("search_started").await;
+    p.wait("external_tool_request").await;
+    p.ok(json!({"type":"abort"})).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "aborted");
+    let terminals = p
+        .seen
+        .iter()
+        .filter(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("search_completed" | "search_failed")
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["type"], "search_failed");
+    assert_eq!(terminals[0]["attemptId"], started["attemptId"]);
+    assert_eq!(terminals[0]["callId"], started["callId"]);
+    let usage = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    assert_eq!(
+        usage["usage"]["searches"],
+        json!({"known":0,"unknownRequests":1})
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn rejected_coding_plan_handshake_does_not_report_a_search() {
+    let mut f = Fixture::new("openai-completions", "zai").await;
+    f.config["plan"] = json!("coding");
+    f.config["search"] = json!({"mode":"codingPlan","provider":"zai","independentReason":"notSupported",
+        "shareCredential":true,"endpoint":format!("http://{}/mcp",f.listener.local_addr().unwrap())});
+    let mut p = Peer::spawn(&f, true).await;
+    p.prompt("query").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let start = p.wait("search_started").await;
+    let (socket, _, init) = f.request().await;
+    assert_eq!(init["method"], "initialize");
+    respond(
+        socket,
+        200,
+        "application/json",
+        &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":"unsupported"}})
+            .to_string(),
+    )
+    .await;
+    let failed = p.wait("search_failed").await;
+    let (socket, _, body) = f.request().await;
+    assert!(body["messages"].is_array());
+    finish(socket, "unavailable").await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["search"]["executed"], false);
+    let usage = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    assert_eq!(
+        usage["usage"]["searches"],
+        json!({"known":0,"unknownRequests":1})
+    );
+    assert_eq!(
+        usage["usage"]["searchActivity"][0]["search"]["observedCalls"],
+        0
+    );
+    assert!(usage["usage"]["searchActivity"][0]["search"]["executor"].is_null());
+    assert_eq!(failed["attemptId"], start["attemptId"]);
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_provider_search_cannot_hide_reported_usage_or_allow_a_write() {
+    for reported in [true, false] {
+        let mut f = Fixture::new("openai-responses", "openai").await;
+        f.config["search"] = json!({"mode":"native","provider":"openai","maxSearches":0});
+        let mut p = Peer::spawn(&f, false).await;
+        p.register().await;
+        p.prompt("offline").await;
+        let (socket, _, body) = f.request().await;
+        assert!(!body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "web_search"));
+        let call = json!({"id":"host","type":"function_call","name":"apply","call_id":"abc","status":"completed","arguments":"{\"n\":7}"});
+        let mut response = json!({"id":"resp","status":"completed","output":[call]});
+        let expected = if reported {
+            response["tool_usage"] = json!({"web_search":{"num_requests":2}});
+            2
+        } else {
+            response["output"].as_array_mut().unwrap().insert(
+                0,
+                json!({"type":"web_search_call","id":"ws","status":"completed",
+            "action":{"type":"search","query":"unsolicited","sources":[]}}),
+            );
+            1
+        };
+        events(
+            socket,
+            vec![json!({"type":"response.completed","response":response})],
+        )
+        .await;
+        let event = p.wait("request_usage").await;
+        assert_eq!(event["usage"]["searches"], expected);
+        if !reported {
+            assert!(event["usage"]["search"]["reportedSearches"].is_null());
+        }
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["outcome"], "failed");
+        assert_eq!(
+            end["search"],
+            json!({"enabled":false,"executed":true,"sourceCount":0})
+        );
+        assert!(!p.seen.iter().any(|e| e["type"] == "external_tool_request"));
+        let usage = p
+            .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+            .await;
+        assert_eq!(usage["usage"]["searches"]["known"], expected);
+        p.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn completed_search_is_readable_when_process_stops_at_the_receipt() {
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"host"},"maxSearches":1});
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("research").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let req = p.wait("external_tool_request").await;
+    p.ok(
+        json!({"type":"external_tool_response","requestId":req["requestId"],"result":{
+        "content":[],"structuredContent":{"provider":"Test","searches":1,
+        "sources":[{"title":"Saved","url":"https://example.org/saved"}]}}}),
+    )
+    .await;
+    let done = p.wait("search_completed").await;
+    p.child.kill().await.unwrap();
+    p.child.wait().await.unwrap();
+    let mut p = Peer::spawn(&f, false).await;
+    let pending = p.ok(json!({"type":"get_pending_operations"})).await;
+    assert_eq!(pending["operations"], json!([]));
+    let saved = p.ok(json!({"type":"get_messages"})).await;
+    let record = &saved["messages"][2]["details"]["search"];
+    assert_eq!(record["attemptId"], done["attemptId"]);
+    assert_eq!(record["sources"][0]["url"], "https://example.org/saved");
+    p.stop().await;
 }

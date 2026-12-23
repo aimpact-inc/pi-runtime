@@ -79,7 +79,7 @@ impl AgentEmitter for Emitter {
 }
 
 impl Turn {
-    fn commit_message(&self, message: &AgentMessage) -> Result<()> {
+    async fn commit_message(&self, message: &AgentMessage) -> Result<()> {
         let db = &self.shared.journal;
         let meta = match message {
             AgentMessage::Assistant(a) => {
@@ -133,12 +133,16 @@ impl Turn {
             &meta,
             |name| self.registry.safe.contains(name),
             queued.as_deref(),
-        )
+        )?;
+        if matches!(message, AgentMessage::ToolResult(_)) {
+            self.publish_committed_search(&meta).await;
+        }
+        Ok(())
     }
 
     async fn emit_event(&self, event: AgentEvent) -> Result<()> {
         if let AgentEvent::MessageEnd { message, .. } = &event {
-            self.commit_message(message)?;
+            self.commit_message(message).await?;
         }
         let keep_thinking = self.shared.target.config.stream_reasoning;
         let mut msg = match &event {

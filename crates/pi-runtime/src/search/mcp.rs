@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::bounded;
+use super::{bounded, Activity};
 use crate::Result;
 use serde_json::{json, Value};
 
@@ -13,6 +13,7 @@ pub(super) async fn call(
     url: &str,
     service: Service<'_>,
     item: &str,
+    activity: &mut Activity,
 ) -> Result<Value> {
     let (names, arguments): (&[&str], Value) = match service {
         Service::CodingPlan { read: true, .. } => {
@@ -50,6 +51,10 @@ pub(super) async fn call(
         }
         if id != 1 {
             req = req.header("MCP-Protocol-Version", "2025-06-18");
+        }
+        // Initialization and discovery reserve the operation but do not search.
+        if id == 4 && !matches!(service, Service::CodingPlan { read: true, .. }) {
+            activity.observed_calls = Some(1);
         }
         let response = req.send().await.map_err(|_| "MCP transport error")?;
         if id == 1 {

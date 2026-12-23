@@ -91,6 +91,12 @@ pub(crate) struct Activity {
     pub upstream_requests: Vec<Upstream>,
 }
 
+impl Activity {
+    pub fn exceeds_host_grant(&self) -> bool {
+        self.route.route == Mode::Host && self.reported_searches.is_some_and(|n| n > 1)
+    }
+}
+
 impl Route {
     pub fn direct_executor(&self) -> Option<String> {
         self.protocol_provider

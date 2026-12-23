@@ -24,6 +24,7 @@ pub(super) async fn search(
         &url,
         mcp::Service::Magpie { attempt },
         query,
+        activity,
     )
     .await;
     attach_gateway_evidence(target, origin, attempt, activity).await;

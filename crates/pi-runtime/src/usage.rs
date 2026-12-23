@@ -146,6 +146,13 @@ pub(crate) struct Totals {
 }
 
 impl Totals {
+    pub(crate) fn rejected_host_search(&self) -> Option<&str> {
+        self.search_activity
+            .iter()
+            .find(|entry| entry.search.exceeds_host_grant())
+            .map(|entry| entry.attempt_id.as_str())
+    }
+
     fn add(&mut self, attempt: &str, kind: &str, u: Counts) {
         self.requests += 1;
         if !matches!(kind, "web_search" | "web_read") {
@@ -181,7 +188,10 @@ impl Totals {
                 page_reads: u.page_reads,
             });
         }
-        if matches!(kind, "web_search" | "native_search" | "gateway_search") {
+        if matches!(kind, "web_search" | "native_search" | "gateway_search")
+            || observed > 0
+            || u.searches.is_some_and(|n| n > 0)
+        {
             self.budget_used = self.budget_used.saturating_add(
                 u.searches
                     .unwrap_or(0)

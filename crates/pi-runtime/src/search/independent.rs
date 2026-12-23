@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Explicit same-vendor HTTP or Coding Plan search.
-use super::{bounded, mcp, web_url, Mode, SearchConfig, SearchTerms, Source, Vendor};
+use super::{bounded, mcp, web_url, Activity, Mode, SearchConfig, SearchTerms, Source, Vendor};
 use crate::{config::Target, Result};
 use serde_json::{json, Value};
 
@@ -9,6 +9,7 @@ pub(super) async fn query(
     cfg: &SearchConfig,
     read: bool,
     item: &str,
+    activity: &mut Activity,
 ) -> Result<Value> {
     let url = if read {
         cfg.read_endpoint.as_deref()
@@ -44,6 +45,7 @@ pub(super) async fn query(
                 url,
                 mcp::Service::CodingPlan { key, read },
                 item,
+                activity,
             )
             .await
         }
