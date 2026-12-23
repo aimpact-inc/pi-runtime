@@ -1,0 +1,58 @@
+name: Manual Cross-Platform Verification (R11)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Check workspace targets
+        run: cargo check --workspace --all-targets --locked
+      - name: Clippy pi-runtime
+        run: cargo clippy -p pi-runtime --all-targets --no-deps --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build release binary
+        run: cargo build --release --locked -p pi-runtime
+      - name: Smoke check and measure binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/pi-runtime"
+          if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+          echo "binary=${BIN}"
+          ls -la "${BIN}"
+          echo "raw_bytes=$(wc -c < "${BIN}" | tr -d ' ')"
+          echo "gzip_bytes=$(gzip -n -9 -c "${BIN}" | wc -c | tr -d ' ')"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${BIN}"
+          else
+            shasum -a 256 "${BIN}"
+          fi
+          "${BIN}" --list-providers | head -n 5
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Check licenses, sources, and bans
+        run: cargo deny --locked check licenses sources bans
