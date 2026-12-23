@@ -9,9 +9,12 @@ use crate::{
     writer::write_line,
     Result,
 };
-use rpi_ai::{provider::ProviderExchange, AiError, Api};
+use rpi_ai::{
+    provider::ProviderExchange, providers::openai_responses::response_error_payload, AiError, Api,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 
 /// What a failed request means. This one value decides the retry and the
@@ -120,6 +123,7 @@ impl Fault {
         let has = |known: &[&str]| codes.iter().any(|code| known.contains(&code.as_str()));
         if status == Some(429)
             || has(&[
+                "rate_limit",
                 "rate_limit_exceeded",
                 "rate_limit_error",
                 "slow_down",
@@ -575,12 +579,16 @@ impl ProviderExchange for Exchange {
         {
             state.counts.searches = Some(n);
         }
-        if v.get("error").is_some_and(|e| !e.is_null())
-            || matches!(kind, "error" | "response.failed")
-        {
-            let error = v.get("response").unwrap_or(v);
-            state.code = safe_error_code(error);
-            state.fault = Some(self.classify(None, error));
+        let error = match api {
+            Api::OpenaiResponses => response_error_payload(kind, v),
+            _ if kind == "error" || v.get("error").is_some_and(|e| !e.is_null()) => {
+                Some(Cow::Borrowed(v))
+            }
+            _ => None,
+        };
+        if let Some(error) = error {
+            state.code = safe_error_code(&error);
+            state.fault = Some(self.classify(None, &error));
         }
         if let Some(collector) = &mut state.search {
             collector.observe(kind, v);

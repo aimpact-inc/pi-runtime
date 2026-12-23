@@ -2292,6 +2292,69 @@ async fn failed_turns_report_a_typed_reason() {
 }
 
 #[tokio::test]
+async fn responses_failure_frames_drive_the_same_recovery_as_http_errors() {
+    let mut f = Fixture::new("openai-responses", "openai").await;
+    f.config["maxRetries"] = json!(0);
+    for (id, frames, failure) in [
+        (
+            "nested",
+            vec![json!({"type":"response.done","response":{"status":"failed",
+            "error":{"code":"context_length_exceeded"}}})],
+            json!({"kind":"context_overflow","providerCode":"context_length_exceeded","retryable":false}),
+        ),
+        (
+            "status",
+            vec![
+                json!({"type":"response.code_interpreter_call_code.done","code":"rate_limit"}),
+                json!({"type":"response.failed","response":{"status":"failed"}}),
+            ],
+            json!({"kind":"other","retryable":false}),
+        ),
+        (
+            "eof",
+            vec![json!({"type":"response.created","response":{"status":"in_progress"}})],
+            json!({"kind":"connection","retryable":true}),
+        ),
+    ] {
+        f.config["sessionId"] = json!(id);
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("go").await;
+        events(f.request().await.0, frames).await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["failure"], failure, "{id}: {end}");
+        if id == "nested" {
+            assert!(p
+                .seen
+                .iter()
+                .any(|e| e["type"] == "compaction_end" && e["success"] == false));
+        }
+        p.stop().await;
+    }
+
+    f.config["sessionId"] = json!("rate");
+    f.config["maxRetries"] = json!(1);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("go").await;
+    events(
+        f.request().await.0,
+        vec![json!({"type":"response.failed",
+        "response":{"status":"failed","error":null},"error":{"code":"rate_limit_exceeded"}})],
+    )
+    .await;
+    assert_eq!(p.wait("retry_scheduled").await["attempt"], 1);
+    events(
+        f.request().await.0,
+        vec![json!({"type":"error","code":"rate_limit","message":"busy"})],
+    )
+    .await;
+    assert_eq!(
+        p.wait("agent_settled").await["failure"],
+        json!({"kind":"rate_limit","providerCode":"rate_limit","retryable":true})
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn first_message_overflow_keeps_the_original_failure_without_a_summary_request() {
     let mut f = Fixture::new("openai-completions", "local").await;
     f.config["maxRetries"] = json!(0);

@@ -112,7 +112,7 @@ Registration refuses what the validator cannot check, instead of ignoring it:
 
 `format` is an annotation in 2020-12 and is checked in the older drafts. For 2020-12 tuples use `prefixItems` for the fixed positions, `items` for the remainder and `unevaluatedItems` to restrict entries left over after applying subschemas. External calls use the original JSON values before authorization and again at execution, including recovery. An integer slot rejects a string such as `"5"`. The host only receives a request for valid arguments.
 
-When a definition or its schema is refused, no tool of the batch is registered and the error names the first refused tool, for example `external tool "save": ...`.
+When a definition or its schema is refused, no tool of the batch is registered and the error names a refused tool, for example `external tool "save": ...`. When several tools are invalid, the order of diagnostics is unspecified.
 
 ## Failure reason
 
@@ -136,7 +136,7 @@ When a definition or its schema is refused, no tool of the batch is registered a
 | `rate_limit` | Too many requests for now |
 | `model_not_found` | The model does not exist, or the account cannot use it |
 | `context_overflow` | The input does not fit. The runtime already tried one compaction where the history allowed it |
-| `connection` | No connection, or the response was cut off |
+| `connection` | No connection, or the response was cut off (including an EOF before a Responses terminal event) |
 | `timeout` | No complete response in time |
 | `other` | Everything else, including a failed TLS verification and failures that no model request caused |
 
