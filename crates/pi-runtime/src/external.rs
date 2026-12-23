@@ -97,6 +97,7 @@ fn check_keywords(root: &Value, schemas: &[&Value]) -> Result<(), AgentError> {
 fn check_refs(root: &Value) -> Result<(), AgentError> {
     const MAX_NODES: usize = 4096;
     const MAX_EXPANDED_NODES: usize = 16384;
+    const MAX_REPEATED_CHECKS: usize = 16 * MAX_EXPANDED_NODES;
     const MAX_DEPTH: usize = 64;
 
     // A node is an actual schema, not an arbitrary JSON object. In particular,
@@ -316,7 +317,10 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
     // To learn what the subschemas for the same instance evaluated, an
     // unevaluated* keyword validates them again and walks down into each. Below
     // another such keyword this repeats at every level, so a chain of a few
-    // hundred bytes never finishes a call. `walks` bounds that second pass.
+    // hundred bytes never finishes a call. `walks` is that second pass, and
+    // `checks` everything one validation does. Both are upper bounds, so their
+    // limit is larger than the one for the expansion.
+    let mut checks = vec![1usize; schemas.len()];
     let mut walks = vec![1usize; schemas.len()];
     let mut colors = vec![0u8; schemas.len()];
     let mut costs = vec![1usize; schemas.len()];
@@ -333,9 +337,11 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                     .iter()
                     .any(|key| schemas[*node].get(key).is_some())
                 {
-                    costs[*node] = costs[*node].saturating_add(walks[*node]);
-                    if costs[*node] > MAX_EXPANDED_NODES {
-                        return Err(invalid("external tool schema exceeds expansion budget"));
+                    checks[*node] = checks[*node].saturating_add(walks[*node]);
+                    if checks[*node] > MAX_REPEATED_CHECKS {
+                        return Err(invalid(
+                            "external tool schema exceeds the budget for nested unevaluated keywords",
+                        ));
                     }
                 }
                 colors[*node] = 2;
@@ -357,9 +363,10 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                 continue;
             }
             costs[*node] = costs[*node].saturating_add(costs[child]);
+            checks[*node] = checks[*node].saturating_add(checks[child]);
             if again {
                 walks[*node] = walks[*node]
-                    .saturating_add(costs[child])
+                    .saturating_add(checks[child])
                     .saturating_add(walks[child]);
             }
             depths[*node] = depths[*node].max(depths[child] + 1);
@@ -901,32 +908,55 @@ mod tests {
 
         // Nested on one instance, validation repeats at every level. Nested
         // through object members it does not.
-        type Nest = fn(Value) -> Value;
-        let shapes: [(Nest, usize, bool); 4] = [
-            (|v| json!({"allOf":[v],"unevaluatedProperties":{}}), 4, true),
+        let chain = |levels, nest: fn(Value) -> Value| (0..levels).fold(json!({}), |v, _| nest(v));
+        // A flattened tagged enum with `deny_unknown_fields`, as schemars writes
+        // it: `nested` of its 10 variants flatten the next level.
+        let tagged = |levels: usize, nested: usize| {
+            let level = |level: usize| {
+                let variant = |i: usize| {
+                    let mut variant = json!({"type":"object","required":[format!("t{level}")],
+                        "properties":{format!("t{level}"):{"const":i},"a":{"type":"integer"}}});
+                    if level + 1 < levels && i < nested {
+                        variant["$ref"] = json!(format!("#/$defs/l{}", level + 1));
+                    }
+                    variant
+                };
+                json!({"oneOf":(0..10).map(variant).collect::<Vec<_>>(),"unevaluatedProperties":false})
+            };
+            let defs = (0..levels).map(|n| (format!("l{n}"), level(n)));
+            json!({"$ref":"#/$defs/l0","$defs":defs.collect::<serde_json::Map<_, _>>()})
+        };
+        let schemas = [
             (
-                |v| json!({"allOf":[v],"unevaluatedProperties":{}}),
-                16,
-                false,
-            ),
-            (|v| json!({"anyOf":[v],"unevaluatedItems":{}}), 16, false),
-            (
-                |v| json!({"properties":{"a":v},"unevaluatedProperties":false}),
-                16,
+                chain(8, |v| json!({"allOf":[v],"unevaluatedProperties":{}})),
                 true,
             ),
+            (
+                chain(16, |v| json!({"allOf":[v],"unevaluatedProperties":{}})),
+                false,
+            ),
+            (
+                chain(16, |v| json!({"anyOf":[v],"unevaluatedItems":{}})),
+                false,
+            ),
+            (
+                chain(
+                    16,
+                    |v| json!({"properties":{"a":v},"unevaluatedProperties":false}),
+                ),
+                true,
+            ),
+            (tagged(6, 1), true),
+            (tagged(4, 2), true),
         ];
-        for (nest, depth, accepted) in shapes {
+        for (mut schema, accepted) in schemas {
+            schema["$schema"] = json!(DRAFT_2020_12);
+            schema["type"] = json!("object");
             let mut def = definition();
-            def.input_schema = (0..depth).fold(json!({}), |v, _| nest(v));
-            def.input_schema["$schema"] = json!(DRAFT_2020_12);
-            def.input_schema["type"] = json!("object");
-            match validate_external_tool_definitions(&[def], &[]) {
-                Ok(()) => assert!(accepted, "depth {depth}"),
-                Err(error) => {
-                    assert!(!accepted && error.to_string().contains("budget"), "{error}");
-                }
-            }
+            def.input_schema = schema;
+            let result = validate_external_tool_definitions(&[def.clone()], &[]);
+            let refused = result.is_err_and(|error| error.to_string().contains("budget"));
+            assert_eq!(refused, !accepted, "{}", def.input_schema);
         }
     }
 
