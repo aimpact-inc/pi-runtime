@@ -4,6 +4,8 @@ name: Package Release Draft
 # release. Publishing the draft, which creates the tag, stays with the owner.
 on:
   workflow_dispatch:
+  push:
+    branches: [claude/project-thread-5spsu2]
 
 permissions:
   contents: read
