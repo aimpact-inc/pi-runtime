@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! Concrete providers. Mirrors `packages/ai/src/api/*` + the in-tree faux
 //! provider (`packages/agent/src/faux.ts`, hoisted here so every crate's tests
 //! can reuse it without depending on `pi-agent`).
@@ -9,6 +10,9 @@ pub mod faux;
 
 #[cfg(feature = "providers")]
 pub mod anthropic;
+
+#[cfg(feature = "providers")]
+pub mod google;
 
 #[cfg(feature = "providers")]
 pub mod openai_completions;
@@ -88,3 +92,53 @@ pub(crate) const DELTA_FLUSH_BYTES: usize = 64;
 /// imperceptible.
 #[cfg(feature = "providers")]
 pub(crate) const DELTA_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+
+#[cfg(feature = "providers")]
+fn openai_auth_header(name: &str) -> bool {
+    ["authorization", "x-api-key", "api-key"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
+}
+
+#[cfg(feature = "providers")]
+fn apply_openai_key(
+    provider: &str,
+    headers: &mut std::collections::BTreeMap<String, String>,
+    key: Option<String>,
+) {
+    if let Some(key) = key {
+        headers.retain(|name, _| !openai_auth_header(name));
+        if provider == "azure-openai" {
+            headers.insert("api-key".into(), key);
+        } else {
+            headers.insert("authorization".into(), format!("Bearer {key}"));
+        }
+    }
+}
+
+// Some OpenAI-compatible services use versioned bases such as /api/v3.
+#[cfg(feature = "providers")]
+fn openai_endpoint(base: &str, method: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with(&format!("/{method}")) {
+        return base.to_owned();
+    }
+    if base.rsplit('/').next().is_some_and(is_version_segment) {
+        format!("{base}/{method}")
+    } else {
+        format!("{base}/v1/{method}")
+    }
+}
+
+#[cfg(feature = "providers")]
+fn is_version_segment(segment: &str) -> bool {
+    let Some(digits) = segment.strip_prefix('v') else {
+        return false;
+    };
+    let digit_count = digits.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    digit_count > 0
+        && digits
+            .chars()
+            .skip(digit_count)
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}

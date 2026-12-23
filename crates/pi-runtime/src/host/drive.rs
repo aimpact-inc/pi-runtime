@@ -23,6 +23,9 @@ pub(super) fn project_record(record: &Record) -> Value {
         if !record.metadata["search"].is_null() {
             value["sources"] = record.metadata["search"]["sources"].clone();
             value["citations"] = record.metadata["search"]["citations"].clone();
+            if let Some(entry) = record.metadata["search"].get("searchEntryPoint") {
+                value["searchEntryPoint"] = entry.clone();
+            }
         }
     }
     strip_private(&mut value);

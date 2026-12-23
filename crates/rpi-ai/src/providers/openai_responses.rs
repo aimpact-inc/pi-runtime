@@ -122,17 +122,13 @@ where
         }
     }
     let key = resolve_api_key(provider_key, opts, allow_env_api_key);
-    apply_api_key(&mut headers, key);
+    super::apply_openai_key(&model.provider, &mut headers, key);
     let anonymous = !allow_env_api_key
         && opts
             .exchange
             .as_ref()
             .is_some_and(|e| e.permits_anonymous());
-    if !anonymous
-        && !headers.keys().any(|name| {
-            name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
-        })
-    {
+    if !anonymous && !headers.keys().any(|name| super::openai_auth_header(name)) {
         return Err("No API key".to_string());
     }
 
@@ -1273,16 +1269,6 @@ fn resolve_api_key_with_env(
         .or_else(|| allow_env_api_key.then(read_env_api_key).flatten())
 }
 
-fn apply_api_key(
-    headers: &mut std::collections::BTreeMap<String, String>,
-    api_key: Option<String>,
-) {
-    if let Some(key) = api_key {
-        headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-        headers.insert("authorization".into(), format!("Bearer {key}"));
-    }
-}
-
 async fn run_stream(
     p: &mut AssistantMessageEventStreamProducer,
     http: reqwest::Client,
@@ -1790,6 +1776,7 @@ fn build_request_with_summary(
                 }
             }
             Message::Assistant(assistant) => {
+                let item_start = input.len();
                 let message_index = assistant_message_index;
                 assistant_message_index = assistant_message_index.saturating_add(1);
                 flush_pending_tool_results(&mut input, &mut pending, &mut completed, &index);
@@ -1898,6 +1885,17 @@ fn build_request_with_summary(
                         }
                         _ => {}
                     }
+                }
+                // Some providers sign the full server-tool sequence. Preserve its
+                // item order while retaining the function/result index above.
+                if let Some(items) = opts
+                    .exchange
+                    .as_ref()
+                    .and_then(|e| e.assistant_replay(message_index))
+                    .and_then(Value::as_array)
+                {
+                    input.truncate(item_start);
+                    input.extend(items.iter().cloned());
                 }
             }
             Message::ToolResult(result) => {
@@ -2410,12 +2408,7 @@ fn response_incomplete_reason<'a>(response: &'a Value, event: &'a Value) -> Opti
         })
 }
 fn responses_url(base: &str) -> String {
-    let b = base.trim_end_matches('/');
-    if b.ends_with("/v1") {
-        format!("{b}/responses")
-    } else {
-        format!("{b}/v1/responses")
-    }
+    super::openai_endpoint(base, "responses")
 }
 fn supports_strict_mode(model: &Model) -> bool {
     match model.compat.as_ref() {
@@ -2902,7 +2895,7 @@ mod tests {
             Some("official-openai-key".into())
         });
         let mut headers = BTreeMap::from([("authorization".into(), "Bearer gateway-key".into())]);
-        apply_api_key(&mut headers, resolved);
+        super::super::apply_openai_key("custom", &mut headers, resolved);
 
         assert!(
             !env_read.get(),

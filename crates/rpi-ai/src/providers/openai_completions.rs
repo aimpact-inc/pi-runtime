@@ -115,7 +115,7 @@ where
             crate::provider::set_http_header(&mut headers, name, Some(value));
         }
     }
-    apply_api_key(&mut headers, api_key);
+    super::apply_openai_key(&model.provider, &mut headers, api_key);
     // Identify rpi on provider requests (native `getPiUserAgent`), unless the
     // caller/model already set a User-Agent.
     crate::http::ensure_user_agent(&mut headers);
@@ -561,33 +561,7 @@ fn user_content(content: &UserContent) -> Value {
 }
 
 fn chat_completions_url(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    // Pi-compatible configs commonly use either a host root (append `/v1`)
-    // or a provider-specific versioned root such as `/api/coding/v3` (append
-    // only `/chat/completions`). Do not turn the latter into `/v3/v1/...`.
-    if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else if base
-        .rsplit('/')
-        .next()
-        .is_some_and(|segment| is_version_segment(segment))
-    {
-        format!("{base}/chat/completions")
-    } else {
-        format!("{base}/v1/chat/completions")
-    }
-}
-
-fn is_version_segment(segment: &str) -> bool {
-    let Some(digits) = segment.strip_prefix('v') else {
-        return false;
-    };
-    let digit_count = digits.chars().take_while(|ch| ch.is_ascii_digit()).count();
-    digit_count > 0
-        && digits
-            .chars()
-            .skip(digit_count)
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    super::openai_endpoint(base_url, "chat/completions")
 }
 
 fn compat(model: &Model) -> Option<&crate::model::OpenaiCompletionsCompat> {
@@ -695,9 +669,7 @@ fn max_tokens_field(model: &Model) -> &'static str {
 }
 
 fn has_auth_header(headers: &BTreeMap<String, String>) -> bool {
-    headers.keys().any(|name| {
-        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
-    })
+    headers.keys().any(|name| super::openai_auth_header(name))
 }
 
 fn resolve_api_key(
@@ -722,13 +694,6 @@ fn resolve_api_key_with_env(
         .clone()
         .or_else(|| provider_key.clone())
         .or_else(|| allow_env_api_key.then(read_env_api_key).flatten())
-}
-
-fn apply_api_key(headers: &mut BTreeMap<String, String>, api_key: Option<String>) {
-    if let Some(key) = api_key {
-        headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-        headers.insert("authorization".into(), format!("Bearer {key}"));
-    }
 }
 
 struct ToolState {
@@ -1574,7 +1539,7 @@ mod tests {
             Some("official-openai-key".into())
         });
         let mut headers = BTreeMap::from([("authorization".into(), "Bearer gateway-key".into())]);
-        apply_api_key(&mut headers, resolved);
+        super::super::apply_openai_key("custom", &mut headers, resolved);
 
         assert!(
             !env_read.get(),

@@ -24,14 +24,32 @@ fn size(records: &[Record]) -> u64 {
     records
         .iter()
         .map(|r| {
-            let text = serde_json::to_string(&r.message).unwrap_or_default();
-            let replay = &r.metadata["search"]["replay"];
-            let opaque = if replay.is_null() {
+            let replay = r
+                .metadata
+                .get("providerReplay")
+                .unwrap_or(&r.metadata["search"]["replay"]);
+            let wire_bytes = if replay.is_null() {
                 0
             } else {
                 replay.to_string().len()
             };
-            (text.len() + opaque).div_ceil(4) as u64
+            // Signed Gemini parts and Responses items replace the normalized
+            // assistant on the wire. Chat extensions accompany it instead.
+            let replaces_message = !replay.is_null()
+                && r.message.as_assistant().is_some_and(|a| {
+                    matches!(
+                        a.api,
+                        rpi_ai::Api::GoogleGenerativeAi
+                            | rpi_ai::Api::AnthropicMessages
+                            | rpi_ai::Api::OpenaiResponses
+                    )
+                });
+            let text_bytes = if replaces_message {
+                0
+            } else {
+                serde_json::to_vec(&r.message).unwrap_or_default().len()
+            };
+            (text_bytes + wire_bytes).div_ceil(4) as u64
         })
         .sum()
 }

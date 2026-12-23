@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{SearchTerms, Source, Vendor};
+use rpi_ai::Api;
+mod compatible;
+mod google;
 use crate::{writer::RpcWriter, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -8,6 +11,8 @@ use std::collections::{BTreeMap, HashSet};
 /// streaming search progress is not the signed history required on the next turn.
 pub(crate) struct Collector {
     vendor: Vendor,
+    api: Api,
+    grounding: google::Grounding,
     turn: String,
     attempt: String,
     writer: RpcWriter,
@@ -27,9 +32,11 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    pub fn new(vendor: Vendor, turn: &str, attempt: &str, writer: RpcWriter) -> Self {
+    pub fn new(vendor: Vendor, api: Api, turn: &str, attempt: &str, writer: RpcWriter) -> Self {
         Self {
             vendor,
+            api,
+            grounding: google::Grounding::default(),
             turn: turn.into(),
             attempt: attempt.into(),
             writer,
@@ -111,7 +118,7 @@ impl Collector {
         if !terminal {
             return;
         }
-        if self.vendor == Vendor::Openai && item["status"] != "completed" {
+        if self.api == Api::OpenaiResponses && item["status"] != "completed" {
             self.finish(id, &[], true);
             return;
         }
@@ -159,8 +166,37 @@ impl Collector {
             }
         }
         if kind == "response.completed" {
+            if self.vendor == Vendor::Xai {
+                if let Some(urls) = v["response"]["citations"].as_array() {
+                    // xAI's response-wide list is not tied to any one search call.
+                    let sources = urls
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|url| {
+                            Source::from_item(self.vendor, &self.attempt, None, &json!({"url":url}))
+                        })
+                        .filter(|s| s.url.is_some())
+                        .collect::<Vec<_>>();
+                    if !sources.is_empty() {
+                        self.event(
+                            "search_sources",
+                            &self.attempt,
+                            json!({"scope":"response","sources":sources}),
+                        );
+                        self.sources.extend(sources);
+                    }
+                }
+            }
             if let Some(items) = v["response"]["output"].as_array() {
-                for item in items {
+                if matches!(self.vendor, Vendor::Deepseek | Vendor::Xai)
+                    && items.iter().any(|i| i["type"] == "web_search_call")
+                {
+                    self.replay = v["response"]["output"].clone();
+                }
+                for (index, item) in items.iter().enumerate() {
+                    if self.vendor == Vendor::Perplexity && item["type"] == "search_results" {
+                        self.perplexity_results(item, index);
+                    }
                     if item["type"] == "web_search_call" {
                         self.action(item, true);
                     }
@@ -248,10 +284,16 @@ impl Collector {
                 let b = &v["content_block"];
                 if b["type"] == "server_tool_use" {
                     if let Some(id) = b["id"].as_str() {
+                        let read =
+                            matches!(b["name"].as_str(), Some("web_fetch" | "deepseek_read_url"))
+                                || matches!(
+                                    b["input"]["action"].as_str(),
+                                    Some("open_page" | "find_in_page" | "read_link")
+                                );
                         self.start(
                             id,
-                            b["name"] == "web_fetch",
-                            b["input"]["query"].as_str().map(SearchTerms::single),
+                            read,
+                            SearchTerms::from_action(&b["input"]).unwrap_or_default(),
                         );
                     }
                 }
@@ -335,24 +377,23 @@ impl Collector {
     }
 
     pub fn observe(&mut self, kind: &str, v: &Value) {
-        match self.vendor {
-            Vendor::Openai => self.responses(kind, v),
-            Vendor::Deepseek => self.deepseek(v),
-            Vendor::Anthropic => self.anthropic(kind, v),
-            Vendor::Zai => {
-                if let Some(items) = v["web_search"].as_array() {
-                    let id = self.attempt.clone();
-                    self.start(&id, false, None);
-                    self.finish(&id, items, false);
-                }
-            }
+        match self.api {
+            Api::OpenaiResponses => self.responses(kind, v),
+            Api::AnthropicMessages => self.anthropic(kind, v),
+            Api::OpenaiCompletions if self.vendor == Vendor::Deepseek => self.deepseek(v),
+            Api::OpenaiCompletions => self.compatible(v),
+            Api::GoogleGenerativeAi => self.google(v),
+            _ => self.failed = true,
         }
     }
 
     pub fn close(&mut self, reply: Option<&mut rpi_ai::AssistantMessage>) -> Result<Value> {
         let success = reply.is_some();
+        if success && self.api == Api::GoogleGenerativeAi {
+            self.finish_google()?;
+        }
         // A terminal model response does not prove that a search finished.
-        if !success || matches!(self.vendor, Vendor::Openai | Vendor::Deepseek) {
+        if !success || self.api != Api::AnthropicMessages {
             for id in self.started.difference(&self.closed) {
                 let reason = if success {
                     "missing_search_result"
@@ -366,12 +407,14 @@ impl Collector {
         if self.failed {
             return Err("provider search failed or returned an invalid result".into());
         }
-        if let Some(message) =
-            reply.filter(|_| self.vendor == Vendor::Deepseek && !self.started.is_empty())
-        {
+        if let Some(message) = reply.filter(|_| {
+            self.vendor == Vendor::Deepseek
+                && self.api == Api::OpenaiCompletions
+                && !self.started.is_empty()
+        }) {
             self.finish_deepseek(message)?;
         }
-        if self.vendor == Vendor::Anthropic
+        if self.api == Api::AnthropicMessages
             && (!self.started.is_empty() || !self.citations.is_empty() || self.paused)
         {
             self.replay = Value::Array(self.blocks.values().cloned().collect());
@@ -388,9 +431,11 @@ impl Collector {
                 json!({"citations":self.citations}),
             );
         }
-        Ok(
-            json!({"provider":self.vendor,"searches":self.searches,"pageReads":self.reads,
-            "sources":self.sources,"citations":self.citations,"replay":self.replay}),
-        )
+        let mut metadata = json!({"provider":self.vendor,"searches":self.searches,"pageReads":self.reads,
+            "sources":self.sources,"citations":self.citations,"replay":self.replay});
+        if let Some(entry) = &self.grounding.entry {
+            metadata["searchEntryPoint"] = entry.clone();
+        }
+        Ok(metadata)
     }
 }
