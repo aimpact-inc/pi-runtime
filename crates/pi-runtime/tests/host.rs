@@ -941,6 +941,7 @@ async fn ready_identifies_the_build_and_the_contract() {
     assert_eq!(ready["contractVersion"], 1);
     let build = &ready["build"];
     assert_eq!(build["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(build["target"], env!("PI_RUNTIME_TARGET"));
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git").args(args).output().ok()?;
         out.status
@@ -950,7 +951,8 @@ async fn ready_identifies_the_build_and_the_contract() {
     // The same question as in build.rs: is this repository ours?
     if git(&["rev-parse", "--show-prefix"]).as_deref() == Some("crates/pi-runtime/") {
         assert_eq!(build["commit"], json!(git(&["rev-parse", "HEAD"])));
-        assert!(build["dirty"].is_boolean(), "{build}");
+        let status = git(&["status", "--porcelain=v1", "--untracked-files=normal"]).unwrap();
+        assert_eq!(build["dirty"], !status.is_empty(), "{build}");
     } else {
         assert!(
             build["commit"].is_null() && build["dirty"].is_null(),

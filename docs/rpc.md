@@ -11,10 +11,10 @@ The next line is `ready`. Its `route` object reports `access`, `provider`, `plan
 `ready.build` identifies the executable, and `ready.contractVersion` the commands, events and fields described here. The contract version rises by one with each incompatible change. The older `version` field belongs to the `rpi` framing.
 
 ```json
-{"type":"ready","version":1,"contractVersion":1,"build":{"version":"0.1.0","commit":"<40 hex digits>","dirty":false}}
+{"type":"ready","version":1,"contractVersion":1,"build":{"version":"0.1.0","target":"aarch64-apple-darwin","commit":"<40 hex digits>","dirty":false}}
 ```
 
-To pin a build, compare `commit` with the expected one and require `dirty` to be `false`. `dirty` is true when a tracked file differed from the commit, or `crates` held a new file. Both are null when the build had no git repository, for example from a source archive.
+Pin the archive digest before starting the process. Check the expected package version, target triple, full commit and RPC contract in `ready`, and require `dirty` to be `false`. Tracked changes, staged files and untracked files visible to Git anywhere in the worktree set `dirty` to true. A build without Git metadata reports null for both `commit` and `dirty`. See [local packaging](distribution.md).
 
 For model selection before opening a session, use [discovery](providers.md#选择与发现). `--list-providers` is local. `--list-models --host-config <absolute path>` accepts the startup credential flag and exits after its `models` frame. It does not open a session or send prompts.
 

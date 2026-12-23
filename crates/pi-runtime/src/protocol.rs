@@ -14,6 +14,7 @@ pub fn build_identity() -> Value {
     let known = !commit.is_empty();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "target": env!("PI_RUNTIME_TARGET"),
         "commit": known.then_some(commit),
         "dirty": known.then_some(env!("PI_RUNTIME_DIRTY") == "true"),
     })
