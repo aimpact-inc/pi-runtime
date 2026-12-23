@@ -8,6 +8,14 @@ For authenticated requests, append `--rpc-startup-credential`. The first line on
 
 The next line is `ready`. Its `route` object reports `access`, `provider`, `plan`, `api`, `model`, `contextWindow` and `maxTokens`. An explicitly anonymous local endpoint skips the credential handshake on all four protocols. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
 
+`ready.build` identifies the executable, and `ready.contractVersion` the commands, events and fields described here. The contract version rises by one with each incompatible change. The older `version` field belongs to the `rpi` framing.
+
+```json
+{"type":"ready","version":1,"contractVersion":1,"build":{"version":"0.1.0","commit":"<40 hex digits>","dirty":false}}
+```
+
+To pin a build, compare `commit` with the expected one and require `dirty` to be `false`. `dirty` is true when a tracked file differed from the commit, or `crates` held a new file. Both are null when the build had no git repository, for example from a source archive.
+
 For model selection before opening a session, use [discovery](providers.md#选择与发现). `--list-providers` is local. `--list-models --host-config <absolute path>` accepts the startup credential flag and exits after its `models` frame. It does not open a session or send prompts.
 
 ### Configuration
