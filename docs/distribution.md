@@ -1,0 +1,58 @@
+# Local runtime packages
+
+The host pins the SHA-256 of the archive and executable, then checks the
+[RPC handshake](rpc.md) before handing over a session. The package version
+comes from Cargo. The commit identifies the exact source. `contractVersion`
+tracks incompatible RPC changes independently of the package version and
+the JSON Lines framing version.
+
+## Build on each target
+
+Start from the same clean Git commit on each machine. Use Python 3.9+,
+stable Rust with the requested target, the platform C toolchain and Git.
+The machine must be able to run the target executable. On Apple Silicon
+the x64 check can run under Rosetta. The default output below is ignored
+by Git. You can also provide a directory outside the checkout.
+
+```sh
+python3 scripts/package_runtime.py build --target aarch64-apple-darwin --out target/dist
+python3 scripts/package_runtime.py build --target x86_64-apple-darwin --out target/dist
+python3 scripts/package_runtime.py build --target x86_64-unknown-linux-gnu --out target/dist
+```
+
+```powershell
+python scripts/package_runtime.py build --target x86_64-pc-windows-msvc --out target/dist
+```
+
+Run only the commands appropriate to each machine. Cargo uses the lockfile.
+After dependencies are cached, set `CARGO_NET_OFFLINE=true` for offline builds.
+Each build checks the binary header, starts the executable with a temporary
+session, checks `ready.build` against Git and the requested target, and
+stops it without a prompt or API credentials. Dirty and unknown builds
+are ineligible.
+
+Each ZIP contains the executable, the project license and notices, upstream
+attribution, `THIRD-PARTY-NOTICES.txt` and a manifest with the SHA-256 of
+each payload. The inventory uses Cargo artifacts for that build, including
+build dependencies. The MIT license omitted from the jsonschema 0.18.3
+crate archive is retained from [its upstream checkout](https://github.com/Stranger6667/jsonschema/blob/11ebbaaececc1830f093dca229a28c0a5ebdf877/LICENSE).
+For dual-licensed Apache-2.0 OR BSL-1.0 packages we select Apache-2.0.
+
+## Check a complete set
+
+Collect the four ZIPs in one directory on a clean checkout of the same
+commit. Assemble once, then verify the files without rewriting the manifests.
+
+```sh
+python3 scripts/package_runtime.py assemble --out target/dist
+python3 scripts/package_runtime.py verify --out target/dist
+(cd target/dist && shasum -a 256 -c SHA256SUMS)
+```
+
+The outer `manifest.json` records the common commit, package version, RPC
+contract, targets, archive and executable digests. `SHA256SUMS` covers the
+four ZIPs. Verification checks archive contents and both manifests without
+executing binaries from other machines. Hosts must obtain expected digests
+from a trusted source and check the extracted binary before launch.
+These commands stay local. Signing, tagging and publishing require a separate
+owner decision.
