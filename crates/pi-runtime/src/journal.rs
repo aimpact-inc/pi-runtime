@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-use crate::Result;
+use crate::{external::valid_tool_name, Result};
 
 pub(crate) fn id() -> String {
     Uuid::now_v7().to_string()
@@ -35,6 +35,10 @@ pub(crate) struct Operation {
     pub arguments_sha256: String,
     pub replay_safe: bool,
     pub dispatched: bool,
+    /// Whether the model was given this tool. Unknown for a call saved by a
+    /// runtime that did not record it.
+    #[serde(skip)]
+    pub offered: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -69,7 +73,7 @@ CREATE TABLE IF NOT EXISTS summaries (
 CREATE TABLE IF NOT EXISTS operations (
   ordinal INTEGER PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, tool_call TEXT UNIQUE NOT NULL,
   tool TEXT NOT NULL, args TEXT NOT NULL, digest TEXT NOT NULL, safe INTEGER NOT NULL,
-  dispatched INTEGER NOT NULL DEFAULT 0
+  dispatched INTEGER NOT NULL DEFAULT 0, offered INTEGER
 );
 CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY, turn TEXT NOT NULL, kind TEXT NOT NULL, usage TEXT
@@ -90,6 +94,15 @@ INSERT OR IGNORE INTO turn_state (id) VALUES (1);
 impl Operation {
     pub(crate) fn is_search(&self) -> bool {
         matches!(self.tool_name.as_str(), "web_search" | "web_read")
+    }
+
+    /// The model invented this tool, so no host can ever have run the call.
+    /// Without a record, only a name that no host can register proves it.
+    pub(crate) fn never_offered(&self) -> bool {
+        !self.dispatched
+            && !self
+                .offered
+                .unwrap_or_else(|| valid_tool_name(&self.tool_name))
     }
 }
 
@@ -185,6 +198,15 @@ impl Journal {
             .optional()
             .map_err(db_error)?
             .unwrap_or(0);
+        // Sessions from before this column keep NULL for their saved calls.
+        let recorded = db
+            .prepare("SELECT 1 FROM pragma_table_info('operations') WHERE name='offered'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(db_error)?;
+        if !recorded {
+            db.execute_batch("ALTER TABLE operations ADD COLUMN offered INTEGER")
+                .map_err(db_error)?;
+        }
         Ok(Self {
             db: Mutex::new(db),
             carried_through,
@@ -223,7 +245,7 @@ impl Journal {
     pub(crate) fn pending(&self) -> Result<Vec<Operation>> {
         self.transaction(|tx| {
             let mut stmt = tx.prepare(
-                "SELECT operation_id, tool_call, tool, args, digest, safe, dispatched FROM operations ORDER BY ordinal"
+                "SELECT operation_id, tool_call, tool, args, digest, safe, dispatched, offered FROM operations ORDER BY ordinal"
             )?;
             let mut rows = stmt.query([])?;
             let mut ops = Vec::new();
@@ -232,6 +254,7 @@ impl Journal {
                     operation_id: row.get(0)?, tool_call_id: row.get(1)?, tool_name: row.get(2)?,
                     arguments: serde_json::from_str(&row.get::<_,String>(3)?)?,
                     arguments_sha256: row.get(4)?, replay_safe: row.get(5)?, dispatched: row.get(6)?,
+                    offered: row.get(7)?,
                 };
                 if digest(&op.arguments) != op.arguments_sha256 {
                     return Err("operation argument digest mismatch".into());
@@ -283,11 +306,13 @@ impl Journal {
         })
     }
 
+    /// `replay_safe` answers for each tool the model was given, and `None` for
+    /// any other name.
     pub(crate) fn append(
         &self,
         message: &AgentMessage,
         metadata: &Value,
-        safe: impl Fn(&str) -> bool,
+        replay_safe: impl Fn(&str) -> Option<bool>,
         queued_id: Option<&str>,
     ) -> Result<()> {
         self.transaction(|tx| {
@@ -322,8 +347,9 @@ impl Journal {
             tx.execute("INSERT INTO messages(seq,body,metadata) VALUES (?,?,?)",
                 params![seq,serde_json::to_string(message)?,serde_json::to_string(metadata)?])?;
             for (ordinal, call) in (tx.last_insert_rowid() + 1..).zip(calls) {
-                tx.execute("INSERT INTO operations(ordinal, operation_id, tool_call, tool, args, digest, safe) VALUES (?,?,?,?,?,?,?)",
-                    params![ordinal,id(),call.id,call.name,serde_json::to_string(&call.arguments)?,digest(&call.arguments),safe(&call.name)])?;
+                let safe = replay_safe(&call.name);
+                tx.execute("INSERT INTO operations(ordinal, operation_id, tool_call, tool, args, digest, safe, offered) VALUES (?,?,?,?,?,?,?,?)",
+                    params![ordinal,id(),call.id,call.name,serde_json::to_string(&call.arguments)?,digest(&call.arguments),safe.unwrap_or(false),safe.is_some()])?;
             }
             Ok(())
         })

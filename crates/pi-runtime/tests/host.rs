@@ -3775,6 +3775,158 @@ async fn more_parallel_calls_than_the_request_limit_wait_instead_of_failing() {
     p.stop().await;
 }
 
+// An unknown name, a reserved name and one that no host can register.
+const INVENTED: [&str; 3] = ["ghost", "web_search", "bad name!"];
+
+fn not_found(calls: &[(usize, &str)]) -> Vec<(String, String)> {
+    calls
+        .iter()
+        .map(|(n, name)| (format!("call-{n}"), format!("Tool {name} not found")))
+        .collect()
+}
+
+fn receipt(op: &Value, status: &str) -> Value {
+    json!({"type":"resolve_external_tool","operationId":op["operationId"],"toolName":op["toolName"],
+        "argumentsSha256":op["argumentsSha256"],"status":status})
+}
+
+// Stop the process while the host holds the first call, a write.
+async fn crash_during_apply(f: &Fixture, names: &[&str]) -> (Value, Value) {
+    let mut p = Peer::spawn(f, false).await;
+    register_look_and_apply(&mut p).await;
+    p.prompt("edit").await;
+    let (socket, _, body) = f.request().await;
+    chat(socket, vec![calls(names)]).await;
+    let asked = p.wait("external_tool_request").await;
+    assert_eq!(asked["toolName"], "apply");
+    p.child.kill().await.unwrap();
+    (asked, body)
+}
+
+#[tokio::test]
+async fn invented_tools_never_block_reopening_but_a_dispatched_write_still_does() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let names = ["apply", INVENTED[0], INVENTED[1], INVENTED[2]];
+    let (asked, first) = crash_during_apply(&f, &names).await;
+
+    let mut p = Peer::spawn(&f, false).await;
+    // A tool registered under an invented name must not receive the old call.
+    p.ok(json!({"type":"configure_external_tools","tools":[
+        {"name":"ghost","description":"added later","inputSchema":{"type":"object"}}]}))
+        .await;
+    let before = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    let pending = p.ok(json!({"type":"get_pending_operations"})).await["operations"].clone();
+    let dispatched: Vec<_> = (0..4).map(|n| pending[n]["dispatched"].clone()).collect();
+    assert_eq!(dispatched, [true, false, false, false]);
+
+    // Only the write needs the host. A host may also confirm the others.
+    p.ok(receipt(&pending[2], "notExecuted")).await;
+    p.ok(receipt(&pending[3], "notExecuted")).await;
+    let mut invented = receipt(&pending[1], "completed");
+    invented["result"] = json!({"content":[]});
+    assert_eq!(p.command(invented).await["success"], false);
+    assert_eq!(
+        p.command(receipt(&pending[0], "notExecuted")).await["success"],
+        false
+    );
+    assert_eq!(
+        p.command(json!({"type":"resume_pending"})).await["success"],
+        false
+    );
+    let mut done = receipt(&pending[0], "completed");
+    done["result"] = answer(&asked)["result"].clone();
+    p.ok(done).await;
+    p.ok(json!({"type":"resume_pending"})).await;
+
+    let (socket, _, body) = f.request().await;
+    let mut expected = in_order(1);
+    expected.extend(not_found(&[
+        (1, INVENTED[0]),
+        (2, INVENTED[1]),
+        (3, INVENTED[2]),
+    ]));
+    assert_eq!(results(&body), expected);
+    let sent = first["messages"].as_array().unwrap();
+    assert_eq!(body["messages"].as_array().unwrap()[..sent.len()], sent[..]);
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    assert!(!p.seen.iter().any(|e| e["type"] == "external_tool_request"));
+    let after = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    let before = before.as_array().unwrap();
+    assert_eq!(after.as_array().unwrap()[..before.len()], before[..]);
+    p.prompt("go on").await;
+    let (socket, _, _) = f.request().await;
+    finish(socket, "ok").await;
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn a_real_tool_missing_after_restart_waits_for_its_registration() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let (asked, _) = crash_during_apply(&f, &["apply", "look", "ghost"]).await;
+
+    let mut p = Peer::spawn(&f, false).await;
+    let mut done = receipt(&asked, "completed");
+    done["result"] = answer(&asked)["result"].clone();
+    p.ok(done).await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let end = p.nth("agent_settled", 0).await;
+    assert_eq!(end["outcome"], "failed");
+    let open = end["pendingOperations"].as_array().unwrap();
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[0]["toolName"], "look");
+
+    register_look_and_apply(&mut p).await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let look = p.nth("external_tool_request", 0).await;
+    assert_eq!(look["operationId"], open[0]["operationId"]);
+    p.ok(answer(&look)).await;
+    let (socket, _, body) = f.request().await;
+    let mut expected = in_order(2);
+    expected.extend(not_found(&[(2, "ghost")]));
+    assert_eq!(results(&body), expected);
+    finish(socket, "done").await;
+    assert_eq!(p.nth("agent_settled", 1).await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn sessions_saved_before_offered_tools_were_recorded_reopen() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let names = ["apply", INVENTED[1], INVENTED[2], INVENTED[0]];
+    let (asked, _) = crash_during_apply(&f, &names).await;
+    let file = f.root.path().join("state/session-child.sqlite3");
+    let db = rusqlite::Connection::open(file).unwrap();
+    db.execute_batch("ALTER TABLE operations DROP COLUMN offered")
+        .unwrap();
+    drop(db);
+
+    let mut p = Peer::spawn(&f, false).await;
+    let mut done = receipt(&asked, "completed");
+    done["result"] = answer(&asked)["result"].clone();
+    p.ok(done).await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    // Nothing tells whether "ghost" was real, so the host has to say.
+    let end = p.nth("agent_settled", 0).await;
+    let open = end["pendingOperations"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "{end}");
+    assert_eq!(open[0]["toolName"], "ghost");
+    p.ok(json!({"type":"configure_external_tools","tools":[
+        {"name":"ghost","description":"stand-in","inputSchema":{"type":"object"}}]}))
+        .await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let ghost = p.nth("external_tool_request", 0).await;
+    p.ok(answer(&ghost)).await;
+    let (socket, _, body) = f.request().await;
+    let mut expected = in_order(1);
+    expected.extend(not_found(&[(1, INVENTED[1]), (2, INVENTED[2])]));
+    expected.push(("call-3".into(), "result 3".into()));
+    assert_eq!(results(&body), expected);
+    finish(socket, "done").await;
+    assert_eq!(p.nth("agent_settled", 1).await["outcome"], "completed");
+    p.stop().await;
+}
+
 // Changing the model of a session.
 
 fn aim(f: &mut Fixture, api: &str, provider: &str, model: &str) {
