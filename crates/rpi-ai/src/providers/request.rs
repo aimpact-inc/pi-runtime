@@ -152,6 +152,15 @@ async fn read_http_error(
     crate::AiError::Http { status, message }
 }
 
+fn is_invalid_data_io(io: &std::io::Error) -> bool {
+    if io.kind() == std::io::ErrorKind::InvalidData {
+        return true;
+    }
+    io.get_ref()
+        .and_then(|inner| inner.downcast_ref::<std::io::Error>())
+        .is_some_and(is_invalid_data_io)
+}
+
 /// Keep actionable transport diagnostics without copying endpoint credentials,
 /// query strings, request headers, or arbitrary source-error text into events.
 fn is_tls_or_cert_error(error: &reqwest::Error) -> bool {
@@ -191,7 +200,7 @@ fn is_tls_or_cert_error(error: &reqwest::Error) -> bool {
         if error.is_connect()
             && cause
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+                .is_some_and(is_invalid_data_io)
         {
             return true;
         }
@@ -249,7 +258,7 @@ fn transport_error(error: reqwest::Error) -> crate::AiError {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     async fn http_error_fixture(
         status: u16,
@@ -525,7 +534,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
                 let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                let _ = sock.flush().await;
+                while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
             }
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
