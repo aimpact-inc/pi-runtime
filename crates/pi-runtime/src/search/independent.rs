@@ -27,11 +27,11 @@ pub(super) async fn query(
             } else {
                 json!({"query":item})
             };
-            post(&target.client, url, key, body).await
+            post(&target.search_client, url, key, body).await
         }
         (Mode::Independent, Vendor::Zai) => {
             post(
-                &target.client,
+                &target.search_client,
                 url,
                 key,
                 json!({"search_query":item,"search_engine":"search-prime"}),
@@ -40,7 +40,7 @@ pub(super) async fn query(
         }
         (Mode::CodingPlan, Vendor::Zai) => {
             mcp::call(
-                &target.client,
+                &target.search_client,
                 url,
                 mcp::Service::CodingPlan { key, read },
                 item,

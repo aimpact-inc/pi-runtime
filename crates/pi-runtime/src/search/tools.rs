@@ -164,7 +164,7 @@ impl SearchTool {
                 let origin = cfg
                     .magpie_origin(&target.config)
                     .ok_or("missing Magpie search endpoint")?;
-                let result = magpie::search(&origin, request, item).await;
+                let result = magpie::search(target, &origin, request, item).await;
                 magpie::attach_gateway_evidence(target, &origin, request, &mut activity).await;
                 result.map(|text| (text, Vec::new()))
             }

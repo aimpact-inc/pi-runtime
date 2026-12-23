@@ -6,17 +6,19 @@ use super::{
     routing::{provider_label, LedgerTokens, Upstream},
     Activity,
 };
-use crate::{
-    config::{http_client, Target},
-    Result,
-};
+use crate::{config::Target, Result};
 use serde_json::Value;
 use std::time::Duration;
 
-pub(super) async fn search(origin: &str, attempt: &str, query: &str) -> Result<Value> {
+pub(super) async fn search(
+    target: &Target,
+    origin: &str,
+    attempt: &str,
+    query: &str,
+) -> Result<Value> {
     let url = format!("{origin}/mcp/magpie/web-search");
     mcp::call(
-        &http_client()?,
+        &target.search_client,
         &url,
         mcp::Service::Magpie { attempt },
         query,
@@ -87,8 +89,8 @@ pub(crate) async fn attach_gateway_evidence(
     activity: &mut Activity,
 ) {
     let fetch = async {
-        let response = http_client()
-            .ok()?
+        let response = target
+            .search_client
             .get(format!("{origin}/v1/magpie/usage/requests"))
             .query(&[("period", "last:5m"), ("limit", "100"), ("q", attempt)])
             .send()

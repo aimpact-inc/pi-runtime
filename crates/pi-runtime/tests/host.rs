@@ -2379,10 +2379,12 @@ async fn magpie_mcp_isolated_from_model_key_budgets_dispatches_and_reads_only_co
     let gateway = Fixture::new("openai-completions", "magpie").await;
     let mut f = Fixture::new("openai-completions", "opencode-go").await;
     f.config["search"] = json!({"mode":"auto","required":true,"fallback":{"type":"magpie","baseUrl":format!("http://{}",gateway.listener.local_addr().unwrap()),"maxCalls":1}});
+    // The model listener also acts as an explicit HTTP forward proxy.
+    f.config["proxyUrl"] = json!(format!("http://{}", f.listener.local_addr().unwrap()));
     let mut p = Peer::spawn(&f, true).await;
     p.prompt("investigate").await;
     let (socket, headers, body) = f.request().await;
-    assert!(headers.contains(KEY));
+    assert!(headers.starts_with("POST http://") && headers.contains(KEY));
     assert_eq!(body["tool_choice"]["function"]["name"], "web_search");
     chat(socket, vec![search_calls(3)]).await;
     let started = p.wait("search_started").await;
