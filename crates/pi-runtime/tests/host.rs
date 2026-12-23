@@ -3466,22 +3466,11 @@ async fn unconfirmed_writes_among_parallel_calls_give_one_failure() {
     p.prompt("read and send").await;
     let (socket, _, _) = f.request().await;
     chat(socket, vec![calls(&["send", "look", "send"])]).await;
-    let mut asked = vec![];
-    for _ in 0..3 {
-        asked.push(p.wait("external_tool_request").await);
-    }
-    // Both writes run out of time while the read is still open.
-    p.nth("tool_execution_end", 1).await;
-    p.ok(answer(&asked[1])).await;
+    // The first write to run out of time ends the others, asked or not.
     let end = p.wait("agent_settled").await;
     assert_eq!(end["outcome"], "failed", "{end}");
     assert_eq!(end["failure"], json!({"kind":"other","retryable":false}));
-    let pending = end["pendingOperations"].as_array().unwrap();
-    for write in [&asked[0], &asked[2]] {
-        assert!(pending
-            .iter()
-            .any(|op| op["operationId"] == write["operationId"]));
-    }
+    assert_eq!(end["pendingOperations"].as_array().unwrap().len(), 3);
     p.ok(json!({"type":"ping"})).await;
     let settled = |e: &&Value| e["type"] == "agent_settled";
     assert_eq!(p.seen.iter().filter(settled).count(), 1);
