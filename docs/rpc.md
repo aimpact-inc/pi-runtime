@@ -34,7 +34,7 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `allowModelChange` | `false` by default. Set it to continue an existing session with another model or endpoint. See [changing the model](#changing-the-model) |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
-| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two. A request that timed out is repeated at most once, because the provider may bill every attempt |
+| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two. A request that timed out, or whose stream broke off after the provider had reported usage or content, is repeated at most once, because the provider may bill every attempt |
 | `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
 | `search` | Optional [provider search contract](search.md) |
 
@@ -142,8 +142,8 @@ By default an argument object that fails `inputSchema` validation goes back to t
 | --- | --- |
 | `kind` | One of the values below. Treat an unknown value as `other` |
 | `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
-| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including the credential or a part of it |
-| `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up or a second timeout. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
+| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including one that shares six or more characters in a row with the credential |
+| `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up. After a timeout, or a stream that broke off after the provider had begun its work, it repeats once. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
 
 | `kind` | Cause |
 | --- | --- |
@@ -207,11 +207,11 @@ The change is refused, and the session keeps its model, in two cases:
 The stored messages stay as they are, and `get_messages` returns them unchanged. Requests to the new model differ from them:
 
 - Signatures, encrypted or redacted reasoning and search replay data of the previous model are left out. This also applies after changing back. Readable reasoning is only sent as `reasoning_content`, to Chat Completions endpoints that ask for it.
-- Earlier tool calls carry new call IDs, because vendors disagree on their form.
-- Results of a provider's own search are left out. The answer that used them stays.
-- Images are replaced with a note when `inputModalities` has no `image`, and in earlier tool results sent to Gemini.
+- Earlier tool calls and the recorded outcomes in summaries carry new IDs. If a new call uses one of those IDs, its own ID takes precedence. The earlier call and its result are remapped together.
+- The earlier model's answer stays. Provider search results and replay fields stay out of requests to the new endpoint, including summary requests. The host can still read sources and citations in `get_messages`.
+- Images are replaced with a note when `inputModalities` has no `image`, including in a follow-up queued before the first prompt. Earlier tool results sent to Gemini also use that note.
 
-When the history exceeds the new model's input window, the next `prompt` compacts it first. A history larger than the window takes several summaries, each with its own `compaction_start`, `compaction_end` and usage. A single tool result that does not fit loses its middle in the summary request. The first message, the newest one and steering input are never summarized. If these alone exceed the window, the turn fails with `context_overflow`.
+When the history exceeds the new model's input window, the next `prompt` compacts it first. A history larger than the window takes several summaries, each with its own `compaction_start`, `compaction_end` and usage. The estimate reserves space for instructions, JSON escaping and request framing. If one complete group of calls and results is too large, the summary request contains its beginning and end with the omitted byte count. The original goal, the latest user request and steering input are never summarized. When these or the summary itself cannot fit, the turn fails with `context_overflow`.
 
 The new model has no cached prefix, so its first request pays for the whole history.
 

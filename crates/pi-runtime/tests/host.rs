@@ -2454,13 +2454,39 @@ async fn a_stream_that_ends_early_is_a_connection_failure_on_every_protocol() {
         }
     }
 
+    // A cut that nothing was billed for uses the whole budget. After hidden
+    // thinking or reported usage it is repeated once.
+    let thought = json!({"candidates":[{"content":{"parts":[{"text":"hm","thought":true}]}}]});
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1}});
+    for (api, body, requests) in [
+        ("google-generative-ai", ": ping\n\n".to_owned(), 3),
+        ("google-generative-ai", format!("data: {thought}\n\n"), 2),
+        ("openai-completions", format!("data: {usage}\n\n"), 2),
+    ] {
+        let f = Fixture::new(api, "local").await;
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("hi").await;
+        for _ in 0..requests {
+            cut(f.request().await.0, &body, true).await;
+        }
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["failure"]["kind"], "connection", "{body}: {end}");
+        assert_eq!(retries(&p), requests - 1, "{body}");
+        p.stop().await;
+    }
+
     // The provider said why before it closed the stream.
     let error = format!(
         "data: {}\n\n",
         json!({"error":{"code":"insufficient_quota"}})
     );
     let stop = format!("data: {}\n\n", chunk(json!({}), json!("network_error")));
-    for body in [error.clone(), error + &stop] {
+    // Without a message in the error, a normal end must not hide it.
+    let done = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        chunk(json!({"content":"x"}), json!("stop"))
+    );
+    for body in [error.clone(), error.clone() + &stop, error + &done] {
         let f = Fixture::new("openai-completions", "local").await;
         let mut p = Peer::spawn(&f, false).await;
         p.prompt("hi").await;
@@ -2471,6 +2497,7 @@ async fn a_stream_that_ends_early_is_a_connection_failure_on_every_protocol() {
             json!({"kind":"quota","providerCode":"insufficient_quota","retryable":false}),
             "{body}: {end}"
         );
+        assert_eq!(end["error"], "provider error (insufficient_quota)");
         p.stop().await;
     }
 }
@@ -2553,6 +2580,11 @@ async fn an_error_that_repeats_the_key_keeps_its_kind_and_status() {
         (
             401,
             json!({"code":&KEY[..12],"message":"rejected"}),
+            json!({"kind":"auth","httpStatus":401,"retryable":false}),
+        ),
+        (
+            401,
+            json!({"code":format!("bad_key.{}", &KEY[..16]),"message":"rejected"}),
             json!({"kind":"auth","httpStatus":401,"retryable":false}),
         ),
         (
@@ -2870,7 +2902,8 @@ async fn cli_requires_mode_rpc_idle_timeout_proxy_and_search_compaction() {
         assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     }
     p.ok(json!({"type":"compact"})).await;
-    let (sock, _, _) = f_search.request().await;
+    let (sock, _, summary) = f_search.request().await;
+    assert!(summary.to_string().contains("https://example.org/fin"));
     finish(sock, "compact summary").await;
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     let msgs = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
@@ -4691,6 +4724,198 @@ async fn a_smaller_model_summarizes_the_history_in_parts_that_fit() {
     ] {
         assert!(last.contains(part), "{part}: {last}");
     }
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn a_summary_after_model_change_keeps_search_evidence_local() {
+    let mut f = Fixture::new("anthropic-messages", "anthropic").await;
+    private_turn(&mut f, "anthropic-messages").await;
+    aim(&mut f, "openai-completions", "local", "new");
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    let history = p.ok(json!({"type":"get_messages"})).await;
+    let sources = history["messages"][1]["sources"].clone();
+    assert!(sources.to_string().contains("https://example.org"));
+    p.ok(json!({"type":"compact"})).await;
+    let (socket, _, body) = f.request().await;
+    let wire = body.to_string();
+    assert!(wire.contains("saved seven"));
+    assert!(
+        !wire.contains("PRIVATE") && !wire.contains("https://example.org"),
+        "{wire}"
+    );
+    finish(socket, "applied").await;
+    settle(&mut p).await;
+    let updated = p.ok(json!({"type":"get_messages"})).await;
+    assert_eq!(updated["messages"][1]["sources"], sources);
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn a_queued_image_before_the_first_prompt_obeys_the_new_model() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["inputModalities"] = json!(["text", "image"]);
+    let mut p = Peer::spawn(&f, false).await;
+    p.ok(json!({"type":"queue_message","deliverAs":"followUp","content":[
+        {"type":"text","text":"queued text"},{"type":"image","data":"AA==","mimeType":"image/png"}]})).await;
+    p.stop().await;
+    f.config["model"] = json!("text-only");
+    f.config["allowModelChange"] = json!(true);
+    f.config["inputModalities"] = json!(["text"]);
+    let mut p = Peer::spawn(&f, false).await;
+    assert_eq!(ready(&p)["modelChanged"], true);
+    p.stop().await;
+    f.config["allowModelChange"] = json!(false);
+    let mut p = Peer::spawn(&f, false).await;
+    p.ok(json!({"type":"resume_queue"})).await;
+    let (socket, _, body) = f.request().await;
+    let wire = body.to_string();
+    assert!(
+        wire.contains("queued text") && wire.contains("image omitted") && !wire.contains("AA=="),
+        "{wire}"
+    );
+    finish(socket, "done").await;
+    settle(&mut p).await;
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn a_smaller_model_bounds_an_indivisible_group_of_short_blocks() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["contextWindow"] = json!(200_000);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("original task").await;
+    chat(f.request().await.0, vec![tool()]).await;
+    let op = p.wait("external_tool_request").await;
+    let blocks = (0..500)
+        .map(|i| json!({"type":"text","text":format!("block-{i} {}","x".repeat(64))}))
+        .collect::<Vec<_>>();
+    p.ok(json!({"type":"external_tool_response","requestId":op["requestId"],"result":{"content":blocks}})).await;
+    finish(f.request().await.0, "stored").await;
+    settle(&mut p).await;
+    p.stop().await;
+    f.config["model"] = json!("tiny");
+    f.config["allowModelChange"] = json!(true);
+    f.config["contextWindow"] = json!(1050);
+    f.config["maxTokens"] = json!(1000);
+    let mut p = Peer::spawn(&f, false).await;
+    let history = p.ok(json!({"type":"get_messages"})).await;
+    p.ok(json!({"type":"compact"})).await;
+    assert_eq!(
+        p.wait("agent_settled").await["failure"]["kind"],
+        "context_overflow"
+    );
+    assert!(!p.seen.iter().any(|e| e["type"] == "request_usage"));
+    assert_eq!(history, p.ok(json!({"type":"get_messages"})).await);
+    p.stop().await;
+
+    f.config["model"] = json!("small");
+    f.config["contextWindow"] = json!(6000);
+    f.config["maxTokens"] = json!(1000);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("continue the task").await;
+    let (socket, _, body) = f.request().await;
+    let wire = body.to_string();
+    assert!(
+        wire.len().div_ceil(4) <= 5000,
+        "summary request {} bytes",
+        wire.len()
+    );
+    for fragment in ["block-0 ", "block-499 ", "bytes omitted"] {
+        assert!(wire.contains(fragment), "{fragment}");
+    }
+    finish(socket, "completed the tool").await;
+    let (socket, _, body) = f.request().await;
+    assert!(body.to_string().contains("continue the task"));
+    finish(socket, "done").await;
+    settle(&mut p).await;
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn model_change_rekeys_receipts_that_were_already_summarized() {
+    let mut f = Fixture::new("openai-responses", "openai").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("goal").await;
+    route_model_reply(f.request().await.0, "openai-responses", true).await;
+    answer_call(&mut p, 0, &"long output ".repeat(250)).await;
+    route_model_reply(f.request().await.0, "openai-responses", false).await;
+    settle(&mut p).await;
+    p.ok(json!({"type":"compact"})).await;
+    route_model_reply(f.request().await.0, "openai-responses", false).await;
+    settle(&mut p).await;
+    let original = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    assert!(original.to_string().contains("call_A|fc_A"));
+    p.stop().await;
+
+    aim(&mut f, "openai-completions", "local", "new");
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    assert_eq!(
+        p.ok(json!({"type":"get_messages"})).await["messages"],
+        original
+    );
+    p.prompt("next").await;
+    let (socket, _, body) = f.request().await;
+    let wire = body.to_string();
+    assert!(
+        wire.contains("apply") && !wire.contains("call_A") && !wire.contains("fc_A"),
+        "{wire}"
+    );
+    finish(socket, "done").await;
+    settle(&mut p).await;
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn carried_ids_do_not_hide_a_new_responses_tool_result() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("goal").await;
+    chat(f.request().await.0, vec![tool()]).await;
+    answer_call(&mut p, 0, "earlier result").await;
+    finish(f.request().await.0, "stored").await;
+    settle(&mut p).await;
+    p.stop().await;
+    aim(&mut f, "openai-responses", "openai", "new");
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("continue").await;
+    let (socket, _, first) = f.request().await;
+    let old = first["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["type"] == "function_call")
+        .unwrap()["call_id"]
+        .clone();
+    let call = json!({"type":"function_call","call_id":old,"name":"apply","arguments":"{\"n\":9}","status":"completed"});
+    events(
+        socket,
+        vec![
+            json!({"type":"response.completed","response":{"status":"completed","output":[call]}}),
+        ],
+    )
+    .await;
+    answer_call(&mut p, 0, "new result").await;
+    let (socket, _, next) = f.request().await;
+    let outputs = next["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["type"] == "function_call_output")
+        .collect::<Vec<_>>();
+    assert_eq!(outputs.len(), 2, "{next}");
+    assert_ne!(outputs[0]["call_id"], outputs[1]["call_id"]);
+    assert!(outputs[0].to_string().contains("earlier result"));
+    assert!(outputs[1].to_string().contains("new result"));
+    route_model_reply(socket, "openai-responses", false).await;
+    settle(&mut p).await;
     p.stop().await;
 }
 

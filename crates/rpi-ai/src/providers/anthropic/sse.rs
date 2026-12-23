@@ -283,6 +283,8 @@ impl SseEventStream {
                 });
             }
             if let Some(event) = self.decode_buffered_event() {
+                // An event proves a stream, whatever its first line was.
+                self.document = None;
                 return Ok(Some(self.record_diagnostic_event(event)));
             }
 
@@ -560,6 +562,20 @@ mod tests {
         assert!(stream.next_event().await.unwrap().is_none());
         assert_eq!(stream.diagnostics_event_count(), 2);
     }
+
+    #[tokio::test]
+    async fn a_brace_before_valid_events_is_no_document() {
+        let (sender, mut stream) = idle_test_stream();
+        sender
+            .send(Bytes::from_static(b"{\ndata: first\n\n"))
+            .await
+            .unwrap();
+        drop(sender);
+
+        assert_eq!(stream.next_event().await.unwrap().unwrap().data, "first");
+        assert!(stream.next_event().await.unwrap().is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn leading_bom_does_not_drop_the_first_event_when_split_across_chunks() {
         for split in 0..=3 {
