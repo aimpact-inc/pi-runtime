@@ -16,13 +16,18 @@ pub struct ExternalTools {
     pub broker: ClientRequestBroker,
     writer: std::sync::Mutex<Option<RpcWriter>>,
     stop: CancellationToken,
+    allow_images: bool,
 }
 impl ExternalTools {
     pub fn new(writer: RpcWriter) -> Arc<Self> {
+        Self::new_with_image_support(writer, true)
+    }
+    pub fn new_with_image_support(writer: RpcWriter, allow_images: bool) -> Arc<Self> {
         Arc::new(Self {
             broker: ClientRequestBroker::default(),
             writer: std::sync::Mutex::new(Some(writer)),
             stop: CancellationToken::new(),
+            allow_images,
         })
     }
     pub fn abort(&self) {
@@ -32,7 +37,7 @@ impl ExternalTools {
         self.stop.cancel();
         self.abort();
         // Registry entries can outlive RPC. They must not keep its writer open.
-        self.writer.lock().unwrap().take();
+        self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
     pub fn respond(&self, message: &Value) -> Result<bool, String> {
         let id = message
@@ -61,7 +66,7 @@ impl ExternalTools {
             Ok(json!({"isError":true,"content":[{"type":"text","text":text}]}))
         } else {
             let result = message["result"].clone();
-            validate_result(&result).map_err(|e| e.to_string())?;
+            validate_result_with_policy(&result, self.allow_images).map_err(|e| e.to_string())?;
             Ok(result)
         };
         Ok(self.broker.resolve(id, reply))
@@ -70,7 +75,7 @@ impl ExternalTools {
 
 // Preserve the complete unmodified result alongside its model-facing native
 // content. Unknown backend metadata is never truncated or converted to text.
-fn validate_result(raw: &Value) -> Result<(), AgentError> {
+fn validate_result_with_policy(raw: &Value, allow_images: bool) -> Result<(), AgentError> {
     if raw.get("isError").is_some_and(|value| !value.is_boolean()) {
         return Err(AgentError::Validation(
             "external result isError must be boolean".into(),
@@ -84,10 +89,13 @@ fn validate_result(raw: &Value) -> Result<(), AgentError> {
             "external result structuredContent must be an object".into(),
         ));
     }
-    decode_content(raw).map(|_| ())
+    decode_content_with_policy(raw, allow_images).map(|_| ())
 }
 
-fn decode_content(raw: &Value) -> Result<Vec<TextContentOrImage>, AgentError> {
+pub(crate) fn decode_content_with_policy(
+    raw: &Value,
+    allow_images: bool,
+) -> Result<Vec<TextContentOrImage>, AgentError> {
     let blocks = raw
         .get("content")
         .and_then(Value::as_array)
@@ -104,6 +112,11 @@ fn decode_content(raw: &Value) -> Result<Vec<TextContentOrImage>, AgentError> {
                 TextContentOrImage::Text(t)
             }
             Content::Image(i) => {
+                if !allow_images {
+                    return Err(AgentError::Validation(
+                        "image input requires inputModalities including 'image'".into(),
+                    ));
+                }
                 use base64::Engine;
                 if !i.mime_type.starts_with("image/")
                     || i.mime_type.len() <= 6
@@ -127,9 +140,17 @@ fn decode_content(raw: &Value) -> Result<Vec<TextContentOrImage>, AgentError> {
     Ok(content)
 }
 
+#[cfg(test)]
 pub(crate) fn decode_result(raw: Value) -> Result<AgentToolResult, AgentError> {
-    validate_result(&raw)?;
-    let mut content = decode_content(&raw)?;
+    decode_result_with_policy(raw, true)
+}
+
+pub(crate) fn decode_result_with_policy(
+    raw: Value,
+    allow_images: bool,
+) -> Result<AgentToolResult, AgentError> {
+    validate_result_with_policy(&raw, allow_images)?;
+    let mut content = decode_content_with_policy(&raw, allow_images)?;
     if raw.get("isError") == Some(&Value::Bool(true)) {
         // AgentToolResult has no error flag: the native execution boundary
         // carries errors through AgentError, never through a successful result.
@@ -208,7 +229,7 @@ impl ExternalTools {
         let writer = self
             .writer
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(AgentError::Abort)?;
         let request = self.broker.register().map_err(AgentError::Tool)?;
@@ -224,7 +245,7 @@ impl ExternalTools {
             event["toolCallId"] = json!(op.tool_call_id);
         }
         if event.to_string().len() + 1 > super::protocol::MAX_FRAME_BYTES {
-            close.close();
+            close.close_async().await;
             if writer.failure().is_cancelled() {
                 self.stop.cancel();
             }
@@ -235,7 +256,11 @@ impl ExternalTools {
         let failure = writer.failure();
         let tracked = operation.is_some();
         let operation = async {
-            if writer.write_bounded(&event).await.is_err() {
+            if writer
+                .write_bounded_timeout(&event, Duration::from_secs(5))
+                .await
+                .is_err()
+            {
                 self.stop.cancel();
                 return Err(AgentError::Abort);
             }
@@ -256,14 +281,14 @@ impl ExternalTools {
             },
             result = &mut operation => result.unwrap_or_else(|_| Err(AgentError::Tool("external tool timed out".into()))),
         };
-        close.close();
+        close.close_async().await;
         if failure.is_cancelled() {
             self.stop.cancel();
             return Err(AgentError::Abort);
         }
         // A confirmed host error has a known outcome. A timeout, cancellation
         // or broken pipe above leaves the operation open for reconciliation.
-        match decode_result(raw?) {
+        match decode_result_with_policy(raw?, self.allow_images) {
             Err(AgentError::Tool(message)) if tracked => Err(AgentError::StructuredTool(Box::new(
                 AgentToolResult::error_text(message),
             ))),
@@ -277,11 +302,18 @@ struct CloseRequest {
     closed: bool,
 }
 impl CloseRequest {
+    async fn close_async(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            let event = json!({"type":"external_tool_request_closed", "requestId":self.id});
+            crate::writer::write_line(&self.writer, &event).await;
+        }
+    }
     fn close(&mut self) {
         if !self.closed {
             self.closed = true;
             let event = json!({"type":"external_tool_request_closed", "requestId":self.id});
-            self.writer.try_write_line(&event);
+            self.writer.try_write_best_effort(&event);
         }
     }
 }

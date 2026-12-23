@@ -28,7 +28,7 @@ pub struct ClientRequest {
 
 impl ClientRequestBroker {
     pub fn register(&self) -> Result<ClientRequest, String> {
-        let mut pending = self.pending.lock().expect("client request broker poisoned");
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.len() >= MAX_PENDING {
             return Err("too many pending client requests".into());
         }
@@ -53,7 +53,7 @@ impl ClientRequestBroker {
     pub fn resolve(&self, id: &str, reply: Reply) -> bool {
         self.pending
             .lock()
-            .expect("client request broker poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(id)
             .and_then(Option::take)
             .is_some_and(|sender| sender.send(reply).is_ok())
@@ -62,7 +62,7 @@ impl ClientRequestBroker {
     pub fn cancel_all(&self) {
         self.pending
             .lock()
-            .expect("client request broker poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
 }
@@ -83,7 +83,7 @@ impl Drop for ClientRequest {
         self.broker
             .pending
             .lock()
-            .expect("client request broker poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
     }
 }

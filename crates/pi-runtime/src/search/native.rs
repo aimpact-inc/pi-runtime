@@ -3,7 +3,7 @@ use super::{SearchTerms, Source, Vendor};
 use rpi_ai::Api;
 mod compatible;
 mod google;
-use crate::{writer::RpcWriter, Result};
+use crate::Result;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,7 +15,7 @@ pub(crate) struct Collector {
     grounding: google::Grounding,
     turn: String,
     attempt: String,
-    writer: RpcWriter,
+    pending_events: Vec<Value>,
     started: HashSet<String>,
     closed: HashSet<String>,
     queries: BTreeMap<String, SearchTerms>,
@@ -32,14 +32,14 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    pub fn new(vendor: Vendor, api: Api, turn: &str, attempt: &str, writer: RpcWriter) -> Self {
+    pub fn new(vendor: Vendor, api: Api, turn: &str, attempt: &str) -> Self {
         Self {
             vendor,
             api,
             grounding: google::Grounding::default(),
             turn: turn.into(),
             attempt: attempt.into(),
-            writer,
+            pending_events: Vec::new(),
             started: HashSet::new(),
             closed: HashSet::new(),
             queries: BTreeMap::new(),
@@ -56,9 +56,13 @@ impl Collector {
         }
     }
 
-    fn event(&self, kind: &str, id: &str, extra: Value) {
-        self.writer
-            .try_write_line(&json!({"type":kind,"provider":self.vendor,
+    pub fn drain_events(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    fn event(&mut self, kind: &str, id: &str, extra: Value) {
+        self.pending_events
+            .push(json!({"type":kind,"provider":self.vendor,
             "turnId":self.turn,"attemptId":self.attempt,"callId":id,"data":extra}));
     }
 
@@ -178,9 +182,10 @@ impl Collector {
                         .filter(|s| s.url.is_some())
                         .collect::<Vec<_>>();
                     if !sources.is_empty() {
+                        let attempt = self.attempt.clone();
                         self.event(
                             "search_sources",
-                            &self.attempt,
+                            &attempt,
                             json!({"scope":"response","sources":sources}),
                         );
                         self.sources.extend(sources);
@@ -394,13 +399,14 @@ impl Collector {
         }
         // A terminal model response does not prove that a search finished.
         if !success || self.api != Api::AnthropicMessages {
-            for id in self.started.difference(&self.closed) {
+            let missing: Vec<String> = self.started.difference(&self.closed).cloned().collect();
+            for id in missing {
                 let reason = if success {
                     "missing_search_result"
                 } else {
                     "request_interrupted"
                 };
-                self.event("search_failed", id, json!({"reason":reason}));
+                self.event("search_failed", &id, json!({"reason":reason}));
                 self.failed |= success;
             }
         }
@@ -425,11 +431,9 @@ impl Collector {
                 json!(url.is_some() && self.sources.iter().any(|s| s.url.as_deref() == url));
         }
         if !self.citations.is_empty() {
-            self.event(
-                "search_citations",
-                &self.attempt,
-                json!({"citations":self.citations}),
-            );
+            let attempt = self.attempt.clone();
+            let citations = json!({"citations": self.citations});
+            self.event("search_citations", &attempt, citations);
         }
         let mut metadata = json!({"provider":self.vendor,"searches":self.searches,"pageReads":self.reads,
             "sources":self.sources,"citations":self.citations,"replay":self.replay});

@@ -49,10 +49,13 @@ impl ExternalToolBackend for Independent {
             _=cancel.cancelled()=>return Err(AgentError::Abort),
             result=tokio::time::timeout(timeout,self.request(call_id,name,args))=>result.unwrap_or_else(|_|Err("search timed out".into()))
         };
-        result.map_err(|e| {
-            turn.shared.writer.try_write_line(&json!({"type":"search_failed","turnId":turn.id,"callId":call_id,"error":e.to_string()}));
-            AgentError::Tool(e.to_string())
-        })
+        match result {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                write_line(&turn.shared.writer, &json!({"type":"search_failed","turnId":turn.id,"callId":call_id,"error":e.to_string()})).await;
+                Err(AgentError::Tool(e.to_string()))
+            }
+        }
     }
 }
 

@@ -180,7 +180,7 @@ pub(crate) async fn list_models(doc: Value, handoff: bool) -> Result<Value> {
     let c: Connection = serde_json::from_value(doc)?;
     c.endpoint()?;
     let key = config::startup_key(handoff)?;
-    let models = fetch(&c, key.as_deref()).await?;
+    let models = fetch(&c, key.as_deref().map(|v| v.as_str())).await?;
     let result =
         json!({"type":"models","version":1,"provider":c.provider,"plan":c.plan,"models":models});
     if serde_json::to_vec(&result)?.len() >= MAX_FRAME_BYTES {

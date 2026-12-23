@@ -154,11 +154,62 @@ async fn read_http_error(
 
 /// Keep actionable transport diagnostics without copying endpoint credentials,
 /// query strings, request headers, or arbitrary source-error text into events.
+fn is_tls_or_cert_error(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string().to_ascii_lowercase();
+        if [
+            "certificate",
+            "self signed",
+            "self-signed",
+            "unknown issuer",
+            "untrusted",
+            "tls",
+            "ssl",
+            "x509",
+            "invalid peer",
+            "hostname mismatch",
+            "record overflow",
+            "bad record",
+            "wrong version",
+            "protocol version",
+            "handshake",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
+        {
+            return true;
+        }
+        if error.is_connect()
+            && cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 fn transport_error(error: reqwest::Error) -> crate::AiError {
     use std::error::Error;
     use std::fmt::Write;
 
     let error = error.without_url();
+    if is_tls_or_cert_error(&error) {
+        return crate::AiError::Provider {
+            code: "tls_error".into(),
+            message: "TLS certificate or handshake verification failed".into(),
+        };
+    }
+    if error.is_builder() {
+        return crate::AiError::Provider {
+            code: "invalid_request".into(),
+            message: "invalid HTTP request".into(),
+        };
+    }
     let mut message = format!(
         "http transport error (connect={}, timed_out={}, request={}, body={}): {}",
         error.is_connect(),
@@ -459,5 +510,32 @@ mod tests {
             &()
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_error_maps_to_non_retryable_provider_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let prepared = PreparedJsonRequest::new_body(
+            client
+                .post(format!("https://{addr}/v1/chat/completions"))
+                .timeout(Duration::from_secs(5)),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let err = prepared.send(None).await.unwrap_err();
+        server.await.unwrap();
+        assert!(!err.is_retryable(), "{err:?}");
+        assert!(
+            matches!(err, crate::AiError::Provider { ref code, .. } if code == "tls_error"),
+            "expected tls_error, got {err:?}"
+        );
     }
 }

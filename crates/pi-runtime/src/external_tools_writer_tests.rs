@@ -67,3 +67,60 @@ async fn full_closure_queue_is_authoritative_failure() {
     drop(writer);
     assert!(task.await.unwrap().is_err());
 }
+
+#[tokio::test]
+async fn best_effort_drops_on_full_queue_without_failing_transport() {
+    let (writer, task, release) = stalled_writer().await;
+    writer.try_write_best_effort(&serde_json::json!({"type":"message_update","delta":"x"}));
+    assert!(!writer.failure().is_cancelled());
+    release.send(()).unwrap();
+    drop(release);
+    drop(writer);
+    assert!(task.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn writer_redacts_escaped_secret_at_output_boundary() {
+    let secret = std::sync::Arc::new(zeroize::Zeroizing::new("sk-\"a\\b".to_owned()));
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (writer, task, _) =
+        start_rpc_writer_with_secret(Capture(buf.clone()), Default::default(), Some(secret));
+    write_line(
+        &writer,
+        &serde_json::json!({"type":"agent_settled","outcome":"failed","error":"echo sk-\"a\\b"}),
+    )
+    .await;
+    write_line(
+        &writer,
+        &serde_json::json!({"type":"tool_execution_update","partialResult":{"k":"sk-\"a\\b"}}),
+    )
+    .await;
+    write_line(
+        &writer,
+        &serde_json::json!({"type":"response","success":false,"error":"bad sk-\"a\\b"}),
+    )
+    .await;
+    drop(writer);
+    task.await.unwrap().unwrap();
+    let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(!out.contains(r#"sk-\"a\\b"#));
+    let lines: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["type"], "agent_settled");
+    assert_eq!(lines[0]["error"], "credential material rejected");
+    assert_eq!(lines[1]["type"], "error");
+    assert_eq!(lines[2]["type"], "response");
+    assert_eq!(lines[2]["error"], "credential material rejected");
+}

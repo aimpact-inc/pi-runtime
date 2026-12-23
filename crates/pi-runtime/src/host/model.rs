@@ -20,6 +20,19 @@ use std::{
     time::Duration,
 };
 
+pub(super) fn estimate_tokens(text: &str) -> u64 {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for b in text.bytes() {
+        if b.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    (ascii.div_ceil(4) + non_ascii.div_ceil(2)) as u64
+}
+
 fn size(records: &[Record]) -> u64 {
     records
         .iter()
@@ -28,10 +41,10 @@ fn size(records: &[Record]) -> u64 {
                 .metadata
                 .get("providerReplay")
                 .unwrap_or(&r.metadata["search"]["replay"]);
-            let wire_bytes = if replay.is_null() {
+            let wire_tokens = if replay.is_null() {
                 0
             } else {
-                replay.to_string().len()
+                estimate_tokens(&replay.to_string())
             };
             // Signed Gemini parts and Responses items replace the normalized
             // assistant on the wire. Chat extensions accompany it instead.
@@ -44,18 +57,19 @@ fn size(records: &[Record]) -> u64 {
                             | rpi_ai::Api::OpenaiResponses
                     )
                 });
-            let text_bytes = if replaces_message {
+            let text_tokens = if replaces_message {
                 0
             } else {
-                serde_json::to_vec(&r.message).unwrap_or_default().len()
+                let text = serde_json::to_string(&r.message).unwrap_or_default();
+                estimate_tokens(&text)
             };
-            (text_bytes + wire_bytes).div_ceil(4) as u64
+            text_tokens + wire_tokens
         })
         .sum()
 }
 
 // Only compact intact groups. Keep the verbatim opening goal, current task,
-// steering input, and signed server-tool exchanges paired with their replies.
+// steering input, paused continuations, and signed server-tool exchanges.
 fn segment(records: &[Record]) -> Result<(usize, usize)> {
     let newest = records
         .iter()
@@ -74,11 +88,10 @@ fn segment(records: &[Record]) -> Result<(usize, usize)> {
             || (i == records.len() && i == start + 1)
             || records[start..i].iter().any(|r| {
                 r.metadata["steering"] == true
-                    || r.metadata.get("search").is_some_and(|s| {
-                        !s["replay"].is_null()
-                            || s["sources"].as_array().is_some_and(|v| !v.is_empty())
-                            || s["citations"].as_array().is_some_and(|v| !v.is_empty())
-                    })
+                    || r.metadata["paused"] == true
+                    || r.metadata
+                        .get("search")
+                        .is_some_and(|s| !s["replay"].is_null())
             });
         if keep {
             begin = None;
@@ -169,8 +182,16 @@ impl Turn {
         // Summaries receive only model-visible text and the association between
         // tool calls and committed results. Never send host-private result details.
         let mut receipts = Vec::new();
+        let mut sources = Vec::new();
+        let mut citations = Vec::new();
+        let mut searches = 0u64;
+        let mut page_reads = 0u64;
+        let mut uniform_turn = records[begin].metadata["turnId"].as_str();
         let mut history = Vec::new();
         for record in &records[begin..end] {
+            if record.metadata["turnId"].as_str() != uniform_turn {
+                uniform_turn = None;
+            }
             let mut data = super::drive::project_record(record);
             if let Some(obj) = data.as_object_mut() {
                 for field in [
@@ -189,6 +210,16 @@ impl Turn {
             }
             if let Some(prior) = record.metadata["receipts"].as_array() {
                 receipts.extend_from_slice(prior);
+            }
+            if let Some(s) = record.metadata.get("search").filter(|v| v.is_object()) {
+                searches = searches.saturating_add(s["searches"].as_u64().unwrap_or(0));
+                page_reads = page_reads.saturating_add(s["pageReads"].as_u64().unwrap_or(0));
+                if let Some(items) = s["sources"].as_array() {
+                    sources.extend_from_slice(items);
+                }
+                if let Some(items) = s["citations"].as_array() {
+                    citations.extend_from_slice(items);
+                }
             }
             history.push(data);
         }
@@ -233,14 +264,26 @@ impl Turn {
             text.push_str(&serde_json::to_string(&visible)?);
         }
         let message = AgentMessage::User(UserMessage::new(text, now_ms()));
-        if serde_json::to_vec(&message)?.len().div_ceil(4) as u64 >= size(&records[begin..end]) {
+        if estimate_tokens(&serde_json::to_string(&message)?) >= size(&records[begin..end]) {
             return Err("compaction did not reduce the context; previous history retained".into());
+        }
+        let mut summary_meta = json!({"summary":true,"receipts":receipts});
+        if let Some(turn_id) = uniform_turn {
+            summary_meta["turnId"] = json!(turn_id);
+        }
+        if !sources.is_empty() || !citations.is_empty() || searches > 0 || page_reads > 0 {
+            summary_meta["search"] = json!({
+                "searches": searches,
+                "pageReads": page_reads,
+                "sources": sources,
+                "citations": citations,
+            });
         }
         s.journal.compact(
             records[begin].seq,
             records[end - 1].seq,
             &message,
-            &json!({"summary":true,"receipts":receipts}),
+            &summary_meta,
         )
     }
 
@@ -259,10 +302,14 @@ impl Turn {
         if let Some(timeout) = config.timeout_ms {
             opts.timeout = Some(Duration::from_millis(timeout));
         }
+        if let Some(idle_ms) = config.stream_idle_timeout_ms {
+            opts.stream_idle_timeout = Some(Duration::from_millis(idle_ms));
+        }
         let mut retry = 0;
         let mut overflow = false;
         let mut compacted = false;
         let mut continuations = 0;
+        let mut emitted_start = false;
         loop {
             if opts.signal.is_cancelled() {
                 return Err("run cancelled".into());
@@ -276,9 +323,9 @@ impl Turn {
                 if !shared.journal.pending()?.is_empty() {
                     return Err("waiting for host tool reconciliation".into());
                 }
-                let extra = (ctx.system_prompt.as_ref().map_or(0, String::len)
-                    + serde_json::to_vec(&ctx.tools)?.len())
-                .div_ceil(4) as u64;
+                let prompt_tokens = ctx.system_prompt.as_deref().map_or(0, estimate_tokens);
+                let extra =
+                    prompt_tokens + serde_json::to_vec(&ctx.tools)?.len().div_ceil(4) as u64;
                 let allowed = config.context_window - config.max_tokens;
                 let threshold = config.compact_at.unwrap_or(allowed).min(allowed);
                 let tokens = size(&records) + extra;
@@ -303,9 +350,15 @@ impl Turn {
             let mut published = false;
             let mut terminal = loop {
                 let Some(event) = inner.next().await else {
+                    for ev in exchange.drain_events() {
+                        write_line(&shared.writer, &ev).await;
+                    }
                     let _ = exchange.finish(None).await;
                     return Err("provider closed before a terminal event".into());
                 };
+                for ev in exchange.drain_events() {
+                    write_line(&shared.writer, &ev).await;
+                }
                 if self.shared.target.reveals_credential(event.partial()) {
                     let _ = exchange.finish(None).await;
                     return Err("provider echoed private credential material".into());
@@ -313,7 +366,12 @@ impl Turn {
                 if event.is_terminal() {
                     break event;
                 }
-                if !matches!(event, Event::Start { .. }) {
+                if matches!(event, Event::Start { .. }) {
+                    if emitted_start {
+                        continue;
+                    }
+                    emitted_start = true;
+                } else {
                     published = true;
                 }
                 if !out.push(event).await {
@@ -363,9 +421,11 @@ impl Turn {
                 let Event::Done { message, .. } = terminal else {
                     return Err("missing continuation message".into());
                 };
+                let mut paused_meta = obs.metadata;
+                paused_meta["paused"] = json!(true);
                 shared.journal.append(
                     &AgentMessage::Assistant(Box::new(message)),
-                    &obs.metadata,
+                    &paused_meta,
                     |_| false,
                     None,
                 )?;
@@ -386,5 +446,67 @@ impl Turn {
             out.push(terminal).await;
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_tokens_weights_cjk_higher_than_ascii() {
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcdefgh"), 2);
+        let cjk = "财务报表分析";
+        assert!(estimate_tokens(cjk) > (cjk.len().div_ceil(4) as u64));
+        assert_eq!(estimate_tokens(cjk), (cjk.len().div_ceil(2) as u64));
+    }
+
+    #[test]
+    fn segment_allows_compacting_sources_without_replay_and_pins_paused() {
+        let user = |s: &str| AgentMessage::User(UserMessage::new(s, 0));
+        let assistant = |s: &str| {
+            let mut m =
+                rpi_ai::AssistantMessage::empty(rpi_ai::Api::OpenaiCompletions, "local", "m", 0);
+            m.content.push(rpi_ai::Content::text(s));
+            AgentMessage::Assistant(Box::new(m))
+        };
+        let recs = vec![
+            Record {
+                seq: 1,
+                message: user("goal"),
+                metadata: json!({"turnId": "t1"}),
+            },
+            Record {
+                seq: 2,
+                message: assistant("search answer"),
+                metadata: json!({"turnId": "t1", "search": {"sources": [{"url": "https://example.org"}]}}),
+            },
+            Record {
+                seq: 3,
+                message: user("latest"),
+                metadata: json!({"turnId": "t2"}),
+            },
+        ];
+        assert_eq!(segment(&recs).unwrap(), (1, 2));
+
+        let paused = vec![
+            Record {
+                seq: 1,
+                message: user("goal"),
+                metadata: json!({"turnId": "t1"}),
+            },
+            Record {
+                seq: 2,
+                message: assistant("paused"),
+                metadata: json!({"turnId": "t1", "paused": true}),
+            },
+            Record {
+                seq: 3,
+                message: user("latest"),
+                metadata: json!({"turnId": "t2"}),
+            },
+        ];
+        assert!(segment(&paused).is_err());
     }
 }

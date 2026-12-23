@@ -10,7 +10,7 @@ use crate::{
     journal::{id, Journal},
     protocol::{response, MAX_CLIENT_PROMPT_BYTES, MAX_FRAME_BYTES},
     search::SearchConfig,
-    writer::{start_rpc_writer, write_line, RpcWriter},
+    writer::{start_rpc_writer_with_secret, write_line, RpcWriter},
     Result, RpcMessageUpdates,
 };
 use rpi_agent::AgentTool;
@@ -168,6 +168,38 @@ fn text_field<'a>(msg: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("invalid {key}").into())
 }
 
+fn parse_user_content(msg: &Value, allow_images: bool) -> Result<rpi_ai::UserContent> {
+    if msg.get("content").is_some() {
+        if msg.get("message").is_some() {
+            return Err("specify either message or content, not both".into());
+        }
+        let decoded = crate::external_tools::decode_content_with_policy(msg, allow_images)
+            .map_err(|e| e.to_string())?;
+        if decoded.is_empty() {
+            return Err("content must not be empty".into());
+        }
+        let has_meaningful = decoded.iter().any(|block| match block {
+            rpi_agent::types::TextContentOrImage::Text(t) => !t.text.trim().is_empty(),
+            rpi_agent::types::TextContentOrImage::Image(_) => true,
+        });
+        if !has_meaningful {
+            return Err("content must contain non-empty text or an image".into());
+        }
+        let blocks = decoded
+            .into_iter()
+            .map(|block| match block {
+                rpi_agent::types::TextContentOrImage::Text(t) => rpi_ai::Content::Text(t),
+                rpi_agent::types::TextContentOrImage::Image(i) => rpi_ai::Content::Image(i),
+            })
+            .collect();
+        Ok(rpi_ai::UserContent::Blocks(blocks))
+    } else {
+        Ok(rpi_ai::UserContent::Text(
+            text_field(msg, "message")?.into(),
+        ))
+    }
+}
+
 impl Host {
     async fn answer(&self, msg: &Value, result: Result<Value>) {
         let mut value = response(
@@ -175,10 +207,8 @@ impl Host {
             msg["type"].as_str().unwrap_or("invalid"),
             result.map(Some).map_err(|e| e.to_string()),
         );
-        if let Some(key) = &self.shared.target.key {
-            if value.to_string().contains(key) {
-                value = response(None, "invalid", Err("credential material rejected".into()));
-            }
+        if self.shared.target.contains_secret(&value) {
+            value = response(None, "invalid", Err("credential material rejected".into()));
         }
         write_line(&self.shared.writer, &value).await;
     }
@@ -230,7 +260,14 @@ impl Host {
                 if pending.is_some() {
                     return Err("interrupted turn must be resolved first".into());
                 }
-                db.begin_prompt(&turn_id, text_field(msg, "message")?.into(), None)?;
+                let allow_images = self
+                    .shared
+                    .target
+                    .model
+                    .input
+                    .contains(&rpi_ai::InputModality::Image);
+                let content = parse_user_content(msg, allow_images)?;
+                db.begin_prompt(&turn_id, content, None)?;
                 Action::Prompt
             }
         };
@@ -249,7 +286,7 @@ impl Host {
         Ok(())
     }
 
-    fn command(&mut self, msg: &Value) -> Result<Value> {
+    async fn command(&mut self, msg: &Value) -> Result<Value> {
         let db = &self.shared.journal;
         let idle = self.active.is_none();
         match text_field(msg, "type")? {
@@ -280,8 +317,8 @@ impl Host {
                     return Ok(json!({"accepted":false}));
                 }
                 let op = db.pending()?.into_iter().next().ok_or("no pending tool")?;
-                self.shared.writer.try_write_line(&json!({"type":"tool_execution_update","turnId":active.turn.id,
-                    "operationId":op.operation_id,"toolName":op.tool_name,"toolCallId":op.tool_call_id,"partialResult":value}));
+                write_line(&self.shared.writer, &json!({"type":"tool_execution_update","turnId":active.turn.id,
+                    "operationId":op.operation_id,"toolName":op.tool_name,"toolCallId":op.tool_call_id,"partialResult":value})).await;
                 Ok(json!({"accepted":true}))
             }
             "external_tool_response" => Ok(json!({"accepted":self.shared.external.respond(msg)?})),
@@ -310,7 +347,14 @@ impl Host {
                     "followUp" => "followUp",
                     _ => return Err("invalid queue".into()),
                 };
-                let qid = db.enqueue(kind, text_field(msg, "message")?)?;
+                let allow_images = self
+                    .shared
+                    .target
+                    .model
+                    .input
+                    .contains(&rpi_ai::InputModality::Image);
+                let content = parse_user_content(msg, allow_images)?;
+                let qid = db.enqueue(kind, &content)?;
                 Ok(json!({"accepted":true,"entryId":qid,"queue":kind}))
             }
             "cancel_queued" => {
@@ -385,12 +429,15 @@ async fn serve(args: &[String]) -> Result<()> {
     }
     let mut path = None;
     let mut list_models = false;
+    let mut rpc_mode = false;
     let mut handoff = false;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--list-models" if !list_models => list_models = true,
-            "--mode" if args.next().map(String::as_str) == Some("rpc") => {}
+            "--mode" if !rpc_mode && args.next().map(String::as_str) == Some("rpc") => {
+                rpc_mode = true
+            }
             "--host-config" if path.is_none() => path = args.next(),
             "--rpc-startup-credential" if !handoff => handoff = true,
             _ => {
@@ -400,6 +447,11 @@ async fn serve(args: &[String]) -> Result<()> {
                 )
             }
         }
+    }
+    if list_models == rpc_mode {
+        return Err(
+            "expected either --mode rpc or --list-models with --host-config <absolute path>".into(),
+        );
     }
     let input = Config::read(Path::new(path.ok_or("--host-config is required")?))?;
     if list_models {
@@ -421,9 +473,13 @@ async fn serve(args: &[String]) -> Result<()> {
         &target.config.session_id,
         &binding,
     )?;
-    let (writer, task, failed) =
-        start_rpc_writer(std::io::stdout(), RpcMessageUpdates::CompactDeltas);
-    let external = ExternalTools::new(writer.clone());
+    let (writer, task, failed) = start_rpc_writer_with_secret(
+        std::io::stdout(),
+        RpcMessageUpdates::CompactDeltas,
+        target.key.clone(),
+    );
+    let allow_images = target.model.input.contains(&rpi_ai::InputModality::Image);
+    let external = ExternalTools::new_with_image_support(writer.clone(), allow_images);
     let shared = Arc::new(Shared {
         target,
         journal,
@@ -508,7 +564,7 @@ async fn serve(args: &[String]) -> Result<()> {
                             }
                         }
                         _ => {
-                            let answer = host.command(&msg);
+                            let answer = host.command(&msg).await;
                             host.answer(&msg, answer).await;
                         }
                     }

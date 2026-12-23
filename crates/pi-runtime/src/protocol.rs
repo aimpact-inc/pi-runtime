@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const PI_BASELINE: &str = "1.2.0";
-pub const MAX_CLIENT_PROMPT_BYTES: usize = 8192;
+pub const MAX_CLIENT_PROMPT_BYTES: usize = 65_536;
 
 pub fn response(id: Option<Value>, command: &str, result: Result<Option<Value>, String>) -> Value {
     let mut out = json!({

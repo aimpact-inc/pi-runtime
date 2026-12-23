@@ -944,17 +944,30 @@ impl StreamState {
         // consumer never sees tool events before the text that preceded them.
         self.flush_pending(producer).await;
         let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let name = value
+            .get("function")
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         if !self.tools.contains_key(&wire_index) {
             let content_index = self.output.content.len();
-            self.output
-                .content
-                .push(Content::tool_call("", "", json!({})));
+            let initial_id = id.unwrap_or_default().to_string();
+            let initial_name = name.unwrap_or_default().to_string();
+            self.output.content.push(Content::tool_call(
+                initial_id.clone(),
+                initial_name.clone(),
+                json!({}),
+            ));
             self.tools.insert(
                 wire_index,
                 ToolState {
                     content_index,
-                    id: String::new(),
-                    name: String::new(),
+                    id: initial_id,
+                    name: initial_name,
                     arguments: String::new(),
                 },
             );
@@ -973,19 +986,10 @@ impl StreamState {
             .tools
             .get_mut(&wire_index)
             .expect("tool state inserted");
-        if let Some(id) = value
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(id) = id {
             tool.id = id.to_string();
         }
-        if let Some(name) = value
-            .get("function")
-            .and_then(|v| v.get("name"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(name) = name {
             tool.name = name.to_string();
         }
         let arguments = value
