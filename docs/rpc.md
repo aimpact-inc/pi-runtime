@@ -6,17 +6,20 @@ The host launches `pi-runtime --mode rpc --host-config /absolute/path/to/config.
 
 For authenticated requests, append `--rpc-startup-credential`. The first line on stdout is `{"type":"startup_credential_request","protocol":"rpi","version":1}`. Write the length of the UTF-8 API key as an unsigned four-byte big-endian integer, then the key bytes, with no newline. The accepted length is 1 through 65,536 bytes. The key stays in process memory and is not an RPC command, CLI argument or configuration field. Do not log the stdin stream.
 
-The next line is `ready`. An explicitly anonymous local endpoint skips the credential handshake on all three protocols. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
+The next line is `ready`. Its `route` object reports `access`, `provider`, `plan`, `api`, `model`, `contextWindow` and `maxTokens`. An explicitly anonymous local endpoint skips the credential handshake on all four protocols. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
+
+For model selection before opening a session, use [discovery](providers.md#选择与发现). `--list-providers` is local. `--list-models --host-config <absolute path>` accepts the startup credential flag and exits after its `models` frame. It does not open a session or send prompts.
 
 ### Configuration
 
 | Field | Meaning |
 | --- | --- |
-| `api` | `openai-completions`, `openai-responses` or `anthropic-messages` |
-| `provider`, `model` | Explicit stable provider ID and endpoint model ID |
-| `baseUrl` | Base before `/chat/completions`, `/responses` or `/v1/messages`. Use HTTPS for remote APIs. No credentials, query, fragment or redirects |
-| `local` | Explicitly permits local HTTP. Allows a local model server or gateway to supply its own authentication |
-| `contextWindow`, `maxTokens` | Positive model context and output limits. Reserve the output space before sending |
+| `api` | `openai-completions`, `openai-responses`, `anthropic-messages` or `google-generative-ai`. Required with CC Switch and custom endpoints |
+| `provider`, `model` | Explicit provider and endpoint model IDs. For a gateway keep the full ID it supplies |
+| `plan` | Optional direct subscription API selection. Use a value from `--list-providers` for that provider, for example `coding` for Z.ai |
+| `baseUrl` | Omit to use the preset. For custom APIs provide a Chat or Responses version base, a Messages root before `/v1/messages`, or the Gemini base before `/models`. For gateways use the service root. Use HTTPS for remote APIs. No credentials, query, fragment or redirects |
+| `local` | Explicitly permits local HTTP. Local service and gateway presets default to anonymous access only on loopback |
+| `contextWindow`, `maxTokens` | Positive model context and output limits. Magpie may provide these via discovery. Set `maxTokens` below the context window |
 | `compactAt` | Optional estimated input threshold, capped at the available input window |
 | `sessionDir`, `sessionId` | Absolute host state directory and identifier using 1–128 ASCII letters, digits, underscores or hyphens |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
@@ -25,7 +28,7 @@ The next line is `ready`. An explicitly anonymous local endpoint skips the crede
 | `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
 | `search` | Optional [provider search contract](search.md) |
 
-Use a fresh session for a different model or endpoint. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
+Use a fresh session for a different model, protocol, provider, plan or endpoint. Gemini replies keep their original signed model parts in this session, including the order and optional IDs of parallel function calls. Only client function calls reach the host. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
 
 ## Turn lifecycle
 

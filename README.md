@@ -4,6 +4,25 @@ A Rust agent process for applications that own their tools and credentials. It s
 
 The executable has no terminal UI, dynamic plugin loader, shell tools, account login or model weights. Search is off unless the host explicitly configures it. The runtime never switches to an external assistant or another search vendor.
 
+## Pick a provider
+
+`pi-runtime --list-providers` prints the built-in endpoints without contacting a server. A provider with a subscription API key, including Z.ai Coding Plan, uses the API path. For a local reverse proxy, choose `magpie` or `cc-switch` and keep sign-in in the proxy.
+
+```sh
+cargo build --locked --release -p pi-runtime
+target/release/pi-runtime --list-providers
+printf '%s\n' '{"provider":"magpie"}' >catalog.json
+target/release/pi-runtime --list-models --host-config "$PWD/catalog.json"
+```
+
+To make a real tool request, choose a model ID returned by the running gateway. This can consume the selected account's quota.
+
+```sh
+python3 examples/local_tool.py --provider magpie --model "$MODEL_ID"
+```
+
+See [API keys, plans and gateways](docs/providers.md) for CC Switch, Gemini, authenticated APIs and model selection. [Verification results](docs/provider-verification.md) distinguish simulated protocol checks from live service access.
+
 ## Try a local model
 
 Build with stable Rust and a C compiler. Linux builds also require `pkg-config` and OpenSSL development headers. The binary uses the operating system TLS stack through native-tls.
@@ -51,9 +70,9 @@ For an API key, add `--rpc-startup-credential` and use the [private stdin handsh
 | --- | --- |
 | [pi-runtime](crates/pi-runtime) | Host RPC, tool receipts, SQLite session state, compaction, search, and usage |
 | [rpi-agent](crates/rpi-agent) | Provider-neutral agent loop, tool validation and ordered events |
-| [rpi-ai](crates/rpi-ai) | Streaming Chat Completions, Responses and Anthropic Messages adapters |
+| [rpi-ai](crates/rpi-ai) | Streaming Chat Completions, Responses, Anthropic Messages and Gemini adapters |
 
-See [RPC and recovery](docs/rpc.md), [search capabilities](docs/search.md), the [product requirements](docs/prd.md), [verification results](docs/verification.md) and [source history](UPSTREAM.md). Run the offline checks locally with `cargo test --workspace --locked`. They use loopback providers and do not require an account. Passing the fixtures does not certify a live endpoint or plan.
+See [RPC and recovery](docs/rpc.md), [search capabilities](docs/search.md), the [product requirements](docs/prd.md), [initial acceptance record](docs/verification.md) and [source history](UPSTREAM.md). Run the offline checks locally with `cargo test --workspace --locked`. They use loopback providers and do not require an account. Passing the fixtures does not certify a live endpoint or plan.
 
 ## License
 

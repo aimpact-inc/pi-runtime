@@ -26,3 +26,7 @@ import_id=$(git diff "$import^" "$import" -- crates/rpi-agent/ | git patch-id --
 test -n "$source_id" && test "$source_id" = "$import_id" || exit 1
 git diff "$import" HEAD -- crates/rpi-agent/
 ```
+
+## Provider contracts
+
+The provider catalogue and adapters were implemented in this repository. Endpoint choices and routing behavior were checked against vendor documentation, [Magpie v0.1.7041](https://github.com/yetone/magpie/blob/v0.1.7041/internal/provider/presets.go) and the [CC Switch 4.0.60 HTTP routes](https://github.com/farion1231/cc-switch/blob/v4.0.60/src-tauri/src/proxy/server.rs). Neither application is bundled or linked. Each proxy retains ownership of its upstream accounts. See [provider verification](docs/provider-verification.md) for the scope of the tests.
