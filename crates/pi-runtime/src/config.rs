@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Explicit host input only. No discovery of cwd, provider files or shell state.
-use crate::{catalog, search::SearchConfig, Result};
+use crate::{cache::CacheRetention, catalog, search::SearchConfig, Result};
 use rpi_ai::model::{OpenaiCompletionsCompat, OpenaiThinkingFormat};
 use rpi_ai::providers::{
     anthropic::AnthropicProvider, openai_completions::OpenAiCompletionsProvider,
@@ -64,6 +64,8 @@ pub(crate) struct Config {
     pub thinking: Option<ThinkingLevel>,
     pub thinking_format: Option<OpenaiThinkingFormat>,
     pub supports_reasoning_effort: Option<bool>,
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
     pub compact_at: Option<u64>,
     pub token_limit: Option<u64>,
     pub max_retries: Option<u32>,
@@ -257,6 +259,13 @@ impl Config {
                 "cerebras" if enabled => body["reasoning_format"] = json!("parsed"),
                 _ => {}
             }
+        }
+        // Requests are not stored, so the vendor must return its reasoning for
+        // the next request to repeat it. xAI reasons without being asked.
+        if self.api == Api::OpenaiResponses
+            && (self.provider == "xai" || self.thinking.is_some_and(|t| t != ThinkingLevel::Off))
+        {
+            body["include"] = json!(["reasoning.encrypted_content"]);
         }
     }
 

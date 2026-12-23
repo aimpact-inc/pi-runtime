@@ -21,6 +21,7 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `local` | Explicitly permits local HTTP. Local service and gateway presets default to anonymous access only on loopback |
 | `contextWindow`, `maxTokens` | Positive model context and output limits. Magpie may provide these via discovery. Set `maxTokens` below the context window |
 | `compactAt` | Optional estimated input threshold, capped at the available input window |
+| `cacheRetention` | `short` by default, `long` or `none`. See [prompt caching](#prompt-caching) |
 | `sessionDir`, `sessionId` | Absolute host state directory and identifier using 1â€“128 ASCII letters, digits, underscores or hyphens |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
@@ -29,6 +30,32 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `search` | Optional [provider search contract](search.md) |
 
 Use a fresh session for a different model, protocol, provider, plan or endpoint. Gemini replies keep their original signed model parts in this session, including the order and optional IDs of parallel function calls. Only client function calls reach the host. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
+
+### Prompt caching
+
+A long task repeats its whole history on every request. Vendors bill the repeated prefix at a reduced price when they find it in their cache. The runtime asks for this in the way each vendor documents.
+
+| Route | What the runtime sends |
+| --- | --- |
+| `anthropic-messages` | `cache_control` on the last host tool, the system prompt, the newest input and the end of the previous request |
+| OpenRouter with an `anthropic/` or `qwen/` model | The same marks, and `x-session-id` |
+| `openai-responses` | `prompt_cache_key` |
+| Chat Completions on OpenAI, Azure OpenAI, Kimi, Mistral, Fireworks, Together and Volcengine | `prompt_cache_key` |
+| Chat Completions on xAI | `x-grok-conv-id` |
+| OpenCode Go | `x-session-affinity` |
+| Other Chat Completions routes and Gemini | Nothing. DeepSeek, Z.ai, Qwen and Gemini cache repeated prefixes automatically |
+
+The key is a SHA-256 digest of `sessionId`. Keep the same `sessionId` when reopening a conversation.
+
+`long` keeps Claude's cache for one hour instead of five minutes. It applies to `anthropic`, to `anthropic/` models on OpenRouter, and to gateways and custom endpoints using `anthropic-messages`. Elsewhere it equals `short`. Claude bills a one-hour write at 2 times the input price and a five-minute write at 1.25 times. Choose `long` when a person reads and answers between turns, and `short` for unattended tasks. `none` sends no marks or keys. Vendors that cache automatically still do. Summary requests are never marked, because they are not repeated.
+
+A cache entry matches only an identical prefix, in the order tools, system prompt, messages. The host can keep it intact:
+
+- Register the same tools with the same definitions after a restart. Their order does not matter, because the runtime sorts them by name.
+- Keep `systemPrompt`, `skills` and `appendSystemPrompt` constant within a session. Put the date, open files and other changing facts in the prompt message.
+- A search limit (`maxSearches` or `maxCalls`) or `required` can change the tool list or tool choice after a search. The following request then pays for part or all of the prefix again.
+
+Check `cacheRead` and `cacheWrite` in `request_usage` to see what the vendor reported.
 
 ## Turn lifecycle
 

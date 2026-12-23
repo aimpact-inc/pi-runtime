@@ -64,6 +64,9 @@ impl Registry {
             }
             definitions.push(definition);
         }
+        // Tools open the cached prefix. A host that lists them in another order
+        // after a restart must not pay for the whole conversation again.
+        definitions.sort_by(|a, b| a.name.cmp(&b.name));
         let reserved = vec!["web_search".to_owned(), "web_read".to_owned()];
         validate_external_tool_definitions(&definitions, &reserved).map_err(|e| e.to_string())?;
         let prompt = msg

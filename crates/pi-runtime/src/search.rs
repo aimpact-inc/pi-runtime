@@ -289,7 +289,7 @@ impl SearchConfig {
                 if let Some(n) = remaining {
                     body["max_tool_calls"] = json!(n);
                 }
-                if matches!(vendor, Openai | AzureOpenai | Moonshot | Qwen | Xai) {
+                if matches!(vendor, Openai | AzureOpenai | Moonshot | Qwen) {
                     let includes = body
                         .as_object_mut()
                         .ok_or("invalid request body")?
@@ -297,11 +297,7 @@ impl SearchConfig {
                         .or_insert_with(|| json!([]))
                         .as_array_mut()
                         .ok_or("invalid include list")?;
-                    includes.push(if vendor == Xai {
-                        json!("reasoning.encrypted_content")
-                    } else {
-                        json!("web_search_call.action.sources")
-                    });
+                    includes.push(json!("web_search_call.action.sources"));
                 }
             }
             (Api::GoogleGenerativeAi, Google) => {
