@@ -117,7 +117,8 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
     {
         return Err("operation identity mismatch".into());
     }
-    if op.is_search() {
+    let never_offered = op.never_offered();
+    if op.is_search() && !never_offered {
         return Err("resume built-in search operations without replay".into());
     }
     let status = text_field(msg, "status")?;
@@ -148,8 +149,10 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
                 }
                 _ => json!({"operationId": op.operation_id, "recovered": true}),
             };
-            shared.journal.append(&result, &meta, |_| false, None)?;
+            shared.journal.append(&result, &meta, |_| None, None)?;
         }
+        // Resuming answers the call itself, so there is no tool to authorize.
+        "notExecuted" if never_offered => {}
         "notExecuted" | "replaySafe" => {
             if !registry
                 .definitions
@@ -188,7 +191,7 @@ pub(super) fn retire_rejected_batch(
         };
         let message = tool_result(op, Err(AgentError::Tool(reason.into())));
         let meta = json!({"operationId":op.operation_id, "turnId":turn.id});
-        journal.append(&message, &meta, |_| false, None)?;
+        journal.append(&message, &meta, |_| None, None)?;
     }
     Ok(())
 }
@@ -207,10 +210,16 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
         if op.dispatched && !op.is_search() {
             return Err("operation outcome is unknown".into());
         }
+        // A tool registered since then does not make an invented call real.
         let tool = tools
             .iter()
             .find(|t| t.schema().name == op.tool_name)
-            .ok_or("tool is not currently authorized")?;
+            .filter(|_| !op.never_offered());
+        // The search grant is unchanged, so a missing search tool was never given.
+        // Any other missing tool may be one the host has yet to register.
+        if tool.is_none() && !op.never_offered() && !op.is_search() {
+            return Err("tool is not currently authorized".into());
+        }
         if turn.signal.is_cancelled() {
             return Err("recovery cancelled".into());
         }
@@ -231,7 +240,7 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
             Err(AgentError::Tool(
                 "interrupted search was not repeated; result unavailable".into(),
             ))
-        } else {
+        } else if let Some(tool) = tool {
             tool.execute(
                 &op.tool_call_id,
                 op.arguments.clone(),
@@ -239,6 +248,11 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
                 Arc::new(|_| {}),
             )
             .await
+        } else {
+            // The answer an uninterrupted run gives.
+            Err(AgentError::StructuredTool(Box::new(
+                AgentToolResult::error_text(format!("Tool {} not found", op.tool_name)),
+            )))
         };
         if turn.signal.is_cancelled() {
             return Err("recovery interrupted".into());
@@ -252,7 +266,7 @@ pub(super) async fn dispatch_reserved(turn: &Turn, tools: &[Arc<dyn AgentTool>])
         };
         turn.shared
             .journal
-            .append(&message, &meta, |_| false, None)?;
+            .append(&message, &meta, |_| None, None)?;
         turn.publish_committed_search(&meta).await;
         if let AgentMessage::ToolResult(tr) = &message {
             let result_json = serde_json::to_value(tr.as_ref()).unwrap_or(Value::Null);

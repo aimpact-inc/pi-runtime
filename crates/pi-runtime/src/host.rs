@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     path::Path,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -105,6 +105,8 @@ pub(crate) struct Turn {
     pub searched: AtomicBool,
     pub(crate) search_in_flight: AtomicBool,
     registry: Registry,
+    // Names of the host and search tools the model is given in this turn.
+    offered: OnceLock<HashSet<String>>,
     metadata: Mutex<Value>,
     failure: Mutex<Option<String>>,
     blamed: Mutex<Option<Failure>>,
@@ -124,6 +126,7 @@ impl Turn {
             registry,
             id,
             signal: CancellationToken::new(),
+            offered: OnceLock::new(),
             searched: AtomicBool::new(false),
             search_in_flight: AtomicBool::new(false),
             metadata: Mutex::new(Value::Null),
@@ -163,6 +166,11 @@ impl Turn {
             f.get_or_insert_with(|| error.to_owned());
         }
         self.signal.cancel();
+    }
+    /// `None` for a name that is not a tool of this turn.
+    fn replay_safe(&self, name: &str) -> Option<bool> {
+        let offered = self.offered.get().is_some_and(|all| all.contains(name));
+        offered.then(|| self.registry.safe.contains(name))
     }
     fn tools(self: &Arc<Self>) -> Result<Vec<Arc<dyn AgentTool>>> {
         let mut tools = crate::search::tools(self)?;
