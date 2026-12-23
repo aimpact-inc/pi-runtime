@@ -524,9 +524,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-            }
+            use tokio::io::AsyncReadExt;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Closing with unread input can reset the connection on Windows
+            // before the client sees the deliberately invalid TLS response.
+            sock.read_u8().await.unwrap();
+            sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .unwrap();
+            sock.shutdown().await.unwrap();
+            let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let prepared = PreparedJsonRequest::new_body(
