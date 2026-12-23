@@ -281,8 +281,24 @@ pub(crate) fn startup_key(handoff: bool) -> Result<Option<SecretKey>> {
     }
 }
 
-pub(crate) fn http_client() -> Result<reqwest::Client> {
-    http_client_for("", None, false, None)
+pub(crate) fn validate_proxy(
+    base_url: &str,
+    proxy_url: Option<&str>,
+    use_system_proxy: bool,
+) -> Result<()> {
+    if proxy_url.is_some() && use_system_proxy {
+        return Err("specify either proxyUrl or useSystemProxy, not both".into());
+    }
+    if let Some(raw) = proxy_url {
+        let parsed = reqwest::Url::parse(raw).map_err(|_| "invalid proxyUrl")?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+            return Err("proxyUrl must use http:// or https:// with a host".into());
+        }
+    }
+    if use_system_proxy {
+        rpi_ai::http::resolve_http_proxy_url_for_target(base_url, None)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn http_client_for(
@@ -291,15 +307,10 @@ pub(crate) fn http_client_for(
     use_system_proxy: bool,
     ca_cert_path: Option<&Path>,
 ) -> Result<reqwest::Client> {
-    if proxy_url.is_some() && use_system_proxy {
-        return Err("specify either proxyUrl or useSystemProxy, not both".into());
-    }
+    validate_proxy(base_url, proxy_url, use_system_proxy)?;
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(raw) = proxy_url {
         let parsed = reqwest::Url::parse(raw).map_err(|_| "invalid proxyUrl")?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-            return Err("proxyUrl must use http:// or https:// with a host".into());
-        }
         let proxy = reqwest::Proxy::all(parsed.as_str()).map_err(|_| "invalid proxyUrl")?;
         builder = builder.proxy(proxy);
     } else if use_system_proxy {
@@ -416,18 +427,11 @@ impl Config {
                 return Err("inputModalities must be non-empty and include 'text'".into());
             }
         }
-        if self.proxy_url.is_some() && self.use_system_proxy {
-            return Err("specify either proxyUrl or useSystemProxy, not both".into());
-        }
-        if let Some(raw) = &self.proxy_url {
-            let parsed = reqwest::Url::parse(raw).map_err(|_| "invalid proxyUrl")?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-                return Err("proxyUrl must use http:// or https:// with a host".into());
-            }
-        }
-        if self.use_system_proxy {
-            rpi_ai::http::resolve_http_proxy_url_for_target(&self.base_url, None)?;
-        }
+        validate_proxy(
+            &self.base_url,
+            self.proxy_url.as_deref(),
+            self.use_system_proxy,
+        )?;
         if let Some(path) = &self.ca_cert_path {
             load_ca_certificates(path)?;
         }
@@ -689,7 +693,7 @@ impl Config {
                 .and_then(|s| s.magpie_origin(&self))
                 .is_some()
         {
-            http_client()?
+            http_client_for("", None, false, self.ca_cert_path.as_deref())?
         } else {
             client
         };

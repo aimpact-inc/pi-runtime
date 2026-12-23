@@ -1068,4 +1068,29 @@ async fn network_headers_ca_cert_lan_http_and_max_turns() {
     )
     .await;
     assert!(!out.status.success());
+
+    // 5. --list-models validates proxyUrl/useSystemProxy before credential handoff.
+    let bad_proxy_cfg = lan_off.root.path().join("bad_proxy_models.json");
+    std::fs::write(
+        &bad_proxy_cfg,
+        json!({
+            "provider": "openai",
+            "proxyUrl": "socks5://127.0.0.1:1080"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = run_cli(
+        &[
+            "--list-models",
+            "--host-config",
+            bad_proxy_cfg.to_str().unwrap(),
+            "--rpc-startup-credential",
+        ],
+        &[],
+        None,
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "must fail before credential handoff");
 }

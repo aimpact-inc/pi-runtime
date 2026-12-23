@@ -91,8 +91,12 @@ fn parse_partial_arg_path(path: &str) -> Result<Vec<JsonPathSegment>, AiError> {
                     while i < bytes.len() {
                         if bytes[i] == b'\\' && i + 1 < bytes.len() {
                             i += 1;
-                            field.push(bytes[i] as char);
-                            i += 1;
+                            let ch = path[i..]
+                                .chars()
+                                .next()
+                                .ok_or_else(|| invalid("invalid Gemini partialArg jsonPath"))?;
+                            field.push(ch);
+                            i += ch.len_utf8();
                         } else if bytes[i] == quote {
                             i += 1;
                             closed = true;
@@ -1107,5 +1111,18 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn parse_partial_arg_path_handles_escaped_multibyte_utf8() {
+        let mut root = Value::Object(Map::new());
+        let mut continuing = HashSet::new();
+        apply_partial_arg(
+            &mut root,
+            &json!({"jsonPath": "$['\\é']", "stringValue": "ok"}),
+            &mut continuing,
+        )
+        .unwrap();
+        assert_eq!(root["é"], json!("ok"));
     }
 }

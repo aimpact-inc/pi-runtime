@@ -458,16 +458,14 @@ pub(super) async fn fetch(c: &Connection, key: Option<&str>) -> Result<Vec<Row>>
 
 pub(crate) async fn list_models(doc: Value, handoff: bool) -> Result<Value> {
     let c: Connection = serde_json::from_value(doc)?;
-    c.endpoint()?;
+    let (_, base, _) = c.endpoint()?;
     if let Some(headers) = &c.headers {
         config::validate_headers(headers, None)?;
     }
     if let Some(path) = &c.ca_cert_path {
         config::load_ca_certificates(path)?;
     }
-    if c.proxy_url.is_some() && c.use_system_proxy {
-        return Err("specify either proxyUrl or useSystemProxy, not both".into());
-    }
+    config::validate_proxy(&base, c.proxy_url.as_deref(), c.use_system_proxy)?;
     let key = config::startup_key(handoff)?;
     let models = fetch(&c, key.as_deref().map(|v| v.as_str())).await?;
     let result =
