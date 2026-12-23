@@ -232,7 +232,10 @@ impl ExternalTools {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(AgentError::Abort)?;
-        let request = self.broker.register().map_err(AgentError::Tool)?;
+        let request = self
+            .broker
+            .register(operation.map(|op| op.operation_id.as_str()))
+            .map_err(AgentError::Tool)?;
         let mut close = CloseRequest {
             writer: writer.clone(),
             id: request.id.clone(),

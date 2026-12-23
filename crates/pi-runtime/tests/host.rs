@@ -73,6 +73,16 @@ impl Peer {
             .unwrap_or_else(|| panic!("missing {kind}: {:?}", self.seen))
     }
 
+    // Events can overtake the response to the command that caused them.
+    async fn nth(&mut self, kind: &str, n: usize) -> Value {
+        loop {
+            if let Some(event) = self.seen.iter().filter(|e| e["type"] == kind).nth(n) {
+                return event.clone();
+            }
+            self.wait(kind).await;
+        }
+    }
+
     async fn command(&mut self, mut msg: Value) -> Value {
         msg["id"] = json!(self.seen.len() + 1);
         let stdin = self.child.stdin.as_mut().unwrap();
@@ -3205,5 +3215,212 @@ async fn exhausted_native_grant_rejects_a_second_search_on_a_tool_continuation()
         .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
         .await;
     assert_eq!(usage["usage"]["searches"]["known"], 2);
+    p.stop().await;
+}
+
+async fn register_look_and_apply(p: &mut Peer) {
+    p.ok(json!({"type":"configure_external_tools","tools":[
+        {"name":"look","description":"host read","inputSchema":{"type":"object"},
+            "parallel":true,"replaySafe":true},
+        {"name":"apply","description":"host write","inputSchema":{"type":"object"}}]}))
+        .await;
+}
+
+fn calls(names: &[&str]) -> Value {
+    let calls: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(n, name)| {
+            json!({"index":n,"type":"function","id":format!("call-{n}"),
+                "function":{"name":name,"arguments":json!({"n":n}).to_string()}})
+        })
+        .collect();
+    chunk(
+        json!({"role":"assistant","tool_calls":calls}),
+        json!("tool_calls"),
+    )
+}
+
+fn answer(request: &Value) -> Value {
+    json!({"type":"external_tool_response","requestId":request["requestId"],"result":{"content":[
+        {"type":"text","text":format!("result {}", request["arguments"]["n"])}]}})
+}
+
+// The tool results a model request carries, as (call ID, text).
+fn results(body: &Value) -> Vec<(String, String)> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| {
+            let text = |key: &str| m[key].as_str().unwrap().to_owned();
+            (text("tool_call_id"), text("content"))
+        })
+        .collect()
+}
+
+fn in_order(count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|n| (format!("call-{n}"), format!("result {n}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn parallel_calls_are_all_asked_at_once_and_matched_by_identity() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    register_look_and_apply(&mut p).await;
+    p.prompt("read three").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![calls(&["look"; 3])]).await;
+    let mut asked = vec![];
+    for n in 0..3 {
+        let request = p.wait("external_tool_request").await;
+        assert_eq!(request["toolCallId"], format!("call-{n}"));
+        asked.push(request);
+    }
+    for (done, request) in asked.iter().rev().enumerate() {
+        let n = &request["arguments"]["n"];
+        let progress =
+            json!({"type":"external_tool_progress","requestId":request["requestId"],"progress":n});
+        assert_eq!(p.ok(progress.clone()).await["accepted"], true);
+        let is_update = |e: &&Value| e["type"] == "tool_execution_update";
+        let update = p.seen.iter().rfind(is_update).unwrap();
+        assert_eq!(update["operationId"], request["operationId"]);
+        assert_eq!(update["toolCallId"], request["toolCallId"]);
+        assert_eq!(&update["partialResult"], n);
+        p.ok(answer(request)).await;
+        let end = p.nth("tool_execution_end", done).await;
+        assert_eq!(end["toolCallId"], request["toolCallId"]);
+        assert_eq!(p.ok(progress).await["accepted"], false);
+    }
+    let (socket, _, body) = f.request().await;
+    assert_eq!(results(&body), in_order(3));
+
+    // One tool that must run alone makes the whole reply run in model order.
+    chat(socket, vec![calls(&["look", "apply", "look"])]).await;
+    for n in 0..3 {
+        let request = p.nth("external_tool_request", 3 + n).await;
+        assert_eq!(request["arguments"]["n"], n);
+        p.ok(json!({"type":"ping"})).await;
+        let asked = |e: &&Value| e["type"] == "external_tool_request";
+        assert_eq!(p.seen.iter().filter(asked).count(), 4 + n);
+        p.ok(answer(&request)).await;
+    }
+    let (socket, _, body) = f.request().await;
+    assert_eq!(results(&body)[3..], in_order(3));
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn a_crash_among_parallel_calls_leaves_only_the_unfinished_to_reconcile() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    register_look_and_apply(&mut p).await;
+    p.prompt("read three").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![calls(&["look"; 3])]).await;
+    let mut asked = vec![];
+    for _ in 0..3 {
+        asked.push(p.wait("external_tool_request").await);
+    }
+    p.ok(answer(&asked[1])).await;
+    p.nth("tool_execution_end", 0).await;
+    p.child.kill().await.unwrap();
+
+    let mut p = Peer::spawn(&f, false).await;
+    register_look_and_apply(&mut p).await;
+    let pending = p.ok(json!({"type":"get_pending_operations"})).await["operations"].clone();
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(pending[0]["operationId"], asked[0]["operationId"]);
+    assert_eq!(pending[1]["operationId"], asked[2]["operationId"]);
+    // The last one is settled first.
+    let mut done = json!({"type":"resolve_external_tool","operationId":asked[2]["operationId"],"toolName":"look",
+        "argumentsSha256":asked[2]["argumentsSha256"],"status":"completed"});
+    done["result"] = answer(&asked[2])["result"].clone();
+    assert_eq!(p.ok(done).await["resolved"], true);
+    assert_eq!(
+        p.command(json!({"type":"resume_pending"})).await["success"],
+        false
+    );
+    p.ok(json!({"type":"resolve_external_tool","operationId":asked[0]["operationId"],"toolName":"look",
+        "argumentsSha256":asked[0]["argumentsSha256"],"status":"replaySafe"})).await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let retry = p.nth("external_tool_request", 0).await;
+    assert_eq!(retry["operationId"], asked[0]["operationId"]);
+    p.ok(answer(&retry)).await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(results(&body), in_order(3));
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    let asked = |e: &&Value| e["type"] == "external_tool_request";
+    assert_eq!(p.seen.iter().filter(asked).count(), 1);
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn aborting_parallel_calls_ends_each_once_and_keeps_finished_results() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    register_look_and_apply(&mut p).await;
+    p.prompt("read three").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![calls(&["look"; 3])]).await;
+    let mut asked = vec![];
+    for _ in 0..3 {
+        asked.push(p.wait("external_tool_request").await);
+    }
+    p.ok(answer(&asked[2])).await;
+    p.nth("tool_execution_end", 0).await;
+    p.ok(json!({"type":"abort"})).await;
+    let end = p.nth("agent_settled", 0).await;
+    assert_eq!(end["outcome"], "aborted");
+    let pending = end["pendingOperations"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (n, request) in asked.iter().enumerate() {
+        let count = |kind: &str, key: &str| {
+            p.seen
+                .iter()
+                .filter(|e| e["type"] == kind && e[key] == request[key])
+                .count()
+        };
+        assert_eq!(count("external_tool_request_closed", "requestId"), 1);
+        assert_eq!(count("tool_execution_end", "toolCallId"), 1);
+        if n < 2 {
+            assert_eq!(pending[n]["operationId"], request["operationId"]);
+            assert_eq!(pending[n]["dispatched"], true);
+        }
+    }
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn more_parallel_calls_than_the_request_limit_wait_instead_of_failing() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    register_look_and_apply(&mut p).await;
+    p.prompt("read many").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![calls(&["look"; 70])]).await;
+    let mut asked = vec![];
+    for _ in 0..64 {
+        asked.push(p.wait("external_tool_request").await);
+    }
+    for n in 0..70 {
+        p.ok(answer(&asked[n])).await;
+        // Each answer admits one more call.
+        if asked.len() < 70 {
+            asked.push(p.nth("external_tool_request", asked.len()).await);
+        }
+    }
+    // Each result is flushed to disk on its own, which is slow on some systems.
+    p.nth("tool_execution_end", 69).await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(results(&body), in_order(70));
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     p.stop().await;
 }

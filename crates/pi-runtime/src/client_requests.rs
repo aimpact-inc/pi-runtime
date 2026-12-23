@@ -9,11 +9,16 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const MAX_PENDING: usize = 64;
+pub const MAX_PENDING: usize = 64;
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
 
 type Reply = Result<Value, String>;
-type Pending = HashMap<String, Option<oneshot::Sender<Reply>>>;
+type Pending = HashMap<String, Slot>;
+
+struct Slot {
+    sender: Option<oneshot::Sender<Reply>>,
+    operation: Option<String>,
+}
 
 #[derive(Clone, Default)]
 pub struct ClientRequestBroker {
@@ -27,7 +32,7 @@ pub struct ClientRequest {
 }
 
 impl ClientRequestBroker {
-    pub fn register(&self) -> Result<ClientRequest, String> {
+    pub fn register(&self, operation: Option<&str>) -> Result<ClientRequest, String> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.len() >= MAX_PENDING {
             return Err("too many pending client requests".into());
@@ -36,7 +41,13 @@ impl ClientRequestBroker {
         // resolve a subsequent operation, even for the same method.
         let id = format!("native:{}", uuid::Uuid::new_v4());
         let (sender, receiver) = oneshot::channel();
-        pending.insert(id.clone(), Some(sender));
+        pending.insert(
+            id.clone(),
+            Slot {
+                sender: Some(sender),
+                operation: operation.map(str::to_owned),
+            },
+        );
         Ok(ClientRequest {
             broker: self.clone(),
             id,
@@ -44,10 +55,15 @@ impl ClientRequestBroker {
         })
     }
 
-    pub fn is_waiting(&self, id: &str) -> bool {
+    /// The operation a request serves, while its reply is still awaited.
+    pub fn waiting_operation(&self, id: &str) -> Option<String> {
         self.pending
             .lock()
-            .is_ok_and(|pending| pending.get(id).is_some_and(Option::is_some))
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .filter(|slot| slot.sender.is_some())?
+            .operation
+            .clone()
     }
 
     pub fn resolve(&self, id: &str, reply: Reply) -> bool {
@@ -55,7 +71,7 @@ impl ClientRequestBroker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(id)
-            .and_then(Option::take)
+            .and_then(|slot| slot.sender.take())
             .is_some_and(|sender| sender.send(reply).is_ok())
     }
 
@@ -96,27 +112,27 @@ mod tests {
     async fn bounded_admission_drop_and_duplicate_replies() {
         let broker = ClientRequestBroker::default();
         let requests: Vec<_> = (0..MAX_PENDING)
-            .map(|_| broker.register().unwrap())
+            .map(|_| broker.register(None).unwrap())
             .collect();
-        assert!(broker.register().is_err());
+        assert!(broker.register(None).is_err());
         let id = requests[0].id.clone();
         assert!(broker.resolve(&id, Ok(Value::Null)));
         assert!(!broker.resolve(&id, Ok(Value::Null)));
         assert!(
-            broker.register().is_err(),
+            broker.register(None).is_err(),
             "resolved but unconsumed requests still own slots"
         );
         drop(requests);
         assert!(broker.pending.lock().unwrap().is_empty());
         assert!(!broker.resolve(&id, Ok(Value::Null)));
-        assert!(broker.register().is_ok());
+        assert!(broker.register(None).is_ok());
     }
 
     #[tokio::test]
     async fn timeout_cancellation_shutdown_and_aborted_wait_retire() {
         let broker = ClientRequestBroker::default();
         let cancel = CancellationToken::new();
-        let request = broker.register().unwrap();
+        let request = broker.register(None).unwrap();
         let id = request.id.clone();
         assert!(request
             .wait(Duration::from_millis(1), &cancel)
@@ -126,7 +142,7 @@ mod tests {
         assert!(!broker.resolve(&id, Ok(Value::Null)));
         assert!(broker.pending.lock().unwrap().is_empty());
 
-        let request = broker.register().unwrap();
+        let request = broker.register(None).unwrap();
         cancel.cancel();
         assert!(request
             .wait(Duration::from_secs(1), &cancel)
@@ -135,14 +151,14 @@ mod tests {
             .contains("cancelled"));
         assert!(broker.pending.lock().unwrap().is_empty());
 
-        let request = broker.register().unwrap();
+        let request = broker.register(None).unwrap();
         broker.cancel_all();
         assert!(request
             .wait(Duration::from_secs(1), &CancellationToken::new())
             .await
             .unwrap_err()
             .contains("closed"));
-        let request = broker.register().unwrap();
+        let request = broker.register(None).unwrap();
         let id = request.id.clone();
         let task = tokio::spawn(async move {
             request

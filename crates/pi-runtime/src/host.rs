@@ -4,6 +4,7 @@ use crate::external::{
     create_external_tool, validate_external_tool_definitions, ExternalToolDefinition,
 };
 use crate::{
+    client_requests::MAX_PENDING,
     config::{Config, Target},
     external_tools::ExternalTools,
     framing::read_frame,
@@ -20,7 +21,7 @@ use std::{
     path::Path,
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::Semaphore, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 mod drive;
@@ -101,6 +102,8 @@ pub(crate) struct Turn {
     failure: Mutex<Option<String>>,
     injecting: Mutex<Option<String>>,
     interrupted: AtomicBool,
+    // A reply with more calls than the host can be asked at once waits here.
+    slots: Semaphore,
 }
 
 impl Turn {
@@ -119,6 +122,7 @@ impl Turn {
             failure: Mutex::new(None),
             injecting: Mutex::new(None),
             interrupted: AtomicBool::new(false),
+            slots: Semaphore::new(MAX_PENDING),
         })
     }
     fn search_state(&self) -> Result<Value> {
@@ -323,10 +327,14 @@ impl Host {
                 let Some(active) = &self.active else {
                     return Ok(json!({"accepted":false}));
                 };
-                if !self.shared.external.broker.is_waiting(request) {
+                let Some(id) = self.shared.external.broker.waiting_operation(request) else {
                     return Ok(json!({"accepted":false}));
-                }
-                let op = db.pending()?.into_iter().next().ok_or("no pending tool")?;
+                };
+                let op = db
+                    .pending()?
+                    .into_iter()
+                    .find(|op| op.operation_id == id)
+                    .ok_or("no pending tool")?;
                 write_line(&self.shared.writer, &json!({"type":"tool_execution_update","turnId":active.turn.id,
                     "operationId":op.operation_id,"toolName":op.tool_name,"toolCallId":op.tool_call_id,"partialResult":value})).await;
                 Ok(json!({"accepted":true}))

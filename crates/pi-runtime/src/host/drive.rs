@@ -4,7 +4,7 @@ use crate::{events, journal::Record, now_ms, writer::write_line, Result, RpcMess
 use futures::future::BoxFuture;
 use rpi_agent::{
     hooks::default_convert_to_llm_fn, AgentContext, AgentEmitter, AgentEvent, AgentLoopConfig,
-    AgentMessage, AsyncStreamFn, ToolExecutionMode,
+    AgentMessage, AgentToolResult, AsyncStreamFn, ToolExecutionMode,
 };
 use rpi_ai::{Api, AssistantMessageEvent, CacheRetention, StopReason, ThinkingLevel, UserMessage};
 use serde_json::{json, Value};
@@ -79,7 +79,7 @@ impl AgentEmitter for Emitter {
 }
 
 impl Turn {
-    async fn commit_message(&self, message: &AgentMessage) -> Result<()> {
+    fn commit_message(&self, message: &AgentMessage) -> Result<()> {
         let db = &self.shared.journal;
         let meta = match message {
             AgentMessage::Assistant(a) => {
@@ -94,19 +94,8 @@ impl Turn {
                     .map_err(|_| "missing request metadata")?
                     .take()
             }
-            AgentMessage::ToolResult(result) => {
-                if self.signal.is_cancelled() || self.interrupted.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let Some(op) = db.pending()?.into_iter().next() else {
-                    // Truncated calls never had an executable operation.
-                    if result.is_error {
-                        return Ok(());
-                    }
-                    return Err("missing operation reservation".into());
-                };
-                recovery::tool_result_metadata(&op.operation_id, &self.id, false, result)
-            }
+            // Committed when the call ended. See `commit_result`.
+            AgentMessage::ToolResult(_) => return Ok(()),
             AgentMessage::User(_) => {
                 if self
                     .injecting
@@ -133,16 +122,50 @@ impl Turn {
             &meta,
             |name| self.registry.safe.contains(name),
             queued.as_deref(),
-        )?;
-        if matches!(message, AgentMessage::ToolResult(_)) {
-            self.publish_committed_search(&meta).await;
+        )
+    }
+
+    // A finished call is durable while others of the same reply still run, so
+    // a crash or an abort leaves only the unfinished ones to reconcile.
+    async fn commit_result(
+        &self,
+        call: &str,
+        result: &AgentToolResult,
+        is_error: bool,
+    ) -> Result<()> {
+        if self.signal.is_cancelled() || self.interrupted.load(Ordering::Acquire) {
+            return Ok(());
         }
+        let db = &self.shared.journal;
+        let Some(op) = db.pending()?.into_iter().find(|op| op.tool_call_id == call) else {
+            // Truncated calls never had an executable operation.
+            if is_error {
+                return Ok(());
+            }
+            return Err("missing operation reservation".into());
+        };
+        let result = recovery::result_message(&op, result.clone(), is_error);
+        let meta = recovery::tool_result_metadata(&op.operation_id, &self.id, false, &result);
+        db.append(
+            &AgentMessage::ToolResult(Box::new(result)),
+            &meta,
+            |_| false,
+            None,
+        )?;
+        self.publish_committed_search(&meta).await;
         Ok(())
     }
 
     async fn emit_event(&self, event: AgentEvent) -> Result<()> {
-        if let AgentEvent::MessageEnd { message, .. } = &event {
-            self.commit_message(message).await?;
+        match &event {
+            AgentEvent::MessageEnd { message, .. } => self.commit_message(message)?,
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                is_error,
+                ..
+            } => self.commit_result(tool_call_id, result, *is_error).await?,
+            _ => {}
         }
         let keep_thinking = self.shared.target.config.stream_reasoning;
         let mut msg = match &event {
@@ -285,7 +308,8 @@ impl Turn {
             before_tool_call: None,
             after_tool_call: None,
             provider_hooks: None,
-            tool_execution: ToolExecutionMode::Sequential,
+            // Each tool declares whether it may run beside others.
+            tool_execution: ToolExecutionMode::Parallel,
             thinking_level: target.config.thinking.unwrap_or(ThinkingLevel::Off),
             api_key: None,
             timeout: target

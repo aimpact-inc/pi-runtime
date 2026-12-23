@@ -72,6 +72,17 @@ Check `cacheRead` and `cacheWrite` in `request_usage` to see what the vendor rep
 
 `external_tool_request` carries `requestId`, `operationId`, `toolCallId`, `toolName`, `arguments` and `argumentsSha256`. The transport request ID expires with its waiter. The model's tool call ID may repeat. The runtime reserves its own operation ID before execution. The digest covers the JSON argument value with object keys sorted recursively. Store both runtime fields verbatim.
 
+### Parallel tool calls
+
+A model reply can hold several tool calls. By default they run one at a time, in the order the model gave. A tool declared with `"parallel": true` may run beside other parallel tools of the same reply:
+
+- When every call in the reply names a parallel tool, the host receives all the requests without waiting for an answer, up to 64 at a time. Answer them in any order.
+- When any call names a tool without that declaration, or `web_search` or `web_read`, the whole reply runs one at a time.
+
+Match progress and results by `requestId`, and store outcomes by `operationId`. `tool_execution_end` follows completion order. The model always sees the results in the order of its calls. Each result is stored when its call ends. After a crash or an abort only the unfinished calls are pending.
+
+Declare `parallel` for reads. If one call without `replaySafe` times out or ends without a confirmed outcome, the turn stops, and the other running calls stay pending for reconciliation too.
+
 ```json
 {"id":3,"type":"external_tool_progress","requestId":"<requestId>","progress":{"rows":10}}
 {"id":4,"type":"external_tool_response","requestId":"<requestId>","result":{"content":[{"type":"text","text":"committed"}]}}
@@ -83,7 +94,7 @@ The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1
 
 ## Restart and write reconciliation
 
-Reopen the same session and register the current authorized tools. Check `ready.pendingOperations` or call `get_pending_operations`. Resolve in returned order. Bind each receipt to the original operation ID, tool name and argument digest. Do not infer success from a missing record.
+Reopen the same session and register the current authorized tools. Check `ready.pendingOperations` or call `get_pending_operations`. Several operations can be pending after [parallel calls](#parallel-tool-calls). Resolve them one by one, in any order. Resuming then issues the ones not yet run one at a time. Bind each receipt to the original operation ID, tool name and argument digest. Do not infer success from a missing record.
 
 ```json
 {"id":5,"type":"resolve_external_tool","operationId":"<operationId>","toolName":"save","argumentsSha256":"<argumentsSha256>","status":"completed","result":{"content":[{"type":"text","text":"committed"}]}}
