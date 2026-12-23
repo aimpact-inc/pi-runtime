@@ -108,6 +108,7 @@ Registration refuses what the validator cannot check, instead of ignoring it:
 
 - Any other dialect, and a nested `$schema` that switches between 2020-12 and an older draft.
 - References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
+- Schemas that are too large, too deep or too costly to validate. `unevaluatedProperties` or `unevaluatedItems` on more than about eight nested levels of `allOf`, `anyOf` and the like, all for the same value, is too costly.
 - In an undeclared schema, `prefixItems`, `dependentRequired`, `dependentSchemas`, `unevaluatedItems`, `unevaluatedProperties`, `minContains` and `maxContains` require an explicit 2020-12 declaration.
 
 `format` is an annotation in 2020-12 and is checked in the older drafts. For 2020-12 tuples use `prefixItems` for the fixed positions, `items` for the remainder and `unevaluatedItems` to restrict entries left over after applying subschemas. External calls use the original JSON values before authorization and again at execution, including recovery. An integer slot rejects a string such as `"5"`. The host only receives a request for valid arguments.

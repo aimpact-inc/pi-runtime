@@ -103,7 +103,8 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
     // const/default/enum/examples and extension annotations are opaque data.
     let mut schemas = vec![root];
     let mut indices = HashMap::from([(root as *const Value, 0usize)]);
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new()];
+    // Each edge says whether an unevaluated* keyword applies its target again.
+    let mut edges: Vec<Vec<(usize, bool)>> = vec![Vec::new()];
     let mut references = Vec::new();
     let mut cursor = 0;
     while cursor < schemas.len() {
@@ -188,6 +189,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
             }
 
             let mut children = Vec::new();
+            let mut repeats = Vec::new();
             for (key, value) in object {
                 match key.as_str() {
                     "properties" | "patternProperties" | "definitions" | "$defs"
@@ -227,8 +229,22 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                     }
                     _ => {}
                 }
+                let again = matches!(
+                    key.as_str(),
+                    "allOf"
+                        | "anyOf"
+                        | "oneOf"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "dependentSchemas"
+                        | "contains"
+                        | "unevaluatedProperties"
+                        | "unevaluatedItems"
+                );
+                repeats.resize(children.len(), again);
             }
-            for child in children {
+            for (child, again) in children.into_iter().zip(repeats) {
                 if !child.is_object() && !child.is_boolean() {
                     return Err(invalid(
                         "external tool subschemas must be objects or booleans",
@@ -243,7 +259,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                     schemas.push(child);
                     edges.push(Vec::new());
                 }
-                edges[cursor].push(index);
+                edges[cursor].push((index, again));
             }
         }
         cursor += 1;
@@ -253,7 +269,7 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
         let index = indices.get(&target).ok_or_else(|| {
             invalid("external tool $ref must target a recognized schema position")
         })?;
-        edges[source].push(*index);
+        edges[source].push((*index, true));
     }
 
     // An annotation ID must not shadow one of our root-pointer targets. This is
@@ -296,6 +312,12 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
     // Bound expansion as well as depth: a small acyclic ref DAG can otherwise
     // expand exponentially in the validator. This is not hard preemption of
     // arbitrary validator work (e.g. regular-expression execution).
+    //
+    // To learn what the subschemas for the same instance evaluated, an
+    // unevaluated* keyword validates them again and walks down into each. Below
+    // another such keyword this repeats at every level, so a chain of a few
+    // hundred bytes never finishes a call. `walks` bounds that second pass.
+    let mut walks = vec![1usize; schemas.len()];
     let mut colors = vec![0u8; schemas.len()];
     let mut costs = vec![1usize; schemas.len()];
     let mut depths = vec![1usize; schemas.len()];
@@ -307,11 +329,20 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
         let mut stack = vec![(start, 0usize)];
         while let Some((node, next)) = stack.last_mut() {
             if *next == edges[*node].len() {
+                if ["unevaluatedProperties", "unevaluatedItems"]
+                    .iter()
+                    .any(|key| schemas[*node].get(key).is_some())
+                {
+                    costs[*node] = costs[*node].saturating_add(walks[*node]);
+                    if costs[*node] > MAX_EXPANDED_NODES {
+                        return Err(invalid("external tool schema exceeds expansion budget"));
+                    }
+                }
                 colors[*node] = 2;
                 stack.pop();
                 continue;
             }
-            let child = edges[*node][*next];
+            let (child, again) = edges[*node][*next];
             if colors[child] == 1 {
                 return Err(invalid(
                     "external tool schema reference cycles are not supported",
@@ -326,6 +357,11 @@ fn check_refs(root: &Value) -> Result<(), AgentError> {
                 continue;
             }
             costs[*node] = costs[*node].saturating_add(costs[child]);
+            if again {
+                walks[*node] = walks[*node]
+                    .saturating_add(costs[child])
+                    .saturating_add(walks[child]);
+            }
             depths[*node] = depths[*node].max(depths[child] + 1);
             if costs[*node] > MAX_EXPANDED_NODES || depths[*node] > MAX_DEPTH {
                 return Err(invalid(
@@ -861,6 +897,36 @@ mod tests {
             def.input_schema = json!({"type":"object","$ref":"#/$defs/n0","$defs":defs});
             let error = validate_external_tool_definitions(&[def], &[]).unwrap_err();
             assert!(error.to_string().contains("budget"), "{error}");
+        }
+
+        // Nested on one instance, validation repeats at every level. Nested
+        // through object members it does not.
+        type Nest = fn(Value) -> Value;
+        let shapes: [(Nest, usize, bool); 4] = [
+            (|v| json!({"allOf":[v],"unevaluatedProperties":{}}), 4, true),
+            (
+                |v| json!({"allOf":[v],"unevaluatedProperties":{}}),
+                16,
+                false,
+            ),
+            (|v| json!({"anyOf":[v],"unevaluatedItems":{}}), 16, false),
+            (
+                |v| json!({"properties":{"a":v},"unevaluatedProperties":false}),
+                16,
+                true,
+            ),
+        ];
+        for (nest, depth, accepted) in shapes {
+            let mut def = definition();
+            def.input_schema = (0..depth).fold(json!({}), |v, _| nest(v));
+            def.input_schema["$schema"] = json!(DRAFT_2020_12);
+            def.input_schema["type"] = json!("object");
+            match validate_external_tool_definitions(&[def], &[]) {
+                Ok(()) => assert!(accepted, "depth {depth}"),
+                Err(error) => {
+                    assert!(!accepted && error.to_string().contains("budget"), "{error}");
+                }
+            }
         }
     }
 
