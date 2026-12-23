@@ -40,11 +40,15 @@ pub struct ExternalToolDefinition {
     /// May run at the same time as other parallel tools of one model reply.
     #[serde(default)]
     pub parallel: bool,
+    /// The host checks the arguments itself and gets any JSON object the model sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_validates: bool,
 }
 
 /// The backend owns any resources it creates and must honor cancellation.
 /// Its execution future may be dropped on cancellation; detached resources must
-/// still be cleaned up. Arguments are forwarded unchanged after validation.
+/// still be cleaned up. Arguments are forwarded unchanged after validation,
+/// which for a `host_validates` tool only requires a JSON object.
 #[async_trait]
 pub trait ExternalToolBackend: Send + Sync {
     async fn execute(
@@ -418,6 +422,7 @@ struct ExternalTool {
     validator: Result<Validator, AgentError>,
     timeout: Duration,
     parallel: bool,
+    host_validates: bool,
     backend: Arc<dyn ExternalToolBackend>,
 }
 
@@ -444,15 +449,22 @@ pub fn create_external_tool(
                 .unwrap_or(DEFAULT_EXTERNAL_TOOL_TIMEOUT_MS),
         ),
         parallel: definition.parallel,
+        host_validates: definition.host_validates,
         backend,
     })
 }
 
 impl ExternalTool {
     fn validate_raw(&self, params: &Value) -> Result<(), AgentError> {
-        self.validator
-            .as_ref()
-            .map_err(Clone::clone)?
+        let validator = self.validator.as_ref().map_err(Clone::clone)?;
+        if self.host_validates {
+            return if params.is_object() {
+                Ok(())
+            } else {
+                Err(invalid("tool arguments must be a JSON object"))
+            };
+        }
+        validator
             .validate(params)
             .map_err(|e| invalid(e.to_string()))
     }
@@ -521,6 +533,7 @@ mod tests {
             input_schema: json!({"type":"object", "properties":{"value":{"type":"integer"}}, "required":["value"], "additionalProperties":false}),
             timeout_ms: None,
             parallel: false,
+            host_validates: false,
         }
     }
 

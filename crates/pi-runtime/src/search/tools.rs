@@ -43,6 +43,7 @@ pub(crate) fn tools(turn: &Arc<Turn>) -> Result<Vec<Arc<dyn AgentTool>>> {
             }),
             timeout_ms: None,
             parallel: false,
+            host_validates: false,
         };
         tools.push(create_external_tool(definition, backend.clone()));
     }
