@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::Turn;
 use crate::{
-    exchange::{Exchange, Fault},
+    exchange::{Exchange, Failure, Fault},
     journal::Record,
     now_ms,
     writer::write_line,
@@ -172,6 +172,22 @@ impl Turn {
         outcome
     }
 
+    async fn compact_for_request(self: &Arc<Self>, overflow: Option<Failure>) -> Result<()> {
+        let Err(detail) = self.compact(false).await else {
+            return Ok(());
+        };
+        let Some(primary) = overflow else {
+            return Err(detail);
+        };
+        // A nested summary can have its own failure. Only a failed recovery
+        // restores the original error. A successful retry must not inherit it.
+        *self
+            .blamed
+            .lock()
+            .map_err(|_| "cannot save overflow reason")? = Some(primary);
+        Err(format!("context too long (compaction failed: {detail})").into())
+    }
+
     async fn summarize(self: &Arc<Self>) -> Result<()> {
         let s = &self.shared;
         if !s.journal.pending()?.is_empty() {
@@ -249,7 +265,11 @@ impl Turn {
             .await
             .map_err(|_| "compaction interrupted")?;
         if result.stop_reason != StopReason::Stop {
-            return Err("compaction failed; previous history retained".into());
+            let detail = result
+                .error_message
+                .as_deref()
+                .unwrap_or("summary did not finish");
+            return Err(format!("{detail} (previous history retained)").into());
         }
         let summary = result
             .content
@@ -340,11 +360,8 @@ impl Turn {
                 let threshold = config.compact_at.unwrap_or(allowed).min(allowed);
                 let tokens = size(&records) + extra;
                 if !compacted && tokens >= threshold {
-                    self.compact(false).await.inspect_err(|_| {
-                        if tokens > allowed {
-                            self.blame(Fault::Overflow.into());
-                        }
-                    })?;
+                    self.compact_for_request((tokens > allowed).then(|| Fault::Overflow.into()))
+                        .await?;
                     compacted = true;
                     continue;
                 }
@@ -402,9 +419,7 @@ impl Turn {
             let obs = exchange.finish(reply).await?;
             if !success || obs.error.is_some() {
                 if !published && !summary && obs.failure.kind == Fault::Overflow && !overflow {
-                    self.compact(false)
-                        .await
-                        .inspect_err(|_| self.blame(obs.failure.clone()))?;
+                    self.compact_for_request(Some(obs.failure)).await?;
                     overflow = true;
                     compacted = true;
                     continue;

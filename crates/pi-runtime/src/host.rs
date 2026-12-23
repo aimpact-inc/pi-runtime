@@ -150,8 +150,8 @@ impl Turn {
         }
         Ok(json!({"enabled":enabled,"executed":executed,"sourceCount":sources}))
     }
-    /// Record why the turn is about to fail. The first cause wins: a failed
-    /// summary request is the reason, not the overflow that asked for it.
+    /// Concurrent tool failures share one terminal reason. A failed overflow
+    /// recovery restores its original provider error in compact_for_request.
     fn blame(&self, failure: Failure) {
         if let Ok(mut blamed) = self.blamed.lock() {
             blamed.get_or_insert(failure);

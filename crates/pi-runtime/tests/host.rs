@@ -2273,7 +2273,41 @@ async fn failed_turns_report_a_typed_reason() {
 }
 
 #[tokio::test]
-async fn a_summary_request_that_fails_is_the_reason_unless_the_turn_goes_on() {
+async fn first_message_overflow_keeps_the_original_failure_without_a_summary_request() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["maxRetries"] = json!(0);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("first input").await;
+    reply(
+        f.request().await.0,
+        400,
+        r#"{"error":{"code":"context_length_exceeded"}}"#,
+    )
+    .await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(
+        end["failure"],
+        json!({"kind":"context_overflow","httpStatus":400,
+        "providerCode":"context_length_exceeded","retryable":false})
+    );
+    assert!(end["error"].as_str().unwrap().contains("context too long"));
+    assert!(end["error"]
+        .as_str()
+        .unwrap()
+        .contains("no complete history segment"));
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|e| e["type"] == "request_usage")
+            .count(),
+        1
+    );
+    assert!(!p.seen.iter().any(|e| e["type"] == "retry_scheduled"));
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn failed_overflow_recovery_keeps_the_primary_reason_and_committed_history() {
     let mut f = Fixture::new("openai-completions", "local").await;
     f.config["maxRetries"] = json!(1);
     let mut p = Peer::spawn(&f, false).await;
@@ -2293,6 +2327,7 @@ async fn a_summary_request_that_fails_is_the_reason_unless_the_turn_goes_on() {
     assert_eq!(settled["outcome"], "completed", "{settled}");
     assert_eq!(settled.get("failure"), Some(&Value::Null));
 
+    let previous = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
     p.prompt("third").await;
     reply(f.request().await.0, 400, overflow).await;
     for _ in 0..2 {
@@ -2302,6 +2337,29 @@ async fn a_summary_request_that_fails_is_the_reason_unless_the_turn_goes_on() {
     assert_eq!(settled["outcome"], "failed", "{settled}");
     assert_eq!(
         settled["failure"],
+        json!({"kind":"context_overflow","httpStatus":400,
+        "providerCode":"context_length_exceeded","retryable":false})
+    );
+    let error = settled["error"].as_str().unwrap();
+    assert!(
+        error.contains("context too long") && error.contains("429"),
+        "{error}"
+    );
+    let history = p.ok(json!({"type":"get_messages"})).await;
+    let before = previous.as_array().unwrap();
+    assert_eq!(
+        &history["messages"].as_array().unwrap()[..before.len()],
+        before
+    );
+    // Manual compaction has no overflow to preserve.
+    p.ok(json!({"type":"compact"})).await;
+    for _ in 0..2 {
+        reply(f.request().await.0, 429, limited).await;
+    }
+    let manual = p.wait("agent_settled").await;
+    assert_eq!(manual["outcome"], "failed");
+    assert_eq!(
+        manual["failure"],
         json!({"kind":"rate_limit","httpStatus":429,"providerCode":"rate_limit_exceeded","retryable":true})
     );
     p.stop().await;
@@ -3549,14 +3607,20 @@ async fn unconfirmed_writes_among_parallel_calls_give_one_failure() {
     for _ in 0..3 {
         asked.push(p.wait("external_tool_request").await);
     }
-    // Both writes run out of time while the read is still open.
+    let read = asked.iter().find(|r| r["toolName"] == "look").unwrap();
+    let writes = asked
+        .iter()
+        .filter(|r| r["toolName"] == "send")
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), 2);
+    // Neither write is acknowledged. A cancelled read can also remain pending.
     p.nth("tool_execution_end", 1).await;
-    p.ok(answer(&asked[1])).await;
+    p.ok(answer(read)).await;
     let end = p.wait("agent_settled").await;
     assert_eq!(end["outcome"], "failed", "{end}");
     assert_eq!(end["failure"], json!({"kind":"other","retryable":false}));
     let pending = end["pendingOperations"].as_array().unwrap();
-    for write in [&asked[0], &asked[2]] {
+    for write in writes {
         assert!(pending
             .iter()
             .any(|op| op["operationId"] == write["operationId"]));

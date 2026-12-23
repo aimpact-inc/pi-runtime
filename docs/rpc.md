@@ -140,7 +140,7 @@ When a definition or its schema is refused, no tool of the batch is registered a
 | `timeout` | No complete response in time |
 | `other` | Everything else, including a failed TLS verification and failures that no model request caused |
 
-The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. If a summary request fails, `failure` gives the reason of that request.
+The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. When compaction cannot recover an overflow, the turn keeps `kind: "context_overflow"` and the original provider status and code. `error` explains why compression failed, and `compaction_end` reports the summary error separately. The last committed history stays available. For manual compaction or a proactive summary below the input limit, a failed summary has its own failure kind.
 
 ## Restart and write reconciliation
 
