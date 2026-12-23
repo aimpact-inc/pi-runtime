@@ -3,51 +3,87 @@
 //! (`allowModelChange`). The journal keeps what each provider returned. What
 //! only the previous endpoint can read is left out when a request is built.
 use super::Shared;
-use crate::journal::Record;
+use crate::{journal::Record, Result};
 use rpi_agent::AgentMessage;
 use rpi_ai::{Api, AssistantMessage, Content, InputModality, UserContent};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-pub(super) fn visible(shared: &Shared, records: Vec<Record>) -> Vec<Record> {
+pub(super) fn visible(shared: &Shared, mut records: Vec<Record>) -> Result<Vec<Record>> {
     let through = shared.journal.carried_through;
-    if through == 0 {
-        return records;
-    }
     let model = &shared.target.model;
-    project(
-        records,
-        through,
-        &model.api,
-        model.input.contains(&InputModality::Image),
-    )
-}
-
-fn project(mut records: Vec<Record>, through: i64, api: &Api, images: bool) -> Vec<Record> {
-    // Vendors disagree on the form of a call ID, and one may repeat across
-    // replies. The place of the result is unique, and nine digits suit them all.
-    let mut ids = HashMap::new();
-    for i in (0..records.len()).rev() {
-        let record = &mut records[i];
-        let carried = record.seq <= through;
-        match &mut record.message {
-            // Queued input can carry an image that was accepted for the previous model.
-            AgentMessage::User(user) => {
+    let images = model.input.contains(&InputModality::Image);
+    // A follow-up can be queued before the first message. Enforce the current
+    // model's modalities even when the carry boundary is zero.
+    if !images {
+        for record in &mut records {
+            if let AgentMessage::User(user) = &mut record.message {
                 if let UserContent::Blocks(blocks) = &mut user.content {
-                    if !images {
-                        omit_images(blocks);
-                    }
+                    omit_images(blocks);
                 }
             }
-            AgentMessage::ToolResult(result) if carried => {
+        }
+    }
+    if through == 0 {
+        return Ok(records);
+    }
+    project(records, through, &model.api, images)
+}
+
+fn project(mut records: Vec<Record>, through: i64, api: &Api, images: bool) -> Result<Vec<Record>> {
+    // The target may itself issue a numeric ID matching a carried result's
+    // ordinal. Keep target IDs and allocate replacements outside that range.
+    let boundary = records.partition_point(|r| r.seq <= through);
+    let (carried, local) = records.split_at_mut(boundary);
+    let current: HashSet<&str> = local
+        .iter()
+        .filter_map(|r| match &r.message {
+            AgentMessage::ToolResult(result) => Some(result.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut spare = through;
+    let mut fresh_id = || loop {
+        spare += 1;
+        let id = format!("{spare:09}");
+        if !current.contains(id.as_str()) {
+            break id;
+        }
+    };
+    let mut ids = HashMap::new();
+    for record in carried.iter_mut().rev() {
+        match &mut record.message {
+            AgentMessage::User(user) if record.metadata["summary"] == true => {
+                if let Some(receipts) = record.metadata["receipts"]
+                    .as_array_mut()
+                    .filter(|r| !r.is_empty())
+                {
+                    // Replace only the exact suffix generated from the stored
+                    // receipts. Never parse model prose as tool history.
+                    let old = super::model::outcomes(receipts);
+                    let UserContent::Text(text) = &mut user.content else {
+                        return Err("unexpected summary content".into());
+                    };
+                    let prefix = text.strip_suffix(&old).ok_or("summary receipt mismatch")?;
+                    text.truncate(prefix.len());
+                    for receipt in receipts.iter_mut() {
+                        receipt["toolCallId"] = json!(fresh_id());
+                    }
+                    text.push_str(&super::model::outcomes(receipts));
+                }
+            }
+            AgentMessage::ToolResult(result) => {
                 // Gemini takes only text in a function result.
                 if !images || *api == Api::GoogleGenerativeAi {
                     omit_images(&mut result.content);
                 }
-                let id = format!("{:09}", record.seq);
+                let mut id = format!("{:09}", record.seq);
+                if current.contains(id.as_str()) {
+                    id = fresh_id();
+                }
                 ids.insert(std::mem::replace(&mut result.tool_call_id, id.clone()), id);
             }
-            AgentMessage::Assistant(reply) if carried => {
+            AgentMessage::Assistant(reply) => {
                 strip(reply, &mut ids, api);
                 if let Some(meta) = record.metadata.as_object_mut() {
                     meta.remove("providerReplay");
@@ -74,7 +110,7 @@ fn project(mut records: Vec<Record>, through: i64, api: &Api, images: bool) -> V
                     .any(|block| !matches!(block, Content::Thinking(_)))
             })
     });
-    records
+    Ok(records)
 }
 
 fn omit_images(blocks: &mut [Content]) {
