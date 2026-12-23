@@ -521,4 +521,12 @@ mod tests {
         }))
         .is_ok());
     }
+
+    #[test]
+    fn http_client_supports_tls_1_3() {
+        assert!(reqwest::Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .build()
+            .is_ok());
+    }
 }

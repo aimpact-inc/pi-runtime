@@ -175,6 +175,13 @@ fn is_tls_or_cert_error(error: &reqwest::Error) -> bool {
             "wrong version",
             "protocol version",
             "handshake",
+            "received corrupt message",
+            "received fatal alert",
+            "peer is incompatible",
+            "peer misbehaved",
+            "excess record size",
+            "cannot decrypt peer's message",
+            "encrypted client hello",
         ]
         .iter()
         .any(|needle| text.contains(needle))
