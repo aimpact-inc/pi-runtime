@@ -30,6 +30,10 @@ pub const HTTP_IDLE_TIMEOUT_CHOICES: &[(&str, i64)] = &[
 ];
 
 /// Native `UNSUPPORTED_PROXY_PROTOCOL_MESSAGE`.
+///
+/// SOCKS5 is intentionally unsupported in this build: workspace `reqwest` does
+/// not enable the `socks` feature and `Cargo.lock` contains no SOCKS crate, so
+/// proxy URLs remain restricted to `http://` and `https://`.
 pub const UNSUPPORTED_PROXY_PROTOCOL_MESSAGE: &str =
     "Unsupported proxy protocol. SOCKS and PAC proxy URLs are not supported; use an HTTP or HTTPS proxy URL.";
 

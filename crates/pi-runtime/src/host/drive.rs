@@ -8,7 +8,10 @@ use rpi_agent::{
 };
 use rpi_ai::{Api, AssistantMessageEvent, CacheRetention, StopReason, ThinkingLevel, UserMessage};
 use serde_json::{json, Value};
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc,
+};
 
 pub(super) enum Action {
     Prompt,
@@ -282,16 +285,33 @@ impl Turn {
         })])
     }
 
-    fn loop_config(self: &Arc<Self>) -> AgentLoopConfig {
+    fn loop_config(self: &Arc<Self>, hit_max_turns: Arc<AtomicBool>) -> AgentLoopConfig {
         let t = self.clone();
         let target = &self.shared.target;
+        let should_stop_after_turn = target.config.max_turns.map(|limit| {
+            let turns = Arc::new(AtomicU32::new(0));
+            let hit = hit_max_turns.clone();
+            Arc::new(
+                move |ctx: rpi_agent::types::ShouldStopAfterTurnContext<'_>| {
+                    let count = turns.fetch_add(1, Ordering::AcqRel) + 1;
+                    let stop = count >= limit;
+                    if stop
+                        && (!ctx.tool_results.is_empty()
+                            || ctx.message.stop_reason == StopReason::ToolUse)
+                    {
+                        hit.store(true, Ordering::Release);
+                    }
+                    Box::pin(async move { stop }) as BoxFuture<'static, bool>
+                },
+            ) as rpi_agent::hooks::ShouldStopAfterTurn
+        });
         AgentLoopConfig {
             model: target.model.clone(),
             convert_to_llm: default_convert_to_llm_fn(),
             convert_to_llm_incremental: None,
             transform_context: None,
             get_api_key: None,
-            should_stop_after_turn: None,
+            should_stop_after_turn,
             prepare_next_turn: None,
             after_tool_results: None,
             get_steering_messages: Some(Arc::new(move || {
@@ -354,12 +374,28 @@ impl Turn {
             messages,
             tools,
         };
-        let config = self.loop_config();
+        let hit_max_turns = Arc::new(AtomicBool::new(false));
+        let config = self.loop_config(hit_max_turns.clone());
         let emitter = Arc::new(Emitter(self.clone()));
         let turn = self.clone();
         let stream: AsyncStreamFn = Arc::new(move |_, context, opts| {
             let t = turn.clone();
-            Box::pin(async move { t.open(context.clone(), opts.clone()) })
+            let mut opts = opts.clone();
+            let cfg = &t.shared.target.config;
+            if cfg.thinking == Some(ThinkingLevel::Off) {
+                opts.reasoning = Some(ThinkingLevel::Off);
+            }
+            if let Some(budget) = cfg.thinking_budget {
+                opts.thinking_budgets = Some(rpi_ai::types::ThinkingBudgets {
+                    minimal: Some(budget),
+                    low: Some(budget),
+                    medium: Some(budget),
+                    high: Some(budget),
+                    xhigh: Some(budget),
+                    max: Some(budget),
+                });
+            }
+            Box::pin(async move { t.open(context.clone(), opts) })
         });
         let result = match action {
             Action::Prompt => {
@@ -410,6 +446,11 @@ impl Turn {
         }
         if self.signal.is_cancelled() {
             return Ok("aborted");
+        }
+        if let Some(limit) = self.shared.target.config.max_turns {
+            if hit_max_turns.load(Ordering::Acquire) {
+                return Err(format!("turn limit reached ({limit})").into());
+            }
         }
         let messages = result.map_err(|e| e.to_string())?;
         let last = messages

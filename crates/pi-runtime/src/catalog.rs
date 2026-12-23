@@ -445,7 +445,8 @@ pub(crate) static PRESETS: &[Preset] = &[
         "Ollama",
         Local,
         None,
-        (Chat, "http://127.0.0.1:11434/v1")
+        (Chat, "http://127.0.0.1:11434/v1"),
+        (Messages, "http://127.0.0.1:11434")
     ),
     preset!(
         "lm-studio",
@@ -453,6 +454,27 @@ pub(crate) static PRESETS: &[Preset] = &[
         Local,
         None,
         (Chat, "http://127.0.0.1:1234/v1")
+    ),
+    preset!(
+        "vllm",
+        "vLLM",
+        Local,
+        None,
+        (Chat, "http://127.0.0.1:8000/v1")
+    ),
+    preset!(
+        "llama-cpp",
+        "llama.cpp",
+        Local,
+        None,
+        (Chat, "http://127.0.0.1:8080/v1")
+    ),
+    preset!(
+        "mlx",
+        "MLX",
+        Local,
+        None,
+        (Chat, "http://127.0.0.1:8080/v1")
     ),
 ];
 
@@ -487,7 +509,14 @@ struct Connection {
     api: Option<Api>,
     base_url: Option<String>,
     local: Option<bool>,
+    #[serde(default)]
+    allow_lan_http: bool,
     timeout_ms: Option<u64>,
+    proxy_url: Option<String>,
+    #[serde(default)]
+    use_system_proxy: bool,
+    ca_cert_path: Option<std::path::PathBuf>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl Connection {
@@ -521,10 +550,18 @@ impl Connection {
         let local = self
             .local
             .unwrap_or(built_in_local && config::is_loopback(&url));
-        if local && !config::is_loopback(&url) && (built_in_local || self.base_url.is_none()) {
+        if self.allow_lan_http && !local {
+            return Err("allowLanHttp requires local: true".into());
+        }
+        let lan_allowed = self.allow_lan_http && config::is_lan_host(&url);
+        if local
+            && !config::is_loopback(&url)
+            && !lan_allowed
+            && (built_in_local || self.base_url.is_none())
+        {
             return Err("anonymous local gateways require a loopback address".into());
         }
-        config::endpoint(base, local)?;
+        config::endpoint_with_lan(base, local, self.allow_lan_http)?;
         let mut resolved = base.trim_end_matches('/').to_owned();
         if preset.is_some_and(|p| p.access == Access::Gateway) {
             if let Some(root) = resolved

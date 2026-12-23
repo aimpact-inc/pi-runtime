@@ -1768,17 +1768,21 @@ pub fn clamp_max_tokens_to_context(
 // ----------------------------------------------------------------------------
 
 /// Read the `AnthropicMessagesCompat` off a model (defaulting to a fully-true
-/// compat when unset, matching `getAnthropicCompat`). v1 anthropic models
-/// always carry a compat, but faux/unknown models default sensibly.
+/// compat when unset, matching `getAnthropicCompat`). Non-first-party endpoints
+/// default `supports_eager_tool_input_streaming` to `false` unless overridden.
 pub fn get_anthropic_compat(model: &Model) -> AnthropicMessagesCompat {
-    model
+    let mut compat = model
         .compat
         .as_ref()
         .and_then(|c| match c {
             StreamingProtocolCompat::AnthropicMessages(a) => Some(a.clone()),
             _ => None,
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if compat.supports_eager_tool_input_streaming.is_none() && model.provider != "anthropic" {
+        compat.supports_eager_tool_input_streaming = Some(false);
+    }
+    compat
 }
 
 /// True when the model's `thinking_level_map` explicitly maps `Off` to `null`
@@ -1966,6 +1970,10 @@ fn build_params_internal(
         {
             thinking = Some(AnthropicThinking::Disabled);
         }
+    } else if level == Some(ThinkingLevel::Off)
+        && (model.supported_thinking_levels.is_some() || !off_mapped_to_null(model))
+    {
+        thinking = Some(AnthropicThinking::Disabled);
     }
     let thinking_enabled = matches!(
         thinking,
@@ -2041,8 +2049,9 @@ fn build_params_internal(
         .map(|v| v.as_str().to_string())
         .map(|uid| AnthropicMetadata { user_id: uid });
     // Beta headers.
-    let use_fine_grained_tool_streaming_beta =
-        !ctx.tools.is_empty() && !compat.eager_tool_input_streaming();
+    let use_fine_grained_tool_streaming_beta = !ctx.tools.is_empty()
+        && !compat.eager_tool_input_streaming()
+        && model.provider == "anthropic";
     let needs_interleaved_beta = thinking_enabled && !compat.adaptive_thinking();
     let beta_header =
         build_beta_header(use_fine_grained_tool_streaming_beta, needs_interleaved_beta);
@@ -2946,6 +2955,51 @@ mod tests {
                     ..
                 } if text == "loaded")
         ));
+    }
+
+    #[test]
+    fn non_first_party_anthropic_defaults_eager_input_streaming_off_and_thinking_off_disables() {
+        let mut third_party = Model::new(
+            "deepseek-chat",
+            "DeepSeek",
+            Api::AnthropicMessages,
+            "deepseek",
+            "https://api.deepseek.com/anthropic",
+        );
+        third_party.max_tokens = 4096;
+        let ctx = crate::types::Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage::new("hi", 0))],
+            tools: vec![sample_tool("read")],
+        };
+        let mut opts = SimpleStreamOptions::default();
+        opts.reasoning = Some(ThinkingLevel::Off);
+        let built = build_params(&third_party, &ctx, false, &opts);
+        assert_eq!(
+            built.request.tools.as_ref().unwrap()[0].eager_input_streaming,
+            None
+        );
+        assert!(built.beta_header.is_none());
+        assert!(matches!(
+            built.request.thinking,
+            Some(AnthropicThinking::Disabled)
+        ));
+
+        // First-party Anthropic still enables eager_input_streaming by default.
+        let mut first_party = Model::new(
+            "claude-sonnet-4-6",
+            "Claude",
+            Api::AnthropicMessages,
+            "anthropic",
+            "https://api.anthropic.com",
+        );
+        first_party.max_tokens = 4096;
+        let built_fp = build_params(&first_party, &ctx, false, &SimpleStreamOptions::default());
+        assert_eq!(
+            built_fp.request.tools.as_ref().unwrap()[0].eager_input_streaming,
+            Some(true)
+        );
+        assert!(built_fp.request.thinking.is_none());
     }
 
     fn sample_tool(name: &str) -> Tool {

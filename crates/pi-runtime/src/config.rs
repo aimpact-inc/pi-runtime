@@ -1,19 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Explicit host input only. No discovery of cwd, provider files or shell state.
 use crate::{cache::CacheRetention, catalog, search::SearchConfig, Result};
-use rpi_ai::model::{OpenaiCompletionsCompat, OpenaiThinkingFormat};
+use rpi_ai::model::{
+    AnthropicMessagesCompat, MaxTokensField, OpenaiCompletionsCompat, OpenaiThinkingFormat,
+};
 use rpi_ai::providers::{
     anthropic::AnthropicProvider, openai_completions::OpenAiCompletionsProvider,
     openai_responses::OpenAiResponsesProvider,
 };
-use rpi_ai::{Api, InputModality, Model, Provider, StreamingProtocolCompat, ThinkingLevel};
+use rpi_ai::{
+    Api, InputModality, Model, Provider, StreamingProtocolCompat, ThinkingLevel, ThinkingLevelMap,
+};
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub(crate) type SecretKey = Arc<Zeroizing<String>>;
+
+const MAX_CUSTOM_HEADERS: usize = 32;
+const MAX_HEADER_NAME_BYTES: usize = 128;
+const MAX_HEADER_VALUE_BYTES: usize = 4096;
+const MAX_CA_CERT_BYTES: usize = 1_048_576;
+
+const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cf-aig-authorization",
+    "cookie",
+    "set-cookie",
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "anthropic-version",
+    "anthropic-beta",
+    "x-magpie-session",
+];
 
 pub fn read_credential() -> Option<String> {
     let mut stdout = std::io::stdout().lock();
@@ -60,17 +92,29 @@ pub(crate) struct Config {
     #[serde(default)]
     pub local: bool,
     #[serde(default)]
+    pub allow_lan_http: bool,
+    #[serde(default)]
     pub system_prompt: String,
     #[serde(default)]
     pub skills: Vec<Skill>,
     pub thinking: Option<ThinkingLevel>,
     pub thinking_format: Option<OpenaiThinkingFormat>,
     pub supports_reasoning_effort: Option<bool>,
+    pub thinking_level_map: Option<ThinkingLevelMap>,
+    pub force_adaptive_thinking: Option<bool>,
+    pub thinking_budget: Option<u64>,
+    pub max_tokens_field: Option<MaxTokensField>,
+    pub supports_usage_in_streaming: Option<bool>,
+    pub supports_finish_reason: Option<bool>,
+    pub requires_reasoning_content: Option<bool>,
+    pub reasoning_counts_toward_max_tokens: Option<bool>,
+    pub supports_developer_role: Option<bool>,
     #[serde(default)]
     pub cache_retention: CacheRetention,
     pub compact_at: Option<u64>,
     pub token_limit: Option<u64>,
     pub max_retries: Option<u32>,
+    pub max_turns: Option<u32>,
     pub timeout_ms: Option<u64>,
     pub stream_idle_timeout_ms: Option<u64>,
     pub input_modalities: Option<Vec<InputModality>>,
@@ -79,6 +123,8 @@ pub(crate) struct Config {
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub use_system_proxy: bool,
+    pub ca_cert_path: Option<PathBuf>,
+    pub headers: Option<BTreeMap<String, String>>,
     pub search: Option<SearchConfig>,
 }
 
@@ -98,16 +144,29 @@ pub(crate) struct Target {
 }
 
 pub(crate) fn endpoint(url: &str, local: bool) -> Result<reqwest::Url> {
+    endpoint_with_lan(url, local, false)
+}
+
+pub(crate) fn endpoint_with_lan(
+    url: &str,
+    local: bool,
+    allow_lan_http: bool,
+) -> Result<reqwest::Url> {
+    if allow_lan_http && !local {
+        return Err("allowLanHttp requires local: true".into());
+    }
     let parsed = reqwest::Url::parse(url).map_err(|_| "invalid endpoint")?;
+    let http_allowed = local
+        && parsed.scheme() == "http"
+        && (is_loopback(&parsed) || (allow_lan_http && is_lan_host(&parsed)));
     if !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.host().is_none()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || !(parsed.scheme() == "https"
-            || (local && parsed.scheme() == "http" && is_loopback(&parsed)))
+        || !(parsed.scheme() == "https" || http_allowed)
     {
-        return Err("endpoints require HTTPS except explicitly local loopback HTTP; credentials, query and fragments are not permitted".into());
+        return Err("endpoints require HTTPS except explicitly local loopback HTTP (or LAN HTTP with allowLanHttp); credentials, query and fragments are not permitted".into());
     }
     Ok(parsed)
 }
@@ -117,8 +176,99 @@ pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
+            .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // RFC 1918 private, RFC 3927 link-local, or RFC 6598 Tailscale CGNAT (100.64.0.0/10).
+    ip.is_private() || ip.is_link_local() || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+fn is_lan_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_lan_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    // Unique local (fc00::/7, including Tailscale fd7a:115c:a1e0::/48) or link-local (fe80::/10).
+    (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+}
+
+pub(crate) fn is_lan_host(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => is_lan_ipv4(v4),
+            IpAddr::V6(v6) => is_lan_ipv6(v6),
+        };
+    }
+    let trimmed = host.trim_end_matches('.');
+    let lower = trimmed.to_ascii_lowercase();
+    let has_valid_prefix = |suffix: &str| {
+        lower.strip_suffix(suffix).is_some_and(|prefix| {
+            !prefix.is_empty()
+                && !prefix.starts_with('.')
+                && !prefix.ends_with('.')
+                && !prefix.contains("..")
+        })
+    };
+    has_valid_prefix(".local") || has_valid_prefix(".ts.net")
+}
+
+pub(crate) fn validate_headers(
+    headers: &BTreeMap<String, String>,
+    secret: Option<&str>,
+) -> Result<()> {
+    if headers.len() > MAX_CUSTOM_HEADERS {
+        return Err("too many custom headers".into());
+    }
+    let mut seen = HashSet::with_capacity(headers.len());
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.len() > MAX_HEADER_NAME_BYTES
+            || value.len() > MAX_HEADER_VALUE_BYTES
+        {
+            return Err("invalid custom header size".into());
+        }
+        let parsed_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "invalid custom header name")?;
+        reqwest::header::HeaderValue::from_str(value).map_err(|_| "invalid custom header value")?;
+        let lower = parsed_name.as_str().to_owned();
+        if !seen.insert(lower.clone()) {
+            return Err("duplicate custom header name".into());
+        }
+        if FORBIDDEN_CUSTOM_HEADERS.contains(&lower.as_str()) {
+            return Err(format!("custom header '{name}' is not permitted").into());
+        }
+        if let Some(secret) = secret {
+            if name.contains(secret) || value.contains(secret) {
+                return Err("custom headers must not contain credential material".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_ca_certificates(path: &Path) -> Result<Vec<reqwest::Certificate>> {
+    if !path.is_absolute() {
+        return Err("caCertPath requires an absolute path".into());
+    }
+    let mut input = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| "cannot open caCertPath")?
+        .take((MAX_CA_CERT_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+        .map_err(|_| "cannot read caCertPath")?;
+    if input.len() > MAX_CA_CERT_BYTES {
+        return Err("caCertPath exceeds 1 MiB".into());
+    }
+    let certs = reqwest::Certificate::from_pem_bundle(&input)
+        .map_err(|_| "invalid PEM certificate in caCertPath")?;
+    if certs.is_empty() {
+        return Err("caCertPath contains no PEM certificate".into());
+    }
+    Ok(certs)
 }
 
 pub(crate) fn startup_key(handoff: bool) -> Result<Option<SecretKey>> {
@@ -132,14 +282,18 @@ pub(crate) fn startup_key(handoff: bool) -> Result<Option<SecretKey>> {
 }
 
 pub(crate) fn http_client() -> Result<reqwest::Client> {
-    http_client_for("", None, false)
+    http_client_for("", None, false, None)
 }
 
 pub(crate) fn http_client_for(
     base_url: &str,
     proxy_url: Option<&str>,
     use_system_proxy: bool,
+    ca_cert_path: Option<&Path>,
 ) -> Result<reqwest::Client> {
+    if proxy_url.is_some() && use_system_proxy {
+        return Err("specify either proxyUrl or useSystemProxy, not both".into());
+    }
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(raw) = proxy_url {
         let parsed = reqwest::Url::parse(raw).map_err(|_| "invalid proxyUrl")?;
@@ -159,6 +313,11 @@ pub(crate) fn http_client_for(
         }
     } else {
         builder = builder.no_proxy();
+    }
+    if let Some(path) = ca_cert_path {
+        for cert in load_ca_certificates(path)? {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder
         .build()
@@ -186,8 +345,56 @@ impl Config {
         Ok(doc)
     }
 
+    fn effective_thinking_format(&self) -> Option<OpenaiThinkingFormat> {
+        if self.api != Api::OpenaiCompletions {
+            return None;
+        }
+        self.thinking_format
+            .or_else(|| match self.provider.as_str() {
+                "deepseek" | "volcengine" if self.thinking.is_some() => {
+                    Some(OpenaiThinkingFormat::Deepseek)
+                }
+                "zai" | "zhipu" if self.thinking.is_some() => Some(OpenaiThinkingFormat::Zai),
+                _ => None,
+            })
+    }
+
+    fn has_vendor_thinking_syntax(&self) -> bool {
+        if self.api != Api::OpenaiCompletions {
+            return false;
+        }
+        matches!(
+            self.effective_thinking_format(),
+            Some(OpenaiThinkingFormat::Deepseek | OpenaiThinkingFormat::Zai)
+        ) || matches!(
+            self.provider.as_str(),
+            "qwen" | "qwen-cn" | "siliconflow" | "siliconflow-cn"
+        )
+    }
+
+    fn effective_supports_reasoning_effort(&self) -> Option<bool> {
+        self.supports_reasoning_effort.or_else(|| {
+            (self.api == Api::OpenaiCompletions)
+                .then_some(match self.provider.as_str() {
+                    "qwen" | "qwen-cn" | "siliconflow" | "siliconflow-cn" | "volcengine"
+                    | "minimax" | "minimax-cn" => Some(false),
+                    _ => None,
+                })
+                .flatten()
+        })
+    }
+
+    fn off_mapped_to_null(&self) -> bool {
+        matches!(
+            self.thinking_level_map
+                .as_ref()
+                .and_then(|map| map.get(&ThinkingLevel::Off)),
+            Some(None)
+        )
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
-        endpoint(&self.base_url, self.local)?;
+        endpoint_with_lan(&self.base_url, self.local, self.allow_lan_http)?;
         if self.provider.trim().is_empty()
             || self.model.trim().is_empty()
             || self.context_window <= self.max_tokens
@@ -195,11 +402,13 @@ impl Config {
             || self.max_tokens == 0
             || self.compact_at == Some(0)
             || self.max_retries.is_some_and(|n| n > 10)
+            || self.max_turns == Some(0)
             || self.timeout_ms == Some(0)
             || self.stream_idle_timeout_ms == Some(0)
         {
             return Err(
-                "invalid model, context window, token limit, retry or timeout settings".into(),
+                "invalid model, context window, token limit, retry, turn or timeout settings"
+                    .into(),
             );
         }
         if let Some(modalities) = &self.input_modalities {
@@ -219,6 +428,12 @@ impl Config {
         if self.use_system_proxy {
             rpi_ai::http::resolve_http_proxy_url_for_target(&self.base_url, None)?;
         }
+        if let Some(path) = &self.ca_cert_path {
+            load_ca_certificates(path)?;
+        }
+        if let Some(headers) = &self.headers {
+            validate_headers(headers, None)?;
+        }
         if !matches!(
             self.api,
             Api::OpenaiCompletions
@@ -230,6 +445,48 @@ impl Config {
         }
         if self.thinking_format.is_some() && self.api != Api::OpenaiCompletions {
             return Err("thinkingFormat requires openai-completions".into());
+        }
+        if (self.max_tokens_field.is_some()
+            || self.supports_usage_in_streaming.is_some()
+            || self.supports_finish_reason.is_some()
+            || self.requires_reasoning_content.is_some()
+            || self.reasoning_counts_toward_max_tokens.is_some()
+            || self.supports_developer_role.is_some())
+            && self.api != Api::OpenaiCompletions
+        {
+            return Err(
+                "Chat Completions compatibility overrides require openai-completions".into(),
+            );
+        }
+        if self.force_adaptive_thinking.is_some() && self.api != Api::AnthropicMessages {
+            return Err("forceAdaptiveThinking requires anthropic-messages".into());
+        }
+        if let Some(budget) = self.thinking_budget {
+            if self.api != Api::GoogleGenerativeAi {
+                return Err("thinkingBudget requires google-generative-ai".into());
+            }
+            if budget == 0 {
+                return Err("thinkingBudget must be positive".into());
+            }
+        }
+        if let Some(map) = &self.thinking_level_map {
+            for mapped in map.values().flatten() {
+                if mapped.trim().is_empty() || mapped.chars().any(char::is_control) {
+                    return Err(
+                        "thinkingLevelMap values must be non-empty strings without control characters"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if self.thinking.is_some_and(|t| t != ThinkingLevel::Off)
+            && self.effective_supports_reasoning_effort() == Some(false)
+            && !self.has_vendor_thinking_syntax()
+        {
+            return Err(
+                "thinking is not supported when supportsReasoningEffort is false without a vendor thinking format"
+                    .into(),
+            );
         }
         if let Some(config) = &self.search {
             config.validate(self)?;
@@ -253,7 +510,7 @@ impl Config {
             let enabled = self.thinking.is_some_and(|t| t != ThinkingLevel::Off);
             match self.provider.as_str() {
                 "qwen" | "qwen-cn" | "siliconflow" | "siliconflow-cn"
-                    if self.thinking.is_some() && self.plan.is_none() =>
+                    if self.thinking.is_some() =>
                 {
                     body["enable_thinking"] = json!(enabled)
                 }
@@ -268,6 +525,18 @@ impl Config {
             && (self.provider == "xai" || self.thinking.is_some_and(|t| t != ThinkingLevel::Off))
         {
             body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        if self.api == Api::AnthropicMessages
+            && self.thinking == Some(ThinkingLevel::Off)
+            && !self.off_mapped_to_null()
+        {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        if self.api == Api::GoogleGenerativeAi
+            && self.stream_reasoning
+            && body["generationConfig"].get("thinkingConfig").is_some()
+        {
+            body["generationConfig"]["thinkingConfig"]["includeThoughts"] = json!(true);
         }
     }
 
@@ -293,10 +562,14 @@ impl Config {
         if key.is_none() && !self.local {
             return Err("use --rpc-startup-credential for this endpoint".into());
         }
+        if let Some(headers) = &self.headers {
+            validate_headers(headers, key.as_deref().map(|k| k.as_str()))?;
+        }
         let client = http_client_for(
             &self.base_url,
             self.proxy_url.as_deref(),
             self.use_system_proxy,
+            self.ca_cert_path.as_deref(),
         )?;
         let mut model = Model::new(
             &self.model,
@@ -318,46 +591,48 @@ impl Config {
         model.context_window = self.context_window;
         model.max_tokens = self.max_tokens;
         model.reasoning = self.thinking.is_some_and(|t| t != ThinkingLevel::Off);
+        model.thinking_level_map = self.thinking_level_map.clone();
+        model.headers = self.headers.clone();
         if self.api == Api::OpenaiCompletions {
             let direct = catalog::preset(&self.provider, self.plan.as_deref())
                 .is_some_and(|p| p.access == catalog::Access::Api);
-            let thinking_format = self
-                .thinking_format
-                .or_else(|| match self.provider.as_str() {
-                    "deepseek" | "volcengine" if self.thinking.is_some() => {
-                        Some(OpenaiThinkingFormat::Deepseek)
-                    }
-                    "zai" | "zhipu" if self.thinking.is_some() => Some(OpenaiThinkingFormat::Zai),
-                    _ => None,
-                });
+            let thinking_format = self.effective_thinking_format();
             let replay = matches!(
                 thinking_format,
                 Some(OpenaiThinkingFormat::Deepseek | OpenaiThinkingFormat::Zai)
             );
+            let default_max_tokens_field = (!(direct
+                && matches!(
+                    self.provider.as_str(),
+                    "openai" | "azure-openai" | "opencode-go" | "groq"
+                )))
+            .then_some(MaxTokensField::MaxTokens);
             model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
                 OpenaiCompletionsCompat {
                     thinking_format,
-                    requires_reasoning_content: Some(
+                    requires_reasoning_content: self.requires_reasoning_content.or(Some(
                         replay && model.reasoning
                             || matches!(
                                 self.provider.as_str(),
                                 "moonshot" | "moonshot-cn" | "minimax" | "minimax-cn" | "fireworks"
                             ),
-                    ),
-                    supports_reasoning_effort: self.supports_reasoning_effort.or(
-                        match self.provider.as_str() {
-                            "qwen" | "qwen-cn" | "siliconflow" | "siliconflow-cn"
-                            | "volcengine" | "minimax" | "minimax-cn" => Some(false),
-                            _ => None,
-                        },
-                    ),
-                    supports_usage_in_streaming: Some(self.provider != "cohere"),
-                    max_tokens_field: (direct
-                        && !matches!(
-                            self.provider.as_str(),
-                            "openai" | "azure-openai" | "opencode-go" | "groq"
-                        ))
-                    .then_some(rpi_ai::model::MaxTokensField::MaxTokens),
+                    )),
+                    supports_reasoning_effort: self.effective_supports_reasoning_effort(),
+                    supports_usage_in_streaming: self
+                        .supports_usage_in_streaming
+                        .or(Some(self.provider != "cohere")),
+                    supports_finish_reason: self.supports_finish_reason,
+                    reasoning_counts_toward_max_tokens: self.reasoning_counts_toward_max_tokens,
+                    supports_developer_role: self.supports_developer_role,
+                    max_tokens_field: self.max_tokens_field.or(default_max_tokens_field),
+                    ..Default::default()
+                },
+            ));
+        } else if self.api == Api::AnthropicMessages {
+            model.compat = Some(StreamingProtocolCompat::AnthropicMessages(
+                AnthropicMessagesCompat {
+                    force_adaptive_thinking: self.force_adaptive_thinking,
+                    supports_eager_tool_input_streaming: Some(self.provider == "anthropic"),
                     ..Default::default()
                 },
             ));
@@ -380,12 +655,17 @@ impl Config {
                 ))
             }
             Api::OpenaiResponses => {
-                Arc::new(OpenAiResponsesProvider::with_models_without_env_api_key(
+                let mut provider = OpenAiResponsesProvider::with_models_without_env_api_key(
                     &self.provider,
                     plain_key.clone(),
                     client.clone(),
                     models,
-                ))
+                );
+                if model.reasoning {
+                    provider =
+                        provider.with_reasoning_summary_models(HashSet::from([self.model.clone()]));
+                }
+                Arc::new(provider)
             }
             Api::AnthropicMessages => Arc::new(AnthropicProvider::with_models_without_env_api_key(
                 plain_key.clone(),
@@ -497,6 +777,25 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_with_lan_accepts_only_explicit_private_local_hosts() {
+        assert!(endpoint_with_lan("http://192.168.1.5:8080/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://10.0.0.8:11434/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://172.16.4.2:8000/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://169.254.1.9:8080/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://100.64.2.3:8000/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://[fd7a:115c:a1e0::1]:8000/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://[fe80::1]:8000/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://studio.local:11434/v1", true, true).is_ok());
+        assert!(endpoint_with_lan("http://gpu.tail123.ts.net:8000/v1", true, true).is_ok());
+        // Public hosts and missing local:true remain rejected.
+        assert!(endpoint_with_lan("http://192.168.1.5:8080/v1", false, true).is_err());
+        assert!(endpoint_with_lan("http://8.8.8.8:8080/v1", true, true).is_err());
+        assert!(endpoint_with_lan("http://example.com:8080/v1", true, true).is_err());
+        assert!(endpoint_with_lan("http://.local:8080/v1", true, true).is_err());
+        assert!(endpoint_with_lan("http://100.128.0.1:8080/v1", true, true).is_err());
+    }
+
+    #[test]
     fn reveals_credential_checks_tool_name_id_and_error_message() {
         let secret = Arc::new(Zeroizing::new("sk-\"a\\b".to_owned()));
         let cfg: Config = serde_json::from_value(serde_json::json!({
@@ -558,10 +857,31 @@ mod tests {
         .is_err());
         assert!(base(serde_json::json!({"inputModalities": ["image"]})).is_err());
         assert!(base(serde_json::json!({"streamIdleTimeoutMs": 0})).is_err());
+        assert!(base(serde_json::json!({"maxTurns": 0})).is_err());
+        assert!(base(serde_json::json!({
+            "thinking": "high",
+            "supportsReasoningEffort": false
+        }))
+        .is_err());
+        assert!(base(serde_json::json!({
+            "thinking": "high",
+            "supportsReasoningEffort": false,
+            "thinkingFormat": "deepseek"
+        }))
+        .is_ok());
+        assert!(base(serde_json::json!({
+            "headers": {"Authorization": "Bearer leak"}
+        }))
+        .is_err());
+        assert!(base(serde_json::json!({
+            "headers": {"HTTP-Referer": "https://app.example", "X-Title": "App"}
+        }))
+        .is_ok());
         assert!(base(serde_json::json!({
             "proxyUrl": "http://127.0.0.1:8080",
             "inputModalities": ["text", "image"],
-            "streamIdleTimeoutMs": 1500
+            "streamIdleTimeoutMs": 1500,
+            "maxTurns": 4
         }))
         .is_ok());
     }
