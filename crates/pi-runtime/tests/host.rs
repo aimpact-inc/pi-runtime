@@ -291,6 +291,33 @@ async fn local_anonymous_retry_streaming_and_explicit_context() {
 }
 
 #[tokio::test]
+async fn ready_identifies_the_build_and_the_contract() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    let ready = p.seen.iter().find(|v| v["type"] == "ready").unwrap();
+    assert_eq!(ready["contractVersion"], 1);
+    let build = &ready["build"];
+    assert_eq!(build["version"], env!("CARGO_PKG_VERSION"));
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
+    };
+    // The same question as in build.rs: is this repository ours?
+    if git(&["rev-parse", "--show-prefix"]).as_deref() == Some("crates/pi-runtime/") {
+        assert_eq!(build["commit"], json!(git(&["rev-parse", "HEAD"])));
+        assert!(build["dirty"].is_boolean(), "{build}");
+    } else {
+        assert!(
+            build["commit"].is_null() && build["dirty"].is_null(),
+            "{build}"
+        );
+    }
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn interrupted_write_requires_matching_receipt_and_never_reuses_vendor_id() {
     let mut f = Fixture::new("openai-completions", "zai").await;
     f.config["thinkingFormat"] = json!("zai");
@@ -878,33 +905,6 @@ async fn declared_not_executed_reissues_only_after_authorization_with_the_same_i
     let (socket, _, _) = f.request().await;
     finish(socket, "saved").await;
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
-    p.stop().await;
-}
-
-#[tokio::test]
-async fn ready_identifies_the_build_and_the_contract() {
-    let f = Fixture::new("openai-completions", "local").await;
-    let mut p = Peer::spawn(&f, false).await;
-    let ready = p.seen.iter().find(|v| v["type"] == "ready").unwrap();
-    assert_eq!(ready["contractVersion"], 1);
-    let build = &ready["build"];
-    assert_eq!(build["version"], env!("CARGO_PKG_VERSION"));
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").args(args).output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
-    };
-    // The same question as in build.rs: is this repository ours?
-    if git(&["rev-parse", "--show-prefix"]).as_deref() == Some("crates/pi-runtime/") {
-        assert_eq!(build["commit"], json!(git(&["rev-parse", "HEAD"])));
-        assert!(build["dirty"].is_boolean(), "{build}");
-    } else {
-        assert!(
-            build["commit"].is_null() && build["dirty"].is_null(),
-            "{build}"
-        );
-    }
     p.stop().await;
 }
 
