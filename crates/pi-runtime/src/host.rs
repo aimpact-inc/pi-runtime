@@ -156,7 +156,7 @@ impl Turn {
     }
     /// Concurrent tool failures share one terminal reason. A failed overflow
     /// recovery restores its original provider error in compact_for_request.
-    fn blame(&self, failure: Failure) {
+    pub(crate) fn blame(&self, failure: Failure) {
         if let Ok(mut blamed) = self.blamed.lock() {
             blamed.get_or_insert(failure);
         }

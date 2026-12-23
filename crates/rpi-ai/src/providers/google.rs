@@ -388,7 +388,9 @@ async fn run(
             });
         }
     }
-    let reason = stop.ok_or_else(|| invalid("Gemini stream ended before completion"))?;
+    let reason = stop.ok_or_else(|| AiError::Interrupted {
+        message: "Gemini stream ended before completion".into(),
+    })?;
     if message.content.is_empty() {
         return Err(invalid("Gemini returned no text or host calls"));
     }

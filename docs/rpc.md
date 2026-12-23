@@ -34,7 +34,7 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `allowModelChange` | `false` by default. Set it to continue an existing session with another model or endpoint. See [changing the model](#changing-the-model) |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
-| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two |
+| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two. A request that timed out is repeated at most once, because the provider may bill every attempt |
 | `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
 | `search` | Optional [provider search contract](search.md) |
 
@@ -127,8 +127,8 @@ When a definition or its schema is refused, no tool of the batch is registered a
 | --- | --- |
 | `kind` | One of the values below. Treat an unknown value as `other` |
 | `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
-| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including credential material |
-| `retryable` | True when the runtime classifies the fault as transient. Remaining budget, prior output and an overflow retry also limit automatic attempts |
+| `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including the credential or a part of it |
+| `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up or a second timeout. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
 
 | `kind` | Cause |
 | --- | --- |
@@ -137,11 +137,19 @@ When a definition or its schema is refused, no tool of the batch is registered a
 | `rate_limit` | Too many requests for now |
 | `model_not_found` | The model does not exist, or the account cannot use it |
 | `context_overflow` | The input does not fit. The runtime already tried one compaction where the history allowed it |
-| `connection` | No connection, or the response was cut off (including an EOF before a Responses terminal event) |
+| `connection` | No connection, or the response ended before its final event |
 | `timeout` | No complete response in time |
 | `other` | Everything else, including a failed TLS verification and failures that no model request caused |
 
-The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. When compaction cannot recover an overflow, the turn keeps `kind: "context_overflow"` and the original provider status and code. `error` explains why compression failed, and `compaction_end` reports the summary error separately. The last committed history stays available. For manual compaction or a proactive summary below the input limit, a failed summary has its own failure kind.
+The kind comes from error codes, finish reasons and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`.
+
+Some providers use one code for several causes:
+
+- Gemini reports a used-up daily quota as `RESOURCE_EXHAUSTED`, like any other limit, so it appears as `rate_limit`.
+- Anthropic answers `not_found_error` for an unknown path too. A wrong `baseUrl` can therefore appear as `model_not_found`.
+- Z.ai code 1313 restricts the account under its fair-use policy. It appears as `quota`.
+
+When compaction cannot recover an overflow, the turn keeps `kind: "context_overflow"` and the original provider status and code. `error` explains why compression failed, and `compaction_end` reports the summary error separately. The last committed history stays available. For manual compaction or a proactive summary below the input limit, a failed summary has its own failure kind.
 
 ## Restart and write reconciliation
 

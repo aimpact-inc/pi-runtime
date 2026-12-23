@@ -100,6 +100,7 @@ impl Fault {
                 | "api_key_spend_limit_exceeded"
                 | "organization_usage_limit_exceeded"
                 | "enforced_spend_limit_reached"
+                | "contract_spend_limit_reached"
                 | "billing_error" => return Self::Quota,
                 "invalid_api_key"
                 | "authentication_error"
@@ -406,6 +407,12 @@ impl Exchange {
             .unwrap_or_else(|| Fault::classify(status, v))
     }
 
+    fn public_code(&self, v: &Value) -> Option<String> {
+        error_codes(v)
+            .into_iter()
+            .find(|code| !self.turn.shared.target.quotes_credential(code))
+    }
+
     fn prepare_body(&self, body: &mut Value) -> std::result::Result<(), String> {
         self.turn.shared.target.config.shape_request(body);
         // A summary request is sent once. Writing it to a cache costs more.
@@ -504,14 +511,24 @@ impl ProviderExchange for Exchange {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        let api = &self.turn.shared.target.model.api;
+        let error = match api {
+            Api::OpenaiResponses => response_error_payload(kind, v),
+            _ if kind == "error" || v.get("error").is_some_and(|e| !e.is_null()) => {
+                Some(Cow::Borrowed(v))
+            }
+            _ => None,
+        };
         if self.turn.shared.target.contains_secret(v) {
+            if let Some(error) = error {
+                self.turn.blame(self.classify(None, &error).into());
+            }
             state.reason = Some("provider echoed private credential material".into());
             state.fault = Some(Fault::Terminal);
             self.turn
                 .fail("provider echoed private credential material");
             return;
         }
-        let api = &self.turn.shared.target.model.api;
         if *api == Api::GoogleGenerativeAi {
             if let Some(parts) = v
                 .pointer("/candidates/0/content/parts")
@@ -579,16 +596,24 @@ impl ProviderExchange for Exchange {
         {
             state.counts.searches = Some(n);
         }
-        let error = match api {
-            Api::OpenaiResponses => response_error_payload(kind, v),
-            _ if kind == "error" || v.get("error").is_some_and(|e| !e.is_null()) => {
-                Some(Cow::Borrowed(v))
-            }
+        if let Some(error) = error {
+            state.code = self.public_code(&error);
+            state.fault = Some(self.classify(None, &error));
+        }
+        let stop = v
+            .pointer("/choices/0/finish_reason")
+            .or_else(|| v.pointer("/delta/stop_reason"))
+            .and_then(Value::as_str);
+        let fault = match stop {
+            Some("model_context_window_exceeded") => Some(Fault::Overflow),
+            Some("network_error") => Some(Fault::Connection),
             _ => None,
         };
-        if let Some(error) = error {
-            state.code = safe_error_code(&error);
-            state.fault = Some(self.classify(None, &error));
+        // An error that the provider reported says more than the stop reason.
+        if let (Some(stop), Some(fault), None) = (stop, fault, state.fault) {
+            state.code = Some(stop.into());
+            state.reason = Some(format!("provider stopped ({stop})"));
+            state.fault = Some(fault);
         }
         if let Some(collector) = &mut state.search {
             collector.observe(kind, v);
@@ -604,6 +629,10 @@ impl ProviderExchange for Exchange {
         if state.reason.is_some() {
             return;
         }
+        // An error that the provider reported explains the end of its stream.
+        if state.fault.is_some() && !matches!(error, AiError::Provider { .. }) {
+            return;
+        }
         state.fault = Some(match error {
             AiError::Http {
                 status: Some(status),
@@ -611,7 +640,7 @@ impl ProviderExchange for Exchange {
             } => {
                 state.status = Some(*status);
                 let raw = serde_json::from_str::<Value>(message).unwrap_or_default();
-                state.code = safe_error_code(&raw);
+                state.code = self.public_code(&raw);
                 let fault = self.classify(Some(*status), &raw);
                 state.reason = Some(match &state.code {
                     _ if fault == Fault::Quota && self.is_zai() => {
@@ -663,18 +692,13 @@ impl ProviderExchange for Exchange {
                         Fault::Terminal
                     }
                     _ => {
-                        let safe: String = code
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                            .take(64)
-                            .collect();
-                        state.reason = Some(if safe.is_empty() {
-                            "provider error".into()
-                        } else {
-                            format!("provider error ({safe})")
+                        let raw = raw.unwrap_or_else(|| json!({"code":code}));
+                        state.code = self.public_code(&raw);
+                        state.reason = Some(match &state.code {
+                            Some(code) => format!("provider error ({code})"),
+                            None => "provider error".into(),
                         });
-                        state.code = raw.as_ref().and_then(safe_error_code);
-                        self.classify(None, &raw.unwrap_or_else(|| json!({"code":code})))
+                        self.classify(None, &raw)
                     }
                 }
             }
@@ -733,10 +757,6 @@ fn error_codes(v: &Value) -> Vec<String> {
         .collect()
 }
 
-fn safe_error_code(v: &Value) -> Option<String> {
-    error_codes(v).into_iter().next()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,16 +804,16 @@ mod tests {
     }
 
     #[test]
-    fn safe_error_code_accepts_ascii_codes_and_rejects_prose() {
+    fn error_codes_accept_ascii_codes_and_reject_prose() {
         assert_eq!(
-            safe_error_code(&json!({"error":{"code":"invalid_api_key","message":"secret"}})),
-            Some("invalid_api_key".into())
+            error_codes(&json!({"error":{"code":"invalid_api_key","message":"secret"}})),
+            ["invalid_api_key"]
         );
         assert_eq!(
-            safe_error_code(&json!({"error":{"type":"rate_limit_error"}})),
-            Some("rate_limit_error".into())
+            error_codes(&json!({"error":{"type":"rate_limit_error"}})),
+            ["rate_limit_error"]
         );
-        assert!(safe_error_code(&json!({"error":{"code":"has spaces"}})).is_none());
-        assert!(safe_error_code(&json!({"error":{"message":"only prose"}})).is_none());
+        assert!(error_codes(&json!({"error":{"code":"has spaces"}})).is_empty());
+        assert!(error_codes(&json!({"error":{"message":"only prose"}})).is_empty());
     }
 }

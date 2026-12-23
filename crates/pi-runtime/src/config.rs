@@ -446,6 +446,14 @@ impl Target {
             .is_some_and(|secret| includes_secret(value, secret.as_str()))
     }
 
+    /// A provider may quote a part of the credential where a code belongs.
+    pub(crate) fn quotes_credential(&self, code: &str) -> bool {
+        self.key.as_ref().is_some_and(|key| {
+            let secret = key.as_str();
+            code.contains(secret) || (code.len() >= 8 && secret.contains(code))
+        })
+    }
+
     /// Check the assembled stream as well as individual frames: an echoed
     /// credential may straddle chunks or be escaped in a tool argument.
     pub(crate) fn reveals_credential(&self, message: &rpi_ai::AssistantMessage) -> bool {
