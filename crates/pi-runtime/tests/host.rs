@@ -3886,7 +3886,9 @@ async fn a_crash_among_parallel_calls_leaves_only_the_unfinished_to_reconcile() 
     assert_eq!(pending.as_array().unwrap().len(), 2);
     assert_eq!(pending[0]["operationId"], asked[0]["operationId"]);
     assert_eq!(pending[1]["operationId"], asked[2]["operationId"]);
-    // The last one is settled first.
+    // Only the middle result is on disk. Neither it nor a later receipt can
+    // become part of the stable transcript until the first slot is filled.
+    let before = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
     let mut done = json!({"type":"resolve_external_tool","operationId":asked[2]["operationId"],"toolName":"look",
         "argumentsSha256":asked[2]["argumentsSha256"],"status":"completed"});
     done["result"] = answer(&asked[2])["result"].clone();
@@ -3907,6 +3909,18 @@ async fn a_crash_among_parallel_calls_leaves_only_the_unfinished_to_reconcile() 
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     let asked = |e: &&Value| e["type"] == "external_tool_request";
     assert_eq!(p.seen.iter().filter(asked).count(), 1);
+    let after = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
+    let before = before.as_array().unwrap();
+    assert_eq!(&after.as_array().unwrap()[..before.len()], before);
+    assert_eq!(
+        after
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "toolResult")
+            .count(),
+        3
+    );
     p.stop().await;
 }
 
@@ -4044,7 +4058,7 @@ async fn crash_during_apply(f: &Fixture, names: &[&str]) -> (Value, Value) {
 #[tokio::test]
 async fn invented_tools_never_block_reopening_but_a_dispatched_write_still_does() {
     let f = Fixture::new("openai-completions", "local").await;
-    let names = ["apply", INVENTED[0], INVENTED[1], INVENTED[2]];
+    let names = ["apply", INVENTED[0], INVENTED[1], INVENTED[2], "   "];
     let (asked, first) = crash_during_apply(&f, &names).await;
 
     let mut p = Peer::spawn(&f, false).await;
@@ -4054,12 +4068,13 @@ async fn invented_tools_never_block_reopening_but_a_dispatched_write_still_does(
         .await;
     let before = p.ok(json!({"type":"get_messages"})).await["messages"].clone();
     let pending = p.ok(json!({"type":"get_pending_operations"})).await["operations"].clone();
-    let dispatched: Vec<_> = (0..4).map(|n| pending[n]["dispatched"].clone()).collect();
-    assert_eq!(dispatched, [true, false, false, false]);
+    let dispatched: Vec<_> = (0..5).map(|n| pending[n]["dispatched"].clone()).collect();
+    assert_eq!(dispatched, [true, false, false, false, false]);
 
     // Only the write needs the host. A host may also confirm the others.
     p.ok(receipt(&pending[2], "notExecuted")).await;
     p.ok(receipt(&pending[3], "notExecuted")).await;
+    p.ok(receipt(&pending[4], "notExecuted")).await;
     let mut invented = receipt(&pending[1], "completed");
     invented["result"] = json!({"content":[]});
     assert_eq!(p.command(invented).await["success"], false);
@@ -4083,6 +4098,10 @@ async fn invented_tools_never_block_reopening_but_a_dispatched_write_still_does(
         (2, INVENTED[1]),
         (3, INVENTED[2]),
     ]));
+    expected.push((
+        "call-4".into(),
+        "Tool call was rejected: provider returned an empty tool name".into(),
+    ));
     assert_eq!(results(&body), expected);
     let sent = first["messages"].as_array().unwrap();
     assert_eq!(body["messages"].as_array().unwrap()[..sent.len()], sent[..]);
@@ -4129,6 +4148,42 @@ async fn a_real_tool_missing_after_restart_waits_for_its_registration() {
 }
 
 #[tokio::test]
+async fn recovery_uses_the_tools_sent_with_that_request() {
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({"mode":"auto","fallback":{"type":"host"},"maxSearches":1});
+    let mut p = Peer::spawn(&f, false).await;
+    p.register().await;
+    p.prompt("search once").await;
+    chat(f.request().await.0, vec![search_calls(1)]).await;
+    let search = p.wait("external_tool_request").await;
+    p.ok(json!({"type":"external_tool_response","requestId":search["requestId"],"result":{"content":[],
+        "structuredContent":{"provider":"fixture","searches":1,"sources":[]}}})).await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["function"]["name"], "apply");
+    chat(socket, vec![calls(&["apply", "web_search"])]).await;
+    let asked = p.wait("external_tool_request").await;
+    assert_eq!(asked["toolName"], "apply");
+    p.child.kill().await.unwrap();
+    let mut p = Peer::spawn(&f, false).await;
+    let pending = p.ok(json!({"type":"get_pending_operations"})).await["operations"].clone();
+    p.ok(receipt(&pending[1], "notExecuted")).await;
+    let mut done = receipt(&asked, "completed");
+    done["result"] = answer(&asked)["result"].clone();
+    p.ok(done).await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(
+        results(&body).last(),
+        not_found(&[(1, "web_search")]).last()
+    );
+    finish(socket, "ok").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    assert!(!p.seen.iter().any(|e| e["type"] == "external_tool_request"));
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn sessions_saved_before_offered_tools_were_recorded_reopen() {
     let f = Fixture::new("openai-completions", "local").await;
     let names = ["apply", INVENTED[1], INVENTED[2], INVENTED[0]];
@@ -4140,6 +4195,8 @@ async fn sessions_saved_before_offered_tools_were_recorded_reopen() {
     drop(db);
 
     let mut p = Peer::spawn(&f, false).await;
+    let pending = p.ok(json!({"type":"get_pending_operations"})).await["operations"].clone();
+    p.ok(receipt(&pending[1], "notExecuted")).await;
     let mut done = receipt(&asked, "completed");
     done["result"] = answer(&asked)["result"].clone();
     p.ok(done).await;

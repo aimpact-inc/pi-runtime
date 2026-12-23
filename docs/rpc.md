@@ -88,7 +88,7 @@ A model reply can hold several tool calls. By default they run one at a time, in
 - When every call in the reply names a parallel tool, the host receives all the requests without waiting for an answer, up to 64 at a time. Answer them in any order.
 - When any call names a tool without that declaration, or `web_search` or `web_read`, the whole reply runs one at a time.
 
-Match progress and results by `requestId`, and store outcomes by `operationId`. `tool_execution_end` follows completion order. The model always sees the results in the order of its calls. Each result is stored when its call ends. After a crash or an abort only the unfinished calls are pending.
+Match progress and results by `requestId`, and store outcomes by `operationId`. `tool_execution_end` follows completion order. The model always sees the results in the order of its calls. Each result is stored when its call ends. After a crash or an abort only the unfinished calls are pending. During a parallel batch, `get_messages` stops at the first unresolved result. Later results are already durable and become visible in call order as the gaps close.
 
 Declare `parallel` for reads. If one call without `replaySafe` times out or ends without a confirmed outcome, the turn stops, and the other running calls stay pending for reconciliation too.
 
@@ -167,14 +167,14 @@ Reopen the same session and register the current authorized tools. Check `ready.
 | `notExecuted` | The host affirmatively confirms that execution did not occur. A resume may reissue the authorized operation with the same operation ID and a fresh request ID |
 | `replaySafe` | Permitted only for tools declared `replaySafe: true` before the original call and again at recovery |
 
-Only operations with `dispatched: true` need evidence from the host. The others never reached it, and `resume_pending` handles them:
+Only operations with `dispatched: true` need evidence from the host. Use `resume_pending` for the others. Register only the tools the host actually authorizes. The runtime records which tools were offered on each model request, including changes when the search budget runs out.
 
 | Undispatched call | On resume |
 | --- | --- |
 | To a tool the model was given | Issued to the host. If the host has not registered the tool again, the turn fails and the call stays pending. Register the tool and resume |
-| To a name the model invented, including a reserved or malformed one | Answered with the error `Tool <name> not found`, as in an uninterrupted run. It is never issued, even if a tool of that name is registered later. `notExecuted` is also accepted, without a registered tool |
+| To a name the model invented, including a reserved or malformed one | Answered with `Tool <name> not found` or the empty-name error, as in an uninterrupted run. It is never issued, even if a tool of that name is registered later. `notExecuted` is also accepted, without a registered tool |
 
-Sessions saved by an earlier runtime do not record which tools the model was given. There, only reserved and malformed names count as invented. For any other unknown name, register a stand-in tool of that name and answer its request with an `error`.
+Sessions saved by an earlier runtime lack the offered tool list. Malformed names are rejected locally. Reserved searches still require the original search grant. Acknowledging an undispatched legacy search with `notExecuted` grants no permission. An unknown but valid host tool name remains pending until reauthorized. If the host knows that the tool never existed, it can register a stand-in that only returns an `error`.
 
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
 
