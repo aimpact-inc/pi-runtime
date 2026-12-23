@@ -2354,13 +2354,39 @@ async fn a_stream_that_ends_early_is_a_connection_failure_on_every_protocol() {
         }
     }
 
+    // A cut that nothing was billed for uses the whole budget. After hidden
+    // thinking or reported usage it is repeated once.
+    let thought = json!({"candidates":[{"content":{"parts":[{"text":"hm","thought":true}]}}]});
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1}});
+    for (api, body, requests) in [
+        ("google-generative-ai", ": ping\n\n".to_owned(), 3),
+        ("google-generative-ai", format!("data: {thought}\n\n"), 2),
+        ("openai-completions", format!("data: {usage}\n\n"), 2),
+    ] {
+        let f = Fixture::new(api, "local").await;
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("hi").await;
+        for _ in 0..requests {
+            cut(f.request().await.0, &body, true).await;
+        }
+        let end = p.wait("agent_settled").await;
+        assert_eq!(end["failure"]["kind"], "connection", "{body}: {end}");
+        assert_eq!(retries(&p), requests - 1, "{body}");
+        p.stop().await;
+    }
+
     // The provider said why before it closed the stream.
     let error = format!(
         "data: {}\n\n",
         json!({"error":{"code":"insufficient_quota"}})
     );
     let stop = format!("data: {}\n\n", chunk(json!({}), json!("network_error")));
-    for body in [error.clone(), error + &stop] {
+    // Without a message in the error, a normal end must not hide it.
+    let done = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        chunk(json!({"content":"x"}), json!("stop"))
+    );
+    for body in [error.clone(), error.clone() + &stop, error + &done] {
         let f = Fixture::new("openai-completions", "local").await;
         let mut p = Peer::spawn(&f, false).await;
         p.prompt("hi").await;
@@ -2371,6 +2397,7 @@ async fn a_stream_that_ends_early_is_a_connection_failure_on_every_protocol() {
             json!({"kind":"quota","providerCode":"insufficient_quota","retryable":false}),
             "{body}: {end}"
         );
+        assert_eq!(end["error"], "provider error (insufficient_quota)");
         p.stop().await;
     }
 }
@@ -2453,6 +2480,11 @@ async fn an_error_that_repeats_the_key_keeps_its_kind_and_status() {
         (
             401,
             json!({"code":&KEY[..12],"message":"rejected"}),
+            json!({"kind":"auth","httpStatus":401,"retryable":false}),
+        ),
+        (
+            401,
+            json!({"code":format!("bad_key.{}", &KEY[..16]),"message":"rejected"}),
             json!({"kind":"auth","httpStatus":401,"retryable":false}),
         ),
         (

@@ -446,11 +446,15 @@ impl Target {
             .is_some_and(|secret| includes_secret(value, secret.as_str()))
     }
 
-    /// A provider may quote a part of the credential where a code belongs.
+    /// A provider may quote a part of the credential where a code belongs, or
+    /// behind a prefix of its own.
     pub(crate) fn quotes_credential(&self, code: &str) -> bool {
         self.key.as_ref().is_some_and(|key| {
             let secret = key.as_str();
-            code.contains(secret) || (code.len() >= 8 && secret.contains(code))
+            let run = secret.len().min(6);
+            code.as_bytes()
+                .windows(run)
+                .any(|part| secret.as_bytes().windows(run).any(|s| s == part))
         })
     }
 
