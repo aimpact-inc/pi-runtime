@@ -716,6 +716,71 @@ struct ToolState {
     arguments: String,
 }
 
+/// Streaming extractor for inline `<think>...</think>` blocks emitted in
+/// `delta.content` by local OpenAI-compatible servers (llama.cpp, MLX, Ollama).
+#[derive(Debug, Default)]
+struct ThinkTagParser {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagParser {
+    fn feed(&mut self, input: &str, out: &mut Vec<(bool, String)>) {
+        const OPEN: &str = "<think>";
+        const CLOSE: &str = "</think>";
+        let owned;
+        let mut rest = if self.pending.is_empty() {
+            input
+        } else {
+            owned = format!("{}{}", self.pending, input);
+            self.pending.clear();
+            owned.as_str()
+        };
+        while !rest.is_empty() {
+            let tag = if self.in_think { CLOSE } else { OPEN };
+            if let Some(lt) = rest.find('<') {
+                if lt > 0 {
+                    Self::push_segment(out, self.in_think, &rest[..lt]);
+                }
+                rest = &rest[lt..];
+                if let Some(after) = rest.strip_prefix(tag) {
+                    self.in_think = !self.in_think;
+                    rest = after;
+                } else if tag.starts_with(rest) {
+                    self.pending.push_str(rest);
+                    break;
+                } else {
+                    Self::push_segment(out, self.in_think, "<");
+                    rest = &rest[1..];
+                }
+            } else {
+                Self::push_segment(out, self.in_think, rest);
+                break;
+            }
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<(bool, String)>) {
+        if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            Self::push_segment(out, self.in_think, &tail);
+        }
+    }
+
+    fn push_segment(out: &mut Vec<(bool, String)>, thinking: bool, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some((last_thinking, last_text)) = out.last_mut() {
+            if *last_thinking == thinking {
+                last_text.push_str(text);
+                return;
+            }
+        }
+        out.push((thinking, text.to_owned()));
+    }
+}
+
 struct StreamState {
     output: AssistantMessage,
     text_index: Option<usize>,
@@ -730,6 +795,10 @@ struct StreamState {
     pending_thinking: String,
     /// When a batched delta was last emitted, for [`DELTA_FLUSH_INTERVAL`].
     last_flush: Instant,
+    /// Inline `<think>...</think>` parser for servers that embed reasoning in `content`.
+    think_tags: ThinkTagParser,
+    /// Once structured reasoning fields arrive, `content` is literal text.
+    saw_structured_reasoning: bool,
 }
 
 impl StreamState {
@@ -751,6 +820,8 @@ impl StreamState {
             pending_text: String::new(),
             pending_thinking: String::new(),
             last_flush: Instant::now(),
+            think_tags: ThinkTagParser::default(),
+            saw_structured_reasoning: false,
         }
     }
 
@@ -845,19 +916,22 @@ impl StreamState {
             }
         }
         let delta = choice.get("delta").unwrap_or(&Value::Null);
-        if let Some(text) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.push_text(producer, text).await;
-        }
         let thinking = delta
             .get("reasoning_content")
             .or_else(|| delta.get("reasoning"))
             .or_else(|| delta.get("reasoning_text"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
+        if thinking.is_some() {
+            self.saw_structured_reasoning = true;
+        }
+        if let Some(text) = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.push_content_delta(producer, text).await;
+        }
         if let Some(thinking) = thinking {
             self.push_thinking(producer, thinking).await;
         }
@@ -878,6 +952,45 @@ impl StreamState {
             }
         }
         producer.commit_metadata(&self.output);
+    }
+
+    async fn push_content_delta(
+        &mut self,
+        producer: &mut AssistantMessageEventStreamProducer,
+        delta: &str,
+    ) {
+        if self.saw_structured_reasoning
+            && !self.think_tags.in_think
+            && self.think_tags.pending.is_empty()
+        {
+            self.push_text(producer, delta).await;
+            return;
+        }
+        if !self.think_tags.in_think && self.think_tags.pending.is_empty() && !delta.contains('<') {
+            self.push_text(producer, delta).await;
+            return;
+        }
+        let mut segments = Vec::new();
+        self.think_tags.feed(delta, &mut segments);
+        for (is_thinking, segment) in segments {
+            if is_thinking {
+                self.push_thinking(producer, &segment).await;
+            } else {
+                self.push_text(producer, &segment).await;
+            }
+        }
+    }
+
+    async fn flush_think_tags(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
+        let mut segments = Vec::new();
+        self.think_tags.flush(&mut segments);
+        for (is_thinking, segment) in segments {
+            if is_thinking {
+                self.push_thinking(producer, &segment).await;
+            } else {
+                self.push_text(producer, &segment).await;
+            }
+        }
     }
 
     async fn push_text(&mut self, producer: &mut AssistantMessageEventStreamProducer, delta: &str) {
@@ -955,6 +1068,7 @@ impl StreamState {
     ) {
         // A tool-call block starts a new channel; flush what is batched so the
         // consumer never sees tool events before the text that preceded them.
+        self.flush_think_tags(producer).await;
         self.flush_pending(producer).await;
         let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         let id = value
@@ -1031,6 +1145,7 @@ impl StreamState {
         // Terminal boundary: emit the last batched delta before the `*End`
         // events, otherwise the tail of a short final chunk would be visible in
         // the final message but never in the delta stream.
+        self.flush_think_tags(producer).await;
         self.flush_pending(producer).await;
         if let Some(index) = self.text_index {
             let content = match self.output.content.get(index) {
@@ -1136,6 +1251,7 @@ impl StreamState {
         self.output.error_message = Some(message);
         // Surface whatever streamed before the failure; the batched tail would
         // otherwise be lost from the delta stream.
+        self.flush_think_tags(producer).await;
         self.flush_pending(producer).await;
         producer
             .push(AssistantMessageEvent::Error {
@@ -2122,5 +2238,86 @@ mod tests {
         assert_eq!(call.id, "call-1");
         assert_eq!(call.name, "read");
         assert_eq!(call.arguments, json!({"path": "a"}));
+    }
+
+    #[tokio::test]
+    async fn streaming_inline_think_tags_extract_across_chunk_boundaries() {
+        let model = model();
+        let (mut producer, mut stream) = create_assistant_message_event_stream();
+        let mut state = StreamState::new(&model);
+        state.start(&mut producer).await;
+        for delta in [
+            "<",
+            "thi",
+            "nk>step ",
+            "1 < 2",
+            "</thi",
+            "nk>final ",
+            "answer <",
+            "th",
+        ] {
+            state
+                .apply_chunk(
+                    &mut producer,
+                    &json!({"choices": [{"delta": {"content": delta}, "finish_reason": null}]}),
+                )
+                .await;
+        }
+        state
+            .apply_chunk(
+                &mut producer,
+                &json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            )
+            .await;
+        state.finish(&mut producer, &model).await;
+        drop(producer);
+        let mut thinking_deltas = String::new();
+        let mut text_deltas = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => {
+                    thinking_deltas.push_str(&delta)
+                }
+                AssistantMessageEvent::TextDelta { delta, .. } => text_deltas.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert_eq!(thinking_deltas, "step 1 < 2");
+        assert_eq!(text_deltas, "final answer <th");
+        assert_eq!(
+            state.output.content,
+            vec![
+                Content::thinking("step 1 < 2"),
+                Content::text("final answer <th"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn structured_reasoning_keeps_literal_think_tags_in_text() {
+        let model = model();
+        let (mut producer, _stream) = create_assistant_message_event_stream();
+        let mut state = StreamState::new(&model);
+        state.start(&mut producer).await;
+        state
+            .apply_chunk(
+                &mut producer,
+                &json!({"choices": [{"delta": {"reasoning_content": "real thought"}, "finish_reason": null}]}),
+            )
+            .await;
+        state
+            .apply_chunk(
+                &mut producer,
+                &json!({"choices": [{"delta": {"content": "use <think> tags"}, "finish_reason": "stop"}]}),
+            )
+            .await;
+        state.finish(&mut producer, &model).await;
+        assert_eq!(
+            state.output.content,
+            vec![
+                Content::thinking("real thought"),
+                Content::text("use <think> tags"),
+            ]
+        );
     }
 }

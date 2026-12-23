@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `api` | 厂商 API、OpenCode Go、OpenRouter，或提供 API Key 的订阅套餐 | 使用所选端点的 Key。普通 API 与套餐分别保存会话和统计。是否收费、计费单位及剩余额度以供应商为准 |
 | `gateway` | `magpie`、`cc-switch` | 网关管理账号、轮换和上游认证。要求鉴权时只交付网关 Key |
-| `local` | `ollama`、`lm-studio`，或显式配置的本地服务 | 预设使用回环地址。模型由独立服务加载 |
+| `local` | `ollama`、`lm-studio`、`vllm`、`llama-cpp`、`mlx`，或显式配置的本地服务 | 预设使用回环地址。局域网明文 HTTP 需同时显式设置 `local: true` 与 `allowLanHttp: true`（仅允许 RFC 1918、链路本地、ULA、Tailscale `100.64/10` / `*.ts.net` 与 mDNS `*.local`）；局域网自签 HTTPS 可通过 `caCertPath` 加载 PEM 根证书。模型由独立服务加载 |
 
 ## 选择与发现
 
@@ -17,7 +17,11 @@ pi-runtime --mode rpc --host-config /absolute/path/session.json
 ```
 
 - `--list-providers` 不联网。输出的 `providers[]` 包含稳定 ID、`access`、`plan` 和可用的 `routes[]`。厂商 API 默认使用第一条协议。具体 URL 和组合以[内置表](../crates/pi-runtime/src/catalog.rs)为准。空的 `baseUrl` 表示必须提供自己的地址。
-- `--list-models` 只访问指定服务的模型目录，不建会话。配置可包含 `provider`、`plan`、`api`、`baseUrl`、`local` 和 `timeoutMs`。模型 ID 原样传回。缺失的上下文、输出限制或工具能力为 `null`。服务不提供目录时，宿主仍可按供应商公布的信息手动指定模型和限制。
+- `--list-models` 只访问指定服务的模型目录，不建会话。配置可包含 `provider`、`plan`、`api`、`baseUrl`、`local`、`allowLanHttp`、`timeoutMs`、`proxyUrl`、`useSystemProxy`、`caCertPath` 和 `headers`。模型 ID 原样传回。除 `contextWindow`、`maxTokens`、`supportsTools` 外，目录行还会返回 `inputModalities`（如 `["text","image"]`）和 `supportsReasoning`；服务未声明的字段为 `null`。服务不提供目录时，宿主仍可按供应商公布的信息手动指定模型和限制。
+  - Ollama 使用 `/api/tags` 与 `/api/show` 读取上下文长度和 `tools` / `vision` / `thinking` 能力；同时提供 OpenAI Chat（`http://127.0.0.1:11434/v1`）与 Anthropic Messages（`http://127.0.0.1:11434`）两条路由。
+  - LM Studio 使用 `/api/v0/models` 读取 `loaded_context_length` / `max_context_length`、`vlm`/`llm` 模态和能力。
+  - OpenRouter 解析 `context_length`、`top_provider.max_completion_tokens`、`architecture.input_modalities` 与 `supported_parameters`；vLLM 解析 `max_model_len`；llama.cpp 解析 `meta.n_ctx_train`。
+- 本地 Chat Completions 服务（以及网关和自定义端点）默认发送 `max_tokens`（即使开启 `thinking`），并自动将流式 `delta.content` 中的 `<think>...</think>` 提取为独立的思维块。非第一方 Anthropic 兼容端点默认关闭 `eager_input_streaming`。
 - 对需要认证的调用追加 `--rpc-startup-credential`，按 [stdin 握手](rpc.md#startup)交付密钥。不要把 Key 放到 JSON、命令行或日志中。目录和推理各用一次独立握手。
 - `ready.route` 返回选定的访问类型、供应商、套餐、协议、模型与限制。`model`、`api`、`baseUrl`、`provider` 或套餐更换时，使用新的 `sessionId`。保留原会话的未决操作，先完成核对再迁移。
 
@@ -112,7 +116,7 @@ Magpie 负责选择搜索服务和账号，运行时不会启用或修改 Magpie
 }
 ```
 
-[Z.ai Coding Plan](https://docs.z.ai/devpack/overview) 的 Chat 地址是 `https://api.z.ai/api/coding/paas/v4`，省略套餐时为 `https://api.z.ai/api/paas/v4`。套餐搜索服务还需要单独确认授权。不要通过修改 URL 或猜测 Key 前缀来选择套餐。
+[Z.ai Coding Plan](https://docs.z.ai/devpack/overview) 的 Chat 地址是 `https://api.z.ai/api/coding/paas/v4`，省略套餐时为 `https://api.z.ai/api/paas/v4`。`qwen-cn` 的 `coding` 套餐同样在设置 `thinking` 时发送 `enable_thinking`。套餐搜索服务还需要单独确认授权。不要通过修改 URL 或猜测 Key 前缀来选择套餐。
 
 | 套餐 | `provider` | `plan` |
 | --- | --- | --- |
