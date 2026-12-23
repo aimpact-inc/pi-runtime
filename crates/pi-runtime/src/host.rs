@@ -10,7 +10,9 @@ use crate::{
     external_tools::ExternalTools,
     framing::read_frame,
     journal::{id, Journal},
-    protocol::{response, MAX_CLIENT_PROMPT_BYTES, MAX_FRAME_BYTES},
+    protocol::{
+        build_identity, response, MAX_CLIENT_PROMPT_BYTES, MAX_FRAME_BYTES, RPC_CONTRACT_VERSION,
+    },
     search::SearchConfig,
     writer::{start_rpc_writer_with_secret, write_line, RpcWriter},
     Result, RpcMessageUpdates,
@@ -53,14 +55,18 @@ impl Registry {
             .iter()
             .cloned()
         {
+            let name = raw["name"].clone();
+            let named = |e: crate::Error| format!("external tool {name}: {e}");
             let replay = raw
                 .as_object_mut()
                 .ok_or("invalid tool definition")?
                 .remove("replaySafe")
                 .map(serde_json::from_value::<bool>)
-                .transpose()?
+                .transpose()
+                .map_err(|e| named(e.into()))?
                 .unwrap_or(false);
-            let definition: ExternalToolDefinition = serde_json::from_value(raw)?;
+            let definition: ExternalToolDefinition =
+                serde_json::from_value(raw).map_err(|e| named(e.into()))?;
             if replay {
                 safe.insert(definition.name.clone());
             }
@@ -144,8 +150,8 @@ impl Turn {
         }
         Ok(json!({"enabled":enabled,"executed":executed,"sourceCount":sources}))
     }
-    /// Record why the turn is about to fail. The first cause wins: a failed
-    /// summary request is the reason, not the overflow that asked for it.
+    /// Concurrent tool failures share one terminal reason. A failed overflow
+    /// recovery restores its original provider error in compact_for_request.
     pub(crate) fn blame(&self, failure: Failure) {
         if let Ok(mut blamed) = self.blamed.lock() {
             blamed.get_or_insert(failure);
@@ -550,6 +556,8 @@ async fn serve(args: &[String]) -> Result<()> {
         "protocol": "rpi",
         "profile": "host",
         "version": 1,
+        "contractVersion": RPC_CONTRACT_VERSION,
+        "build": build_identity(),
         "sessionId": shared.target.config.session_id,
         "route":{"access":shared.target.config.access(),"provider":shared.target.config.provider,"plan":shared.target.config.plan,"api":shared.target.config.api,
             "model":shared.target.config.model,"contextWindow":shared.target.config.context_window,"maxTokens":shared.target.config.max_tokens},

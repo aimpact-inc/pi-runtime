@@ -20,6 +20,7 @@ use crate::types::{
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1626,7 +1627,7 @@ async fn run_stream(
                         if let Some(status) = response.get("status").and_then(Value::as_str) {
                             out.raw_stop_reason = Some(status.to_string());
                         }
-                        let msg = response_error_message(&value, response);
+                        let msg = response_error_message(kind, &value);
                         emit_error(p, &mut out, msg, false).await;
                         return;
                     }
@@ -2433,15 +2434,34 @@ fn apply_response_metadata(out: &mut AssistantMessage, resp: &Value) {
     }
 }
 
-fn response_error_message(event: &Value, response: &Value) -> String {
-    let error = response
-        .get("error")
-        .or_else(|| event.get("error"))
-        .or_else(|| {
-            (response.get("code").is_some() || response.get("message").is_some())
-                .then_some(response)
-        });
-    if let Some(error) = error {
+/// Extract the provider's error for both the stream diagnostic and the host.
+/// A flat error event also has an event type and a response status. Neither
+/// identifies the provider error, so only carry its code and message forward.
+pub fn response_error_payload<'a>(kind: &str, event: &'a Value) -> Option<Cow<'a, Value>> {
+    let response = event.get("response").unwrap_or(event);
+    match kind {
+        "response.failed" | "error" => {}
+        "response.completed" | "response.done" | "response.incomplete"
+            if response_terminal_status(kind, response, event) == Some("failed") => {}
+        _ => return None,
+    }
+    let fields = [response, event];
+    if let Some(error) = fields
+        .iter()
+        .find_map(|v| v.get("error").filter(|e| !e.is_null()))
+    {
+        return Some(Cow::Borrowed(error));
+    }
+    let flat = fields
+        .into_iter()
+        .find(|v| v.get("code").is_some_and(|c| !c.is_null()))?;
+    Some(Cow::Owned(
+        json!({"code":flat["code"],"message":flat["message"]}),
+    ))
+}
+
+fn response_error_message(kind: &str, event: &Value) -> String {
+    if let Some(error) = response_error_payload(kind, event) {
         let code = error.get("code").and_then(Value::as_str);
         let message = error.get("message").and_then(Value::as_str);
         return match (code, message) {
@@ -2451,6 +2471,7 @@ fn response_error_message(event: &Value, response: &Value) -> String {
             (None, None) => error.to_string(),
         };
     }
+    let response = event.get("response").unwrap_or(event);
     if let Some(reason) = response
         .get("incomplete_details")
         .and_then(|details| details.get("reason"))
@@ -3649,9 +3670,8 @@ mod tests {
                 "error": {"code": "server_error", "message": "upstream failed"}
             }
         });
-        let response = event.get("response").unwrap();
         assert_eq!(
-            response_error_message(&event, response),
+            response_error_message("response.failed", &event),
             "server_error: upstream failed"
         );
     }
@@ -3664,7 +3684,7 @@ mod tests {
             "message": "try again later"
         });
         assert_eq!(
-            response_error_message(&event, &event),
+            response_error_message("error", &event),
             "rate_limit: try again later"
         );
     }
