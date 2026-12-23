@@ -20,6 +20,19 @@ pub(crate) enum Fault {
     Terminal,
 }
 
+// Z.ai uses HTTP 429 both for rate limits and for exhausted resource packages.
+fn zai_quota_code(v: &Value) -> Option<u64> {
+    let error = v.get("error").unwrap_or(v);
+    ["code", "type"]
+        .into_iter()
+        .filter_map(|field| error.get(field))
+        .find_map(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str()?.parse().ok())
+                .filter(|c| matches!(c, 1113 | 1308 | 1313 | 1316..=1319))
+        })
+}
+
 impl Fault {
     fn classify(status: Option<u16>, v: &Value) -> Self {
         let error = v.get("error").unwrap_or(v);
@@ -144,23 +157,25 @@ impl Exchange {
                 .map_err(|_| "provider observation unavailable")?,
         );
         let mut paused = false;
-        let mut metadata = json!({"attemptId":self.attempt});
+        let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
         if let Some(search) = state.search.as_mut() {
             paused = search.paused;
-            if success && search.searches > 0 && !search.failed {
-                self.turn.searched.store(true, Ordering::Release);
+            let result = search.close(success);
+            if success && result.is_ok() {
+                if search.searches > 0 {
+                    self.turn.searched.store(true, Ordering::Release);
+                }
+                if self
+                    .turn
+                    .search()
+                    .is_some_and(|c| c.provider == Vendor::Openai)
+                {
+                    // Count completed Responses calls only after validating the stream.
+                    state.counts.searches = Some(search.searches);
+                    state.counts.page_reads = Some(search.reads);
+                }
             }
-            if self
-                .turn
-                .search()
-                .is_some_and(|c| c.provider == Vendor::Openai)
-                && success
-            {
-                // Responses returns executed built-in calls, not token counts for web search.
-                state.counts.searches = Some(search.searches);
-                state.counts.page_reads = Some(search.reads);
-            }
-            match search.close(success) {
+            match result {
                 Ok(value) => metadata["search"] = value,
                 Err(err) => state.reason = Some(err.to_string()),
             }
@@ -238,6 +253,15 @@ impl Exchange {
 }
 
 impl ProviderExchange for Exchange {
+    fn permits_anonymous(&self) -> bool {
+        let endpoint = &self.turn.shared.target;
+        endpoint.config.local && endpoint.key.is_none()
+    }
+
+    fn retains_assistant(&self, index: usize) -> bool {
+        self.history.get(index).is_some_and(|data| !data.is_null())
+    }
+
     fn prepare(&self, body: &mut Value) -> std::result::Result<(), String> {
         self.prepare_body(body).inspect_err(|msg| {
             if let Ok(mut s) = self.state.lock() {
@@ -251,6 +275,13 @@ impl ProviderExchange for Exchange {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        if self.turn.shared.target.contains_secret(v) {
+            state.reason = Some("provider echoed private credential material".into());
+            state.fault = Some(Fault::Terminal);
+            self.turn
+                .fail("provider echoed private credential material");
+            return;
+        }
         let api = &self.turn.shared.target.model.api;
         for raw in [
             v.get("usage"),
@@ -283,7 +314,14 @@ impl ProviderExchange for Exchange {
             } => {
                 state.status = Some(*status);
                 let raw = serde_json::from_str::<Value>(message).unwrap_or_default();
-                Fault::classify(Some(*status), &raw)
+                if self.turn.shared.target.config.provider == "zai"
+                    && zai_quota_code(&raw).is_some()
+                {
+                    state.reason = Some(format!("Z.ai quota unavailable (HTTP {status})"));
+                    Fault::Terminal
+                } else {
+                    Fault::classify(Some(*status), &raw)
+                }
             }
             AiError::Http { status: None, .. } => Fault::Retryable,
             AiError::Provider { code, message } => {
@@ -301,6 +339,12 @@ mod tests {
     use super::*;
     #[test]
     fn fault_classification_ignores_provider_prose() {
+        assert_eq!(
+            zai_quota_code(&json!({"error":{"code":"1113"}})),
+            Some(1113)
+        );
+        assert_eq!(zai_quota_code(&json!({"error":{"code":1113}})), Some(1113));
+        assert!(zai_quota_code(&json!({"error":{"message":"1113"}})).is_none());
         assert_eq!(
             Fault::classify(Some(403), &json!({"message":"429 overloaded"})),
             Fault::Terminal

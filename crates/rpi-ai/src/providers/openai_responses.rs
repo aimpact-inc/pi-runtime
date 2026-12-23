@@ -123,9 +123,16 @@ where
     }
     let key = resolve_api_key(provider_key, opts, allow_env_api_key);
     apply_api_key(&mut headers, key);
-    if !headers.keys().any(|name| {
-        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
-    }) {
+    let anonymous = !allow_env_api_key
+        && opts
+            .exchange
+            .as_ref()
+            .is_some_and(|e| e.permits_anonymous());
+    if !anonymous
+        && !headers.keys().any(|name| {
+            name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key")
+        })
+    {
         return Err("No API key".to_string());
     }
 

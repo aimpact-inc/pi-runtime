@@ -119,6 +119,10 @@ impl Collector {
         if !terminal {
             return;
         }
+        if self.vendor == Vendor::Openai && item["status"] != "completed" {
+            self.finish(id, &[], true);
+            return;
+        }
         if let Some(items) = item["sources"]
             .as_array()
             .or_else(|| action["sources"].as_array())
@@ -311,9 +315,17 @@ impl Collector {
     }
 
     pub fn close(&mut self, success: bool) -> Result<Value> {
-        if !success {
+        // A Responses stream can finish the assistant message without finishing
+        // its web_search_call. Only the call's own terminal event is evidence.
+        if !success || self.vendor == Vendor::Openai {
             for id in self.started.difference(&self.closed) {
-                self.event("search_failed", id, json!({"reason":"request_interrupted"}));
+                let reason = if success {
+                    "missing_search_result"
+                } else {
+                    "request_interrupted"
+                };
+                self.event("search_failed", id, json!({"reason":reason}));
+                self.failed |= success;
             }
         }
         if self.failed {

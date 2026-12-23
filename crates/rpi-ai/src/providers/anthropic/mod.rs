@@ -334,6 +334,15 @@ fn prepare_params(
     let api_key_for_header = match (resolved_key, header_owned_auth) {
         (Some(k), _) => Some(k),
         (None, true) => None, // headers carry auth; do not send x-api-key.
+        (None, false)
+            if !allow_env_api_key
+                && opts
+                    .exchange
+                    .as_ref()
+                    .is_some_and(|e| e.permits_anonymous()) =>
+        {
+            None
+        }
         (None, false) => {
             // Mirrors `assertRequestAuth`'s `throw new Error("No API key for…")`.
             return Err(format!("No API key for provider: {}", model.provider));

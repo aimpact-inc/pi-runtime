@@ -148,7 +148,14 @@ impl Config {
     }
 
     pub(crate) fn bind(self, key: Option<String>) -> Result<Target> {
-        if key.is_none() && (!self.local || self.api != Api::OpenaiCompletions) {
+        if key.is_none()
+            && self.search.as_ref().is_some_and(|config| {
+                config.mode != crate::search::Mode::Native && config.max_searches != Some(0)
+            })
+        {
+            return Err("independent search needs an explicitly supplied credential".into());
+        }
+        if key.is_none() && !self.local {
             return Err("use --rpc-startup-credential for this endpoint".into());
         }
         let client = reqwest::Client::builder()
@@ -219,6 +226,37 @@ impl Config {
             config: self,
             client,
             key,
+        })
+    }
+}
+
+impl Target {
+    pub(crate) fn contains_secret(&self, value: &serde_json::Value) -> bool {
+        fn includes(value: &serde_json::Value, secret: &str) -> bool {
+            match value {
+                serde_json::Value::String(s) => s.contains(secret),
+                serde_json::Value::Object(obj) => obj
+                    .iter()
+                    .any(|(k, v)| k.contains(secret) || includes(v, secret)),
+                serde_json::Value::Array(items) => items.iter().any(|v| includes(v, secret)),
+                _ => false,
+            }
+        }
+        self.key
+            .as_deref()
+            .is_some_and(|secret| includes(value, secret))
+    }
+
+    /// Check the assembled stream as well as individual frames: an echoed
+    /// credential may straddle chunks or be escaped in a tool argument.
+    pub(crate) fn reveals_credential(&self, message: &rpi_ai::AssistantMessage) -> bool {
+        self.key.as_ref().is_some_and(|key| {
+            message.content.iter().any(|block| match block {
+                rpi_ai::Content::Text(t) => t.text.contains(key),
+                rpi_ai::Content::Thinking(t) => t.thinking.contains(key),
+                rpi_ai::Content::ToolCall(call) => self.contains_secret(&call.arguments),
+                rpi_ai::Content::Image(_) => false,
+            })
         })
     }
 }

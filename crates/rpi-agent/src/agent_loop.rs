@@ -1551,6 +1551,7 @@ pub fn recorded_tool_result(
         }
         None => return Err(INVALID.into()),
     }
+    let recording_result = recording["result"].get("structuredContent").cloned();
     let recording: Recording =
         serde_json::from_value(recording.clone()).map_err(|_| INVALID.to_string())?;
     let result = recording.result;
@@ -1565,6 +1566,7 @@ pub fn recorded_tool_result(
         .collect::<Result<Vec<_>, _>>()?;
     let result = AgentToolResult {
         content,
+        structured_content: recording_result.map(Arc::new),
         details: result.details,
         usage: None,
         added_tool_names: Vec::new(),
@@ -1763,6 +1765,9 @@ async fn finalize_tool_call(
             context: current_context,
         };
         if let Some(after_result) = after(ctx, config.signal.clone()).await {
+            if after_result.content.is_some() || after_result.structured_content.is_some() {
+                result.structured_content = after_result.structured_content.map(Arc::new);
+            }
             if let Some(c) = after_result.content {
                 result.content = c;
             }

@@ -33,6 +33,16 @@ pub enum CacheRetention {
 /// Per-request host integration at the decoded protocol boundary. It never
 /// receives transport credentials, headers, or a mutable URL.
 pub trait ProviderExchange: Send + Sync {
+    /// A local service may explicitly accept requests without provider auth.
+    fn permits_anonymous(&self) -> bool {
+        false
+    }
+
+    /// A server-tool-only assistant can have no normalized content, yet its
+    /// original wire blocks must remain in position for a later continuation.
+    fn retains_assistant(&self, _ordinal: usize) -> bool {
+        false
+    }
     fn prepare(&self, body: &mut serde_json::Value) -> Result<(), String>;
     fn observe(&self, kind: &str, frame: &serde_json::Value);
     fn failed(&self, error: &crate::AiError);

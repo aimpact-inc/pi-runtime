@@ -91,6 +91,15 @@ impl SearchConfig {
                 }
                 _ => return Err("unsupported native search protocol".into()),
             }
+            if self.provider == Vendor::Zai
+                && self.max_searches != Some(0)
+                && self
+                    .engine
+                    .as_deref()
+                    .is_none_or(|name| name.trim().is_empty())
+            {
+                return Err("explicit Z.ai search engine required".into());
+            }
             if self.provider == Vendor::Zai && self.read_pages {
                 return Err("native page reading unavailable on this endpoint".into());
             }
@@ -98,6 +107,11 @@ impl SearchConfig {
                 return Err("forced search is not supported for this model endpoint".into());
             }
         } else {
+            if config.api != Api::OpenaiCompletions {
+                return Err(
+                    "independent search requires the Chat Completions tool protocol".into(),
+                );
+            }
             if self.independent_reason.is_none() || !self.share_credential {
                 return Err(
                     "independent search needs an explicit reason and credential grant".into(),

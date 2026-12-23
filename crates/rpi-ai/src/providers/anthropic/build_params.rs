@@ -1,3 +1,4 @@
+// Modified by pi-runtime contributors. See LICENSE and LICENSES/MIT.txt.
 //! Mirrors `packages/ai/src/api/anthropic-messages.ts::buildParams` +
 //! `convertMessages` + `convertTools` + `normalizeToolCallId`, plus
 //! `packages/ai/src/utils/deferred-tools.ts::splitDeferredTools` and
@@ -1190,6 +1191,7 @@ pub fn convert_messages(
         deferred_tool_names,
         normalize_name,
         None,
+        None,
     )
 }
 
@@ -1211,6 +1213,7 @@ fn convert_messages_checked(
         &BTreeSet::new(),
         normalize_name,
         Some(&mut history),
+        None,
     );
     (wire, history.is_canonical())
 }
@@ -1222,7 +1225,9 @@ fn convert_messages_impl<'message>(
     deferred_tool_names: &BTreeSet<String>,
     normalize_name: &dyn Fn(&str) -> String,
     mut canonical: Option<&mut CanonicalHistory<'_, 'message>>,
+    exchange: Option<&dyn crate::provider::ProviderExchange>,
 ) -> Vec<AnthropicMessage> {
+    let mut assistant_ordinal = 0;
     let mut params: Vec<AnthropicMessage> = Vec::with_capacity(messages.len());
     let mut loaded_tool_names: BTreeSet<String> = BTreeSet::new();
     let n = messages.len();
@@ -1339,7 +1344,9 @@ fn convert_messages_impl<'message>(
                         }
                     }
                 }
-                if !wire_blocks.is_empty() {
+                let retained = exchange.is_some_and(|e| e.retains_assistant(assistant_ordinal));
+                assistant_ordinal += 1;
+                if retained || !wire_blocks.is_empty() {
                     params.push(AnthropicMessage {
                         role: "assistant".into(),
                         content: AnthropicMessageContent::Blocks(wire_blocks),
@@ -1846,7 +1853,7 @@ fn build_params_internal(
     let cache_ref = cache_control_opt.cache_control.as_ref();
 
     let phase_started = diagnostics_enabled.then(Instant::now);
-    let transformed = if compat.tool_references() {
+    let transformed = if compat.tool_references() || opts.exchange.is_some() {
         request_messages(&ctx.messages, model)
     } else {
         std::borrow::Cow::Borrowed(ctx.messages.as_slice())
@@ -1881,13 +1888,15 @@ fn build_params_internal(
     let direct_text = direct_text_message_count.is_some();
     let messages = if direct_text {
         Vec::new()
-    } else if compat.tool_references() {
-        convert_messages(
+    } else if compat.tool_references() || opts.exchange.is_some() {
+        convert_messages_impl(
             &transformed,
             cache_ref,
             compat.empty_signature(),
             &deferred_names,
             &|name: &str| name.to_string(),
+            None,
+            opts.exchange.as_deref(),
         )
     } else {
         let (wire, canonical) = convert_messages_checked(

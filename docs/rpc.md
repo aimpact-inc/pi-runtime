@@ -6,7 +6,7 @@ The host launches `pi-runtime --mode rpc --host-config /absolute/path/to/config.
 
 For authenticated requests, append `--rpc-startup-credential`. The first line on stdout is `{"type":"startup_credential_request","protocol":"rpi","version":1}`. Write the length of the UTF-8 API key as an unsigned four-byte big-endian integer, then the key bytes, with no newline. The accepted length is 1 through 65,536 bytes. The key stays in process memory and is not an RPC command, CLI argument or configuration field. Do not log the stdin stream.
 
-The next line is `ready`. A local anonymous Chat Completions endpoint skips the credential handshake. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
+The next line is `ready`. An explicitly anonymous local endpoint skips the credential handshake on all three protocols. Each remaining frame is a single UTF-8 JSON object, at most 4 MiB on input including the newline. A response echoes the request `id` and reports `success` with `data` or a diagnostic `error`. A successful prompt response acknowledges admission. Wait for `agent_settled` for the result.
 
 ### Configuration
 
@@ -15,7 +15,7 @@ The next line is `ready`. A local anonymous Chat Completions endpoint skips the 
 | `api` | `openai-completions`, `openai-responses` or `anthropic-messages` |
 | `provider`, `model` | Explicit stable provider ID and endpoint model ID |
 | `baseUrl` | Base before `/chat/completions`, `/responses` or `/v1/messages`. Use HTTPS for remote APIs. No credentials, query, fragment or redirects |
-| `local` | Explicitly permits local HTTP. Anonymous access is available for local Chat Completions |
+| `local` | Explicitly permits local HTTP. Allows a local model server or gateway to supply its own authentication |
 | `contextWindow`, `maxTokens` | Positive model context and output limits. Reserve the output space before sending |
 | `compactAt` | Optional estimated input threshold, capped at the available input window |
 | `sessionDir`, `sessionId` | Absolute host state directory and identifier using 1–128 ASCII letters, digits, underscores or hyphens |
@@ -47,7 +47,9 @@ Use a fresh session for a different model or endpoint. A host should keep the st
 {"id":4,"type":"external_tool_response","requestId":"<requestId>","result":{"content":[{"type":"text","text":"committed"}]}}
 ```
 
-Use exactly one outcome per reply, either `result`, `error`, or `cancelled: true`. A valid response is accepted once. Late or duplicate replies return `accepted: false`. The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1 through 86,400,000. Treat writes with an unknown outcome as unresolved even after a timeout.
+Use exactly one outcome per reply, either `result`, `error`, or `cancelled: true`. A valid response is accepted once. Late or duplicate replies return `accepted: false`. A successful `result` must include a `content` array. An optional `structuredContent` object is kept for the host and projected to the model as JSON text unless that value is already present in `content`. Keep host-private metadata outside these fields.
+
+The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1 through 86,400,000. Treat writes with an unknown outcome as unresolved even after a timeout.
 
 ## Restart and write reconciliation
 
@@ -66,6 +68,16 @@ Reopen the same session and register the current authorized tools. Check `ready.
 | `replaySafe` | Permitted only for tools declared `replaySafe: true` before the original call and again at recovery |
 
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
+
+## Search outcome
+
+Every `agent_settled` frame includes a `search` object. Read it together with the turn outcome and [search events](search.md#evidence).
+
+```json
+{"enabled":true,"executed":true,"sourceCount":0}
+```
+
+This example describes a completed search that returned no sources. `enabled` records the session setting after applying a zero cap. `executed` reflects recorded searches for the turn. `sourceCount` counts source records, including repeats and entries with missing URLs. Verify each displayed link against its source record. A failed or interrupted call cannot substantiate an answer.
 
 ## Usage
 

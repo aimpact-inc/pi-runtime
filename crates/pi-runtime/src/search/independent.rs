@@ -122,6 +122,9 @@ impl Independent {
             .finish_request(&turn.id, &request, name, &usage)?;
         write_line(&shared.writer, &event).await;
         let result = response?;
+        if target.contains_secret(&result) {
+            return Err("search service echoed private credential material".into());
+        }
         let values = if read {
             if !result["content"].is_string() {
                 return Err("missing page content".into());
@@ -152,8 +155,7 @@ impl Independent {
                 src
             })
             .collect::<Vec<_>>();
-        let details =
-            json!({"provider":cfg.provider,"sources":sources,"attemptId":request,"callId":call_id});
+        let details = json!({"provider":cfg.provider,"sources":sources,"attemptId":request,"callId":call_id,"searches":u64::from(!read),"pageReads":u64::from(read)});
         write_line(
             &shared.writer,
             &json!({"type":"search_sources","turnId":turn.id,"data":details,"callId":call_id}),
