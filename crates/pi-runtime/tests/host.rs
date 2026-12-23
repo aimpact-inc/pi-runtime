@@ -3476,7 +3476,12 @@ async fn unconfirmed_writes_among_parallel_calls_give_one_failure() {
     let end = p.wait("agent_settled").await;
     assert_eq!(end["outcome"], "failed", "{end}");
     assert_eq!(end["failure"], json!({"kind":"other","retryable":false}));
-    assert_eq!(end["pendingOperations"].as_array().unwrap().len(), 2);
+    let pending = end["pendingOperations"].as_array().unwrap();
+    for write in [&asked[0], &asked[2]] {
+        assert!(pending
+            .iter()
+            .any(|op| op["operationId"] == write["operationId"]));
+    }
     p.ok(json!({"type":"ping"})).await;
     let settled = |e: &&Value| e["type"] == "agent_settled";
     assert_eq!(p.seen.iter().filter(settled).count(), 1);
