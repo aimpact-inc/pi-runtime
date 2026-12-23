@@ -1636,13 +1636,13 @@ async fn run_stream(
             }
             Ok(None) => {
                 if !state.terminal {
-                    emit_error(
-                        p,
-                        &mut out,
-                        "OpenAI Responses stream ended before a terminal response event",
-                        false,
-                    )
-                    .await;
+                    let message = "OpenAI Responses stream ended before a terminal response event";
+                    if let Some(exchange) = &opts.exchange {
+                        exchange.failed(&crate::AiError::Interrupted {
+                            message: message.into(),
+                        });
+                    }
+                    emit_error(p, &mut out, message, false).await;
                 } else {
                     state.finish_response(p, out, model, None, None).await;
                 }

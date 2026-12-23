@@ -146,7 +146,7 @@ impl Turn {
     }
     /// Record why the turn is about to fail. The first cause wins: a failed
     /// summary request is the reason, not the overflow that asked for it.
-    fn blame(&self, failure: Failure) {
+    pub(crate) fn blame(&self, failure: Failure) {
         if let Ok(mut blamed) = self.blamed.lock() {
             blamed.get_or_insert(failure);
         }

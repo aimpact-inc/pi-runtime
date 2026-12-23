@@ -279,6 +279,16 @@ async fn run_stream(
                 }
             },
             Ok(None) => {
+                if state.finish_reason.is_none()
+                    && state.finish_error.is_none()
+                    && supports_finish_reason(model)
+                {
+                    if let Some(exchange) = &opts.exchange {
+                        exchange.failed(&crate::AiError::Interrupted {
+                            message: "Stream ended without finish_reason".into(),
+                        });
+                    }
+                }
                 state.finish(producer, model).await;
                 return;
             }

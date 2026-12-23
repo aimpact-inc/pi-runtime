@@ -25,7 +25,7 @@ For model selection before opening a session, use [discovery](providers.md#选�
 | `sessionDir`, `sessionId` | Absolute host state directory and identifier using 1–128 ASCII letters, digits, underscores or hyphens |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
-| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two |
+| `maxRetries`, `timeoutMs` | Transport retry budget and request timeout. The default retry budget is two. A request that timed out is repeated at most once, because the provider may bill every attempt |
 | `tokenLimit` | Per-turn stop threshold for subsequent model and compaction requests. If a prior total is unreported, stop before another request. A single request can exceed its remaining allowance |
 | `search` | Optional [provider search contract](search.md) |
 
@@ -104,8 +104,8 @@ The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1
 | --- | --- |
 | `kind` | One of the values below. Treat an unknown value as `other` |
 | `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
-| `providerCode` | The provider's own machine-readable code, unchanged. Absent if there was none, or if it contained the credential |
-| `retryable` | The decision behind the runtime's own retry. True means that `maxRetries` was used up, or that part of the answer had already been streamed |
+| `providerCode` | The provider's own machine-readable code, unchanged. Absent if there was none, or if it contained the credential or a part of it |
+| `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up or a second timeout. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
 
 | `kind` | Cause |
 | --- | --- |
@@ -118,7 +118,15 @@ The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1
 | `timeout` | No complete response in time |
 | `other` | Everything else, including a failed TLS verification and failures that no model request caused |
 
-The kind comes from error codes and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`. If a summary request fails, `failure` gives the reason of that request.
+The kind comes from error codes, finish reasons and HTTP status, never from the wording of a message. A cause that the provider only describes in prose stays `other`. For example, Anthropic reports an input that is too long as a plain `invalid_request_error`.
+
+Some providers use one code for several causes:
+
+- Gemini reports a used-up daily quota as `RESOURCE_EXHAUSTED`, like any other limit, so it appears as `rate_limit`.
+- Anthropic answers `not_found_error` for an unknown path too. A wrong `baseUrl` can therefore appear as `model_not_found`.
+- Z.ai code 1313 restricts the account under its fair-use policy. It appears as `quota`.
+
+If a summary request fails, `failure` gives the reason of that request.
 
 ## Restart and write reconciliation
 
