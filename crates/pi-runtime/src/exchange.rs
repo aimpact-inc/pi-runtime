@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::time::Duration;
 
 /// What a failed request means. This one value decides the retry and the
 /// compaction, and names the `kind` that the host sees.
@@ -157,6 +158,7 @@ struct Observed {
     search: Option<Collector>,
     fault: Option<Fault>,
     status: Option<u16>,
+    retry_after: Option<Duration>,
     code: Option<String>,
     reason: Option<String>,
     content: bool,
@@ -175,6 +177,7 @@ pub(crate) struct Exchange {
 pub(crate) struct Observation {
     pub metadata: Value,
     pub failure: Failure,
+    pub retry_after: Option<Duration>,
     pub error: Option<String>,
     pub paused: bool,
     /// The provider reported usage or content, so it can bill this request.
@@ -394,6 +397,7 @@ impl Exchange {
                 provider_code: state.code,
                 ..state.fault.unwrap_or(Fault::Terminal).into()
             },
+            retry_after: state.retry_after,
             error,
             paused,
             worked,
@@ -648,8 +652,12 @@ impl ProviderExchange for Exchange {
             AiError::Http {
                 status: Some(status),
                 message,
+            }
+            | AiError::HttpRetryAfter {
+                status, message, ..
             } => {
                 state.status = Some(*status);
+                state.retry_after = error.retry_after();
                 let raw = serde_json::from_str::<Value>(message).unwrap_or_default();
                 state.code = self.public_code(&raw);
                 let fault = self.classify(Some(*status), &raw);

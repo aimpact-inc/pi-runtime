@@ -7,7 +7,7 @@ use crate::{
     client_requests::MAX_PENDING,
     config::{Config, Target},
     exchange::{Failure, Fault},
-    external_tools::ExternalTools,
+    external_tools::{ExternalTools, ImagePolicy},
     framing::read_frame,
     journal::{id, Journal},
     protocol::{
@@ -202,13 +202,26 @@ fn text_field<'a>(msg: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("invalid {key}").into())
 }
 
+pub(super) fn tool_image_policy(model: &rpi_ai::Model) -> ImagePolicy {
+    if !model.input.contains(&rpi_ai::InputModality::Image) {
+        ImagePolicy::RejectModality
+    } else if model.api == rpi_ai::Api::GoogleGenerativeAi {
+        ImagePolicy::RejectProtocolToolImages
+    } else {
+        ImagePolicy::Allow
+    }
+}
+
 fn parse_user_content(msg: &Value, allow_images: bool) -> Result<rpi_ai::UserContent> {
     if msg.get("content").is_some() {
         if msg.get("message").is_some() {
             return Err("specify either message or content, not both".into());
         }
-        let decoded = crate::external_tools::decode_content_with_policy(msg, allow_images)
-            .map_err(|e| e.to_string())?;
+        let decoded = crate::external_tools::decode_content_with_policy(
+            msg,
+            ImagePolicy::from_allow_images(allow_images),
+        )
+        .map_err(|e| e.to_string())?;
         if decoded.is_empty() {
             return Err("content must not be empty".into());
         }
@@ -341,6 +354,7 @@ impl Host {
             }
             "get_pending_operations" => Ok(json!({"operations":db.pending()?})),
             "resolve_external_tool" if idle => recovery::resolve(&self.shared, &self.registry, msg),
+            "discard_turn" if idle => recovery::discard_turn(&self.shared, msg).await,
             "configure_external_tools" if idle => {
                 let registry = Registry::configure(msg)?;
                 self.registry = registry;
@@ -403,7 +417,7 @@ impl Host {
             "cancel_queued" => {
                 Ok(json!({"cancelled":db.cancel_queued(text_field(msg,"entryId")?)?}))
             }
-            "configure_external_tools" | "resolve_external_tool" => {
+            "configure_external_tools" | "resolve_external_tool" | "discard_turn" => {
                 Err("not permitted during a run".into())
             }
             _ => Err("unsupported host command".into()),
@@ -552,8 +566,8 @@ async fn serve(args: &[String]) -> Result<()> {
         RpcMessageUpdates::CompactDeltas,
         target.key.clone(),
     );
-    let allow_images = target.model.input.contains(&rpi_ai::InputModality::Image);
-    let external = ExternalTools::new_with_image_support(writer.clone(), allow_images);
+    let external =
+        ExternalTools::new_with_image_policy(writer.clone(), tool_image_policy(&target.model));
     let shared = Arc::new(Shared {
         target,
         journal,
@@ -583,10 +597,11 @@ async fn serve(args: &[String]) -> Result<()> {
         },
         "limits": {"frameBytes": MAX_FRAME_BYTES, "maxConcurrentPrompts": 1},
         "supportedCommands": [
-            "ping", "get_state", "get_messages", "prompt", "resume_pending", "compact",
-            "queue_message", "resume_queue", "cancel_queued", "configure_external_tools",
-            "external_tool_response", "external_tool_progress", "get_pending_operations",
-            "resolve_external_tool", "get_usage", "abort", "stop_run", "stop"
+            "ping", "get_state", "get_messages", "prompt", "resume_pending", "discard_turn",
+            "compact", "queue_message", "resume_queue", "cancel_queued",
+            "configure_external_tools", "external_tool_response", "external_tool_progress",
+            "get_pending_operations", "resolve_external_tool", "get_usage", "abort", "stop_run",
+            "stop"
         ]
     });
     write_line(&writer, &ready).await;

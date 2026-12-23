@@ -7,6 +7,7 @@
 //! provider call directly (e.g. compaction's standalone stream).
 
 use std::fmt;
+use std::time::Duration;
 
 const HTTP_STATUS_ERROR_PREFIX: &str = "http error ";
 const SSE_ERROR_PREFIX: &str = "sse error: ";
@@ -20,6 +21,12 @@ pub enum AiError {
     Http {
         status: Option<u16>,
         message: String,
+    },
+    /// HTTP status failure accompanied by a parsed `Retry-After` / `retry-after-ms` delay.
+    HttpRetryAfter {
+        status: u16,
+        message: String,
+        retry_after: Duration,
     },
     /// The client gave up waiting. `message` is the complete display text.
     Timeout { message: String },
@@ -47,6 +54,11 @@ impl fmt::Display for AiError {
                 message,
             } => {
                 write!(f, "{HTTP_STATUS_ERROR_PREFIX}{s}: {message}")
+            }
+            AiError::HttpRetryAfter {
+                status, message, ..
+            } => {
+                write!(f, "{HTTP_STATUS_ERROR_PREFIX}{status}: {message}")
             }
             AiError::Http {
                 status: None,
@@ -112,6 +124,14 @@ impl AiError {
         matches!(self, AiError::Abort { .. })
     }
 
+    /// Server-requested retry delay parsed from `retry-after-ms` or `Retry-After`, when present.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            AiError::HttpRetryAfter { retry_after, .. } => Some(*retry_after),
+            _ => None,
+        }
+    }
+
     /// True if retryable under `retry_provider_request` — matches the TS retry
     /// predicate (408/409/429/>=500 plus transport-level Http with no status).
     pub fn is_retryable(&self) -> bool {
@@ -119,6 +139,7 @@ impl AiError {
             AiError::Http {
                 status: Some(s), ..
             } => Self::is_retryable_http_status(*s),
+            AiError::HttpRetryAfter { status, .. } => Self::is_retryable_http_status(*status),
             AiError::Http { status: None, .. } | AiError::Timeout { .. } => true,
             _ => false,
         }

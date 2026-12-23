@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! RPC usage counts preserve absence, including failed requests. Totals are
-//! vendor totals. Cached and reasoning tokens may already be included in them.
+//! RPC usage counts preserve absence, including failed requests. Totals use
+//! vendor-reported totals when present and derive protocol-defined totals when
+//! input and output are known. Cached and reasoning tokens preserve vendor
+//! inclusion rules.
 use crate::{
     journal::{id, Journal, Operation},
     search::{Activity, Route, SearchConfig, Vendor},
@@ -11,7 +13,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Counts {
     pub input: Option<u64>,
@@ -26,6 +28,25 @@ pub(crate) struct Counts {
     pub page_reads: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<Activity>,
+    #[serde(skip)]
+    pub(crate) explicit_total: bool,
+    #[serde(skip)]
+    pub(crate) google_tool_use_prompt: Option<u64>,
+}
+
+impl PartialEq for Counts {
+    fn eq(&self, other: &Self) -> bool {
+        self.input == other.input
+            && self.output == other.output
+            && self.cache_read == other.cache_read
+            && self.cache_write == other.cache_write
+            && self.reasoning == other.reasoning
+            && self.total_tokens == other.total_tokens
+            && self.searches == other.searches
+            && self.search_attempts == other.search_attempts
+            && self.page_reads == other.page_reads
+            && self.search == other.search
+    }
 }
 
 impl Counts {
@@ -37,7 +58,21 @@ impl Counts {
             self.output = count("/candidatesTokenCount").or(self.output);
             self.cache_read = count("/cachedContentTokenCount").or(self.cache_read);
             self.reasoning = count("/thoughtsTokenCount").or(self.reasoning);
-            self.total_tokens = count("/totalTokenCount").or(self.total_tokens);
+            self.google_tool_use_prompt =
+                count("/toolUsePromptTokenCount").or(self.google_tool_use_prompt);
+            if let Some(total) = count("/totalTokenCount") {
+                self.total_tokens = Some(total);
+                self.explicit_total = true;
+            } else if !self.explicit_total {
+                // Gemini promptTokenCount already includes cachedContentTokenCount;
+                // thoughtsTokenCount and toolUsePromptTokenCount are disjoint.
+                self.total_tokens = self.input.zip(self.output).map(|(input, output)| {
+                    input
+                        .saturating_add(output)
+                        .saturating_add(self.reasoning.unwrap_or(0))
+                        .saturating_add(self.google_tool_use_prompt.unwrap_or(0))
+                });
+            }
             return;
         }
         let chat = *api == Api::OpenaiCompletions;
@@ -53,7 +88,10 @@ impl Counts {
             "/output_tokens"
         })
         .or(self.output);
-        self.total_tokens = count("/total_tokens").or(self.total_tokens);
+        if let Some(total) = count("/total_tokens") {
+            self.total_tokens = Some(total);
+            self.explicit_total = true;
+        }
         self.cache_read = match api {
             Api::OpenaiCompletions => count("/prompt_tokens_details/cached_tokens")
                 .or_else(|| count("/prompt_cache_hit_tokens"))
@@ -75,6 +113,24 @@ impl Counts {
             "/output_tokens_details/reasoning_tokens"
         })
         .or(self.reasoning);
+        if !self.explicit_total {
+            self.total_tokens = match api {
+                // Anthropic input_tokens excludes cache_read and cache_creation tokens.
+                Api::AnthropicMessages => self.input.zip(self.output).map(|(input, output)| {
+                    input
+                        .saturating_add(output)
+                        .saturating_add(self.cache_read.unwrap_or(0))
+                        .saturating_add(self.cache_write.unwrap_or(0))
+                }),
+                // OpenAI prompt/input and completion/output totals already include
+                // cached and reasoning token subsets.
+                Api::OpenaiCompletions | Api::OpenaiResponses => self
+                    .input
+                    .zip(self.output)
+                    .map(|(input, output)| input.saturating_add(output)),
+                _ => self.total_tokens,
+            };
+        }
         // DeepSeek Messages includes rejected and empty attempts in
         // web_search_requests. Only tool_search reports non-empty successes.
         if vendor == Some(Vendor::Deepseek) && *api == Api::AnthropicMessages {
@@ -342,5 +398,81 @@ mod tests {
         assert_eq!(sum.total_tokens.known, 17);
         assert_eq!(sum.total_tokens.unknown_requests, 1);
         assert_eq!(sum.cache_write.unknown_requests, 2);
+    }
+
+    #[test]
+    fn derives_protocol_totals_when_raw_total_omitted_and_fails_closed_when_incomplete() {
+        // Anthropic Messages: total = input + output + cache_read + cache_write, updated across chunks.
+        let mut anthropic = Counts::default();
+        anthropic.observe(
+            &Api::AnthropicMessages,
+            &json!({
+                "input_tokens": 10,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 5
+            }),
+            None,
+        );
+        assert_eq!(anthropic.total_tokens, Some(55));
+        anthropic.observe(&Api::AnthropicMessages, &json!({"output_tokens": 20}), None);
+        assert_eq!(anthropic.total_tokens, Some(75));
+
+        // Partial Anthropic usage without output_tokens fails closed.
+        let mut partial = Counts::default();
+        partial.observe(
+            &Api::AnthropicMessages,
+            &json!({"input_tokens": 10, "cache_read_input_tokens": 40}),
+            None,
+        );
+        assert_eq!(partial.total_tokens, None);
+
+        // OpenAI Completions / Responses: subsets already included in prompt/input and completion/output.
+        let mut openai = Counts::default();
+        openai.observe(
+            &Api::OpenaiCompletions,
+            &json!({
+                "prompt_tokens": 50,
+                "completion_tokens": 30,
+                "prompt_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 5},
+                "completion_tokens_details": {"reasoning_tokens": 12}
+            }),
+            None,
+        );
+        assert_eq!(openai.total_tokens, Some(80));
+        // Explicit vendor total_tokens takes precedence over derived values.
+        openai.observe(&Api::OpenaiCompletions, &json!({"total_tokens": 82}), None);
+        openai.observe(
+            &Api::OpenaiCompletions,
+            &json!({"completion_tokens": 31}),
+            None,
+        );
+        assert_eq!(openai.total_tokens, Some(82));
+
+        // Google Gemini: promptTokenCount includes cachedContentTokenCount; thoughtsTokenCount is separate.
+        let mut gemini = Counts::default();
+        gemini.observe(
+            &Api::GoogleGenerativeAi,
+            &json!({
+                "promptTokenCount": 16,
+                "cachedContentTokenCount": 4,
+                "candidatesTokenCount": 9,
+                "thoughtsTokenCount": 3
+            }),
+            None,
+        );
+        assert_eq!(gemini.total_tokens, Some(28));
+        // Explicit totalTokenCount is preserved verbatim.
+        let mut gemini_explicit = Counts::default();
+        gemini_explicit.observe(
+            &Api::GoogleGenerativeAi,
+            &json!({
+                "promptTokenCount": 16,
+                "candidatesTokenCount": 9,
+                "totalTokenCount": 30
+            }),
+            None,
+        );
+        assert_eq!(gemini_explicit.total_tokens, Some(30));
     }
 }

@@ -13,24 +13,30 @@ pub(super) fn visible(shared: &Shared, mut records: Vec<Record>) -> Result<Vec<R
     let through = shared.journal.carried_through;
     let model = &shared.target.model;
     let images = model.input.contains(&InputModality::Image);
-    // A follow-up can be queued before the first message. Enforce the current
-    // model's modalities even when the carry boundary is zero.
-    if !images {
-        for record in &mut records {
-            if let AgentMessage::User(user) = &mut record.message {
+    let tool_images = images && model.api != Api::GoogleGenerativeAi;
+    // A follow-up can be queued before the first message, or the same model can
+    // be reopened with downgraded modalities. Enforce active image support across
+    // all records even when the carry boundary is zero.
+    for record in &mut records {
+        match &mut record.message {
+            AgentMessage::User(user) if !images => {
                 if let UserContent::Blocks(blocks) = &mut user.content {
                     omit_images(blocks);
                 }
             }
+            AgentMessage::ToolResult(result) if !tool_images => {
+                omit_images(&mut result.content);
+            }
+            _ => {}
         }
     }
     if through == 0 {
         return Ok(records);
     }
-    project(records, through, &model.api, images)
+    project(records, through, &model.api)
 }
 
-fn project(mut records: Vec<Record>, through: i64, api: &Api, images: bool) -> Result<Vec<Record>> {
+fn project(mut records: Vec<Record>, through: i64, api: &Api) -> Result<Vec<Record>> {
     // The target may itself issue a numeric ID matching a carried result's
     // ordinal. Keep target IDs and allocate replacements outside that range.
     let boundary = records.partition_point(|r| r.seq <= through);
@@ -73,10 +79,6 @@ fn project(mut records: Vec<Record>, through: i64, api: &Api, images: bool) -> R
                 }
             }
             AgentMessage::ToolResult(result) => {
-                // Gemini takes only text in a function result.
-                if !images || *api == Api::GoogleGenerativeAi {
-                    omit_images(&mut result.content);
-                }
                 let mut id = format!("{:09}", record.seq);
                 if current.contains(id.as_str()) {
                     id = fresh_id();

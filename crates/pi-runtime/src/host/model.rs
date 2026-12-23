@@ -20,6 +20,11 @@ use std::{
     time::Duration,
 };
 
+/// Bounded token estimate per image block, matching `anthropic/build_params.rs`
+/// (4800 chars / 4 = 1200 tokens) so base64 payloads do not blow up estimates.
+const IMAGE_TOKENS: u64 = 1200;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 pub(super) fn estimate_tokens(text: &str) -> u64 {
     let mut ascii = 0usize;
     let mut non_ascii = 0usize;
@@ -31,6 +36,83 @@ pub(super) fn estimate_tokens(text: &str) -> u64 {
         }
     }
     (ascii.div_ceil(4) + non_ascii.div_ceil(2)) as u64
+}
+
+fn clone_without_images(blocks: &[rpi_ai::Content]) -> (Vec<rpi_ai::Content>, u64) {
+    let mut images = 0u64;
+    let stripped = blocks
+        .iter()
+        .map(|block| {
+            if matches!(block, rpi_ai::Content::Image(_)) {
+                images += 1;
+                rpi_ai::Content::text("")
+            } else {
+                block.clone()
+            }
+        })
+        .collect();
+    (stripped, images)
+}
+
+fn estimate_message_tokens(message: &AgentMessage) -> u64 {
+    let mut image_count = 0u64;
+    let text = match message {
+        AgentMessage::User(user) => match &user.content {
+            rpi_ai::UserContent::Blocks(blocks)
+                if blocks
+                    .iter()
+                    .any(|b| matches!(b, rpi_ai::Content::Image(_))) =>
+            {
+                let (stripped, count) = clone_without_images(blocks);
+                image_count = count;
+                let scrubbed = UserMessage {
+                    role: user.role,
+                    content: rpi_ai::UserContent::Blocks(stripped),
+                    timestamp: user.timestamp,
+                };
+                serde_json::to_string(&scrubbed).unwrap_or_default()
+            }
+            _ => serde_json::to_string(message).unwrap_or_default(),
+        },
+        AgentMessage::Assistant(assistant)
+            if assistant
+                .content
+                .iter()
+                .any(|b| matches!(b, rpi_ai::Content::Image(_))) =>
+        {
+            let (stripped, count) = clone_without_images(&assistant.content);
+            image_count = count;
+            let mut scrubbed = assistant.as_ref().clone();
+            scrubbed.content = stripped;
+            serde_json::to_string(&scrubbed).unwrap_or_default()
+        }
+        // ToolResult `details` holds host-private metadata (including a duplicate
+        // raw copy of any base64 image payload) that is never sent to providers.
+        AgentMessage::ToolResult(result)
+            if result.details.is_some()
+                || result
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, rpi_ai::Content::Image(_))) =>
+        {
+            let (stripped, count) = clone_without_images(&result.content);
+            image_count = count;
+            let scrubbed = rpi_ai::types::ToolResultMessage {
+                role: result.role,
+                tool_call_id: result.tool_call_id.clone(),
+                tool_name: result.tool_name.clone(),
+                content: stripped,
+                details: None,
+                usage: result.usage.clone(),
+                added_tool_names: result.added_tool_names.clone(),
+                is_error: result.is_error,
+                timestamp: result.timestamp,
+            };
+            serde_json::to_string(&scrubbed).unwrap_or_default()
+        }
+        _ => serde_json::to_string(message).unwrap_or_default(),
+    };
+    estimate_tokens(&text).saturating_add(image_count.saturating_mul(IMAGE_TOKENS))
 }
 
 fn size(records: &[Record]) -> u64 {
@@ -60,8 +142,7 @@ fn size(records: &[Record]) -> u64 {
             let text_tokens = if replaces_message {
                 0
             } else {
-                let text = serde_json::to_string(&r.message).unwrap_or_default();
-                estimate_tokens(&text)
+                estimate_message_tokens(&r.message)
             };
             text_tokens + wire_tokens
         })
@@ -161,6 +242,20 @@ fn summary_record(record: &Record, carried_through: i64) -> Result<Value> {
             "timestamp",
         ] {
             obj.remove(field);
+        }
+        if let Some(blocks) = obj.get_mut("content").and_then(Value::as_array_mut) {
+            for block in blocks.iter_mut() {
+                if block.get("type").and_then(Value::as_str) == Some("image") {
+                    let mime = block
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    *block = json!({
+                        "type": "text",
+                        "text": format!("[image ({mime}) omitted from compaction summary]")
+                    });
+                }
+            }
         }
     }
     Ok(data)
@@ -395,7 +490,7 @@ impl Turn {
         let mut text = format!("[Earlier conversation summary]\n{summary}");
         text.push_str(&outcomes(&receipts));
         let message = AgentMessage::User(UserMessage::new(text, now_ms()));
-        if estimate_tokens(&serde_json::to_string(&message)?) >= size(&records[begin..end]) {
+        if estimate_message_tokens(&message) >= size(&records[begin..end]) {
             return Err("compaction did not reduce the context; previous history retained".into());
         }
         let mut summary_meta = json!({"summary":true,"receipts":receipts});
@@ -569,11 +664,39 @@ impl Turn {
                     && retry < maximum
                     && !(work && repeated_work)
                 {
+                    let delay = match obs.retry_after {
+                        Some(server_delay) if server_delay > MAX_RETRY_DELAY => {
+                            self.blame(obs.failure);
+                            return Err(format!(
+                                "{msg} (server requested {}s retry delay, max {}s)",
+                                server_delay.as_millis().div_ceil(1000),
+                                MAX_RETRY_DELAY.as_secs()
+                            )
+                            .into());
+                        }
+                        Some(server_delay) => server_delay,
+                        None => Duration::from_millis(500u64.saturating_mul(1u64 << retry.min(4))),
+                    };
+                    let retry_error = if shared.target.quotes_credential(&msg) {
+                        "provider request failed".to_owned()
+                    } else {
+                        msg.clone()
+                    };
                     repeated_work |= work;
                     retried = Some((obs.failure, msg));
-                    let delay = Duration::from_millis(500 * (1u64 << retry));
                     retry += 1;
-                    write_line(&shared.writer,&json!({"type":"retry_scheduled","turnId":self.id,"attempt":retry,"delayMs":delay.as_millis()})).await;
+                    write_line(
+                        &shared.writer,
+                        &json!({
+                            "type": "retry_scheduled",
+                            "turnId": self.id,
+                            "attempt": retry,
+                            "maxRetries": maximum,
+                            "delayMs": u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            "error": retry_error,
+                        }),
+                    )
+                    .await;
                     tokio::select! {
                         _=opts.signal.cancelled()=>return Err("cancelled during retry".into()),
                         _=tokio::time::sleep(delay)=>{}
@@ -692,5 +815,62 @@ mod tests {
             },
         ];
         assert!(segment(&paused).is_err());
+    }
+
+    #[test]
+    fn image_token_estimation_is_bounded_and_summary_record_strips_base64() {
+        let huge_base64 = "A".repeat(1_400_000);
+        let img = rpi_ai::Content::Image(rpi_ai::types::ImageContent {
+            kind: rpi_ai::types::ImageContentType,
+            data: huge_base64.clone().into(),
+            mime_type: "image/png".into(),
+        });
+        let user_record = Record {
+            seq: 1,
+            message: AgentMessage::User(UserMessage::new(
+                rpi_ai::UserContent::Blocks(vec![rpi_ai::Content::text("inspect"), img.clone()]),
+                0,
+            )),
+            metadata: json!({"turnId": "t1"}),
+        };
+        let tool_record = Record {
+            seq: 2,
+            message: AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+                role: rpi_ai::types::ToolResultRole,
+                tool_call_id: "call_1".into(),
+                tool_name: "read".into(),
+                content: vec![img],
+                details: Some(json!({
+                    "externalToolResult": {
+                        "content": [{"type": "image", "data": huge_base64, "mimeType": "image/png"}]
+                    }
+                })),
+                usage: None,
+                added_tool_names: vec![],
+                is_error: false,
+                timestamp: 0,
+            })),
+            metadata: json!({"turnId": "t1"}),
+        };
+        // Both records together must estimate near 2 * IMAGE_TOKENS, never ~700k tokens.
+        let total = size(&[user_record.clone(), tool_record.clone()]);
+        assert!(
+            (2 * IMAGE_TOKENS..2 * IMAGE_TOKENS + 128).contains(&total),
+            "{total}"
+        );
+
+        let user_summary = summary_record(&user_record, 0).unwrap().to_string();
+        assert!(
+            user_summary.contains("[image (image/png) omitted from compaction summary]"),
+            "{user_summary}"
+        );
+        assert!(!user_summary.contains("AAAAAAAA"), "{user_summary}");
+
+        let tool_summary = summary_record(&tool_record, 0).unwrap().to_string();
+        assert!(
+            tool_summary.contains("[image (image/png) omitted from compaction summary]"),
+            "{tool_summary}"
+        );
+        assert!(!tool_summary.contains("AAAAAAAA"), "{tool_summary}");
     }
 }

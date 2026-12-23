@@ -12,22 +12,44 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+const ALLOWED_IMAGE_MIME_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImagePolicy {
+    Allow,
+    RejectModality,
+    RejectProtocolToolImages,
+}
+
+impl ImagePolicy {
+    pub(crate) fn from_allow_images(allow_images: bool) -> Self {
+        if allow_images {
+            Self::Allow
+        } else {
+            Self::RejectModality
+        }
+    }
+}
+
 pub struct ExternalTools {
     pub broker: ClientRequestBroker,
     writer: std::sync::Mutex<Option<RpcWriter>>,
     stop: CancellationToken,
-    allow_images: bool,
+    image_policy: ImagePolicy,
 }
 impl ExternalTools {
     pub fn new(writer: RpcWriter) -> Arc<Self> {
         Self::new_with_image_support(writer, true)
     }
     pub fn new_with_image_support(writer: RpcWriter, allow_images: bool) -> Arc<Self> {
+        Self::new_with_image_policy(writer, ImagePolicy::from_allow_images(allow_images))
+    }
+    pub(crate) fn new_with_image_policy(writer: RpcWriter, image_policy: ImagePolicy) -> Arc<Self> {
         Arc::new(Self {
             broker: ClientRequestBroker::default(),
             writer: std::sync::Mutex::new(Some(writer)),
             stop: CancellationToken::new(),
-            allow_images,
+            image_policy,
         })
     }
     pub fn abort(&self) {
@@ -66,7 +88,7 @@ impl ExternalTools {
             Ok(json!({"isError":true,"content":[{"type":"text","text":text}]}))
         } else {
             let result = message["result"].clone();
-            validate_result_with_policy(&result, self.allow_images).map_err(|e| e.to_string())?;
+            validate_result_with_policy(&result, self.image_policy).map_err(|e| e.to_string())?;
             Ok(result)
         };
         Ok(self.broker.resolve(id, reply))
@@ -75,7 +97,7 @@ impl ExternalTools {
 
 // Preserve the complete unmodified result alongside its model-facing native
 // content. Unknown backend metadata is never truncated or converted to text.
-fn validate_result_with_policy(raw: &Value, allow_images: bool) -> Result<(), AgentError> {
+fn validate_result_with_policy(raw: &Value, image_policy: ImagePolicy) -> Result<(), AgentError> {
     if raw.get("isError").is_some_and(|value| !value.is_boolean()) {
         return Err(AgentError::Validation(
             "external result isError must be boolean".into(),
@@ -89,12 +111,12 @@ fn validate_result_with_policy(raw: &Value, allow_images: bool) -> Result<(), Ag
             "external result structuredContent must be an object".into(),
         ));
     }
-    decode_content_with_policy(raw, allow_images).map(|_| ())
+    decode_content_with_policy(raw, image_policy).map(|_| ())
 }
 
 pub(crate) fn decode_content_with_policy(
     raw: &Value,
-    allow_images: bool,
+    image_policy: ImagePolicy,
 ) -> Result<Vec<TextContentOrImage>, AgentError> {
     let blocks = raw
         .get("content")
@@ -112,20 +134,33 @@ pub(crate) fn decode_content_with_policy(
                 TextContentOrImage::Text(t)
             }
             Content::Image(i) => {
-                if !allow_images {
+                match image_policy {
+                    ImagePolicy::Allow => {}
+                    ImagePolicy::RejectModality => {
+                        return Err(AgentError::Validation(
+                            "image input requires inputModalities including 'image'".into(),
+                        ));
+                    }
+                    ImagePolicy::RejectProtocolToolImages => {
+                        return Err(AgentError::Validation(
+                            "tool results cannot include images on google-generative-ai".into(),
+                        ));
+                    }
+                }
+                if !ALLOWED_IMAGE_MIME_TYPES.contains(&i.mime_type.as_str()) {
                     return Err(AgentError::Validation(
-                        "image input requires inputModalities including 'image'".into(),
+                        "unsupported image MIME type; expected image/png, image/jpeg, image/gif, or image/webp"
+                            .into(),
                     ));
                 }
                 use base64::Engine;
-                if !i.mime_type.starts_with("image/")
-                    || i.mime_type.len() <= 6
+                if i.data.is_empty()
                     || base64::engine::general_purpose::STANDARD
                         .decode(&*i.data)
                         .is_err()
                 {
                     return Err(AgentError::Validation(
-                        "external image requires image MIME type and base64 data".into(),
+                        "external image requires non-empty base64 data".into(),
                     ));
                 }
                 TextContentOrImage::Image(i)
@@ -142,15 +177,15 @@ pub(crate) fn decode_content_with_policy(
 
 #[cfg(test)]
 pub(crate) fn decode_result(raw: Value) -> Result<AgentToolResult, AgentError> {
-    decode_result_with_policy(raw, true)
+    decode_result_with_policy(raw, ImagePolicy::Allow)
 }
 
 pub(crate) fn decode_result_with_policy(
     raw: Value,
-    allow_images: bool,
+    image_policy: ImagePolicy,
 ) -> Result<AgentToolResult, AgentError> {
-    validate_result_with_policy(&raw, allow_images)?;
-    let mut content = decode_content_with_policy(&raw, allow_images)?;
+    validate_result_with_policy(&raw, image_policy)?;
+    let mut content = decode_content_with_policy(&raw, image_policy)?;
     if raw.get("isError") == Some(&Value::Bool(true)) {
         // AgentToolResult has no error flag: the native execution boundary
         // carries errors through AgentError, never through a successful result.
@@ -294,7 +329,7 @@ impl ExternalTools {
         }
         // A confirmed host error has a known outcome. A timeout, cancellation
         // or broken pipe above leaves the operation open for reconciliation.
-        match decode_result_with_policy(raw?, self.allow_images) {
+        match decode_result_with_policy(raw?, self.image_policy) {
             Err(AgentError::Tool(message)) if tracked => Err(AgentError::StructuredTool(Box::new(
                 AgentToolResult::error_text(message),
             ))),

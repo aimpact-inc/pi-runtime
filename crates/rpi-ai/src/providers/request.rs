@@ -1,7 +1,8 @@
 //! Prepare replayable provider requests and bound HTTP error diagnostics.
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const HTTP_ERROR_BODY_LIMIT: usize = 16 * 1024;
+const MAX_PARSED_RETRY_AFTER_SECS: u64 = 86_400 * 365;
 
 pub(super) struct PreparedJsonRequest {
     client: reqwest::Client,
@@ -97,13 +98,174 @@ impl PreparedJsonRequest {
     }
 }
 
+/// Parse `retry-after-ms` (preferred) or `Retry-After` (delta-seconds or
+/// RFC 9110 HTTP-date). Malformed headers are ignored so callers fall back to
+/// exponential backoff.
+fn parse_retry_after_headers(
+    headers: &reqwest::header::HeaderMap,
+    now: SystemTime,
+) -> Option<Duration> {
+    if let Some(raw) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some(delay) = parse_non_negative_millis(raw) {
+            return Some(delay);
+        }
+    }
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())?;
+    parse_non_negative_seconds(raw).or_else(|| parse_http_date(raw, now))
+}
+
+fn parse_non_negative_millis(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ms: f64 = trimmed.parse().ok()?;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    let max_ms = (MAX_PARSED_RETRY_AFTER_SECS as f64) * 1000.0;
+    if ms >= max_ms {
+        return Some(Duration::from_secs(MAX_PARSED_RETRY_AFTER_SECS));
+    }
+    Some(Duration::from_millis(ms.ceil() as u64))
+}
+
+fn parse_non_negative_seconds(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let secs: f64 = trimmed.parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    if secs >= MAX_PARSED_RETRY_AFTER_SECS as f64 {
+        return Some(Duration::from_secs(MAX_PARSED_RETRY_AFTER_SECS));
+    }
+    Some(Duration::from_millis((secs * 1000.0).ceil() as u64))
+}
+
+fn parse_month(name: &str) -> Option<u32> {
+    match name {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(raw: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = raw.split(':');
+    let h: u64 = parts.next()?.parse().ok()?;
+    let m: u64 = parts.next()?.parse().ok()?;
+    let s: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    Some((h, m, s.min(59)))
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 using Howard Hinnant's civil-from-date formula.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_http_date(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    let (year, month, day, h, m, s) = if let Some((_, rest)) = trimmed.split_once(',') {
+        let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+        match parts.as_slice() {
+            // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+            [d, mon, y, hms, "GMT"] => {
+                let day: u32 = d.parse().ok()?;
+                let month = parse_month(mon)?;
+                let year: i64 = y.parse().ok()?;
+                let (h, m, s) = parse_hms(hms)?;
+                (year, month, day, h, m, s)
+            }
+            // Obsolete RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+            [dmy, hms, "GMT"] => {
+                let mut segs = dmy.split('-');
+                let day: u32 = segs.next()?.parse().ok()?;
+                let month = parse_month(segs.next()?)?;
+                let yy: i64 = segs.next()?.parse().ok()?;
+                if segs.next().is_some() || !(0..=99).contains(&yy) {
+                    return None;
+                }
+                let year = if yy < 70 { 2000 + yy } else { 1900 + yy };
+                let (h, m, s) = parse_hms(hms)?;
+                (year, month, day, h, m, s)
+            }
+            _ => return None,
+        }
+    } else {
+        // ANSI C asctime(): "Sun Nov  6 08:49:37 1994"
+        let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        let [_wday, mon, d, hms, y] = parts.as_slice() else {
+            return None;
+        };
+        let month = parse_month(mon)?;
+        let day: u32 = d.parse().ok()?;
+        let (h, m, s) = parse_hms(hms)?;
+        let year: i64 = y.parse().ok()?;
+        (year, month, day, h, m, s)
+    };
+    if !(1970..=9999).contains(&year) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let days = u64::try_from(days_from_civil(year, month, day)).ok()?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(h * 3600 + m * 60 + s)?;
+    let target = UNIX_EPOCH.checked_add(Duration::from_secs(secs))?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
 /// Keep the status and any diagnostic text already received even if the
 /// response body stalls, exceeds the limit, or ends with a transport error.
 async fn read_http_error(
     mut response: reqwest::Response,
     idle_timeout: Option<Duration>,
 ) -> crate::AiError {
-    let status = Some(response.status().as_u16());
+    let status_code = response.status().as_u16();
+    let retry_after = parse_retry_after_headers(response.headers(), SystemTime::now());
     let mut body = Vec::new();
     let note = loop {
         let next_chunk = async {
@@ -149,7 +311,18 @@ async fn read_http_error(
         message.push_str(&note);
         message.push(']');
     }
-    crate::AiError::Http { status, message }
+    if let Some(retry_after) = retry_after {
+        crate::AiError::HttpRetryAfter {
+            status: status_code,
+            message,
+            retry_after,
+        }
+    } else {
+        crate::AiError::Http {
+            status: Some(status_code),
+            message,
+        }
+    }
 }
 
 fn is_invalid_data_io(io: &std::io::Error) -> bool {
@@ -561,6 +734,92 @@ mod tests {
         assert!(
             matches!(err, crate::AiError::Provider { ref code, .. } if code == "tls_error"),
             "expected tls_error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn retry_after_headers_parse_ms_seconds_http_date_and_precedence() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "250".parse().unwrap());
+        headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+        let now = UNIX_EPOCH + Duration::from_secs(1_445_412_470); // 10s before RFC 9110 example
+        assert_eq!(
+            parse_retry_after_headers(&headers, now),
+            Some(Duration::from_millis(250))
+        );
+
+        headers.clear();
+        headers.insert(reqwest::header::RETRY_AFTER, "1.5".parse().unwrap());
+        assert_eq!(
+            parse_retry_after_headers(&headers, now),
+            Some(Duration::from_millis(1500))
+        );
+
+        headers.clear();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_retry_after_headers(&headers, now),
+            Some(Duration::from_secs(10))
+        );
+        // Past date saturates to zero.
+        let past = UNIX_EPOCH + Duration::from_secs(1_445_412_500);
+        assert_eq!(
+            parse_retry_after_headers(&headers, past),
+            Some(Duration::ZERO)
+        );
+
+        headers.clear();
+        headers.insert("retry-after-ms", "-5".parse().unwrap());
+        headers.insert(reqwest::header::RETRY_AFTER, "not-a-date".parse().unwrap());
+        assert_eq!(parse_retry_after_headers(&headers, now), None);
+    }
+
+    #[tokio::test]
+    async fn http_error_preserves_retry_after_ms_and_json_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let reply = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After-Ms: 325\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = PreparedJsonRequest::new_body(
+            client
+                .get(format!("http://{address}/"))
+                .timeout(Duration::from_secs(5)),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let err = request.send(None).await.unwrap_err();
+        server.await.unwrap();
+        assert!(err.is_retryable());
+        assert_eq!(err.retry_after(), Some(Duration::from_millis(325)));
+        assert_eq!(
+            err,
+            crate::AiError::HttpRetryAfter {
+                status: 429,
+                message: body.into(),
+                retry_after: Duration::from_millis(325),
+            }
         );
     }
 }

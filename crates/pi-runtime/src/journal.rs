@@ -41,6 +41,23 @@ pub(crate) struct Operation {
     pub offered: Option<bool>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiscardedOperation {
+    pub operation_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub dispatched: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DiscardedTurn {
+    pub discarded: bool,
+    pub turn_id: Option<String>,
+    pub operations: Vec<DiscardedOperation>,
+    pub unapplied_steers: Vec<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Record {
     pub seq: i64,
@@ -531,5 +548,121 @@ impl Journal {
 
     pub(crate) fn cancel_queued(&self, entry: &str) -> Result<bool> {
         self.transaction(|tx| Ok(tx.execute("DELETE FROM queue WHERE id=?", [entry])? == 1))
+    }
+
+    pub(crate) fn discard_turn(
+        &self,
+        expected_turn: Option<&str>,
+        build_result: impl Fn(&Operation, Option<&str>) -> (AgentMessage, Value),
+    ) -> Result<DiscardedTurn> {
+        self.transaction(|tx| {
+            let active_turn: Option<String> =
+                tx.query_row("SELECT turn FROM turn_state WHERE id=1", [], |r| r.get(0))?;
+            if let (Some(expected), Some(active)) = (expected_turn, active_turn.as_deref()) {
+                if expected != active {
+                    return Err("turnId does not match interrupted turn".into());
+                }
+            }
+            let mut stmt = tx.prepare(
+                "SELECT ordinal, operation_id, tool_call, tool, args, digest, safe, dispatched, offered
+                 FROM operations ORDER BY ordinal",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut pending = Vec::new();
+            while let Some(row) = rows.next()? {
+                let ordinal: i64 = row.get(0)?;
+                let op = Operation {
+                    operation_id: row.get(1)?,
+                    tool_call_id: row.get(2)?,
+                    tool_name: row.get(3)?,
+                    arguments: serde_json::from_str(&row.get::<_, String>(4)?)?,
+                    arguments_sha256: row.get(5)?,
+                    replay_safe: row.get(6)?,
+                    dispatched: row.get(7)?,
+                    offered: row.get(8)?,
+                };
+                if digest(&op.arguments) != op.arguments_sha256 {
+                    return Err("operation argument digest mismatch".into());
+                }
+                pending.push((ordinal, op));
+            }
+            drop(rows);
+            drop(stmt);
+
+            if active_turn.is_none() && pending.is_empty() {
+                return Ok(DiscardedTurn {
+                    discarded: false,
+                    turn_id: None,
+                    operations: Vec::new(),
+                    unapplied_steers: Vec::new(),
+                });
+            }
+
+            let mut discarded_ops = Vec::with_capacity(pending.len());
+            for (ordinal, op) in pending {
+                tx.execute("DELETE FROM operations WHERE ordinal=?", [ordinal])?;
+                let (message, metadata) = build_result(&op, active_turn.as_deref());
+                tx.execute(
+                    "INSERT INTO messages(seq,body,metadata) VALUES (?,?,?)",
+                    params![
+                        ordinal,
+                        serde_json::to_string(&message)?,
+                        serde_json::to_string(&metadata)?
+                    ],
+                )?;
+                discarded_ops.push(DiscardedOperation {
+                    operation_id: op.operation_id,
+                    tool_call_id: op.tool_call_id,
+                    tool_name: op.tool_name,
+                    dispatched: op.dispatched,
+                });
+            }
+
+            // Clear a trailing paused server-tool continuation marker so later
+            // settle() calls cannot re-detect this discarded turn as unfinished.
+            if let Some((seq, raw_meta)) = tx
+                .query_row(
+                    "SELECT seq, metadata FROM messages WHERE active=1 ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            {
+                if let Ok(mut meta) = serde_json::from_str::<Value>(&raw_meta) {
+                    if meta["paused"] == true {
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.remove("paused");
+                            obj.insert("discarded".into(), Value::Bool(true));
+                        }
+                        tx.execute(
+                            "UPDATE messages SET metadata=? WHERE seq=?",
+                            params![serde_json::to_string(&meta)?, seq],
+                        )?;
+                    }
+                }
+            }
+
+            let mut steer_stmt =
+                tx.prepare("SELECT id FROM queue WHERE kind='steer' ORDER BY seq")?;
+            let mut steer_rows = steer_stmt.query([])?;
+            let mut unapplied_steers = Vec::new();
+            while let Some(row) = steer_rows.next()? {
+                unapplied_steers.push(row.get::<_, String>(0)?);
+            }
+            drop(steer_rows);
+            drop(steer_stmt);
+            if !unapplied_steers.is_empty() {
+                tx.execute("DELETE FROM queue WHERE kind='steer'", [])?;
+            }
+
+            tx.execute("UPDATE turn_state SET turn=NULL WHERE id=1", [])?;
+
+            Ok(DiscardedTurn {
+                discarded: true,
+                turn_id: active_turn,
+                operations: discarded_ops,
+                unapplied_steers,
+            })
+        })
     }
 }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{text_field, Registry, Shared, Turn};
+use super::{text_field, tool_image_policy, Registry, Shared, Turn};
 use crate::external::ExternalToolBackend;
 use crate::{
     external_tools::decode_result_with_policy, journal::Operation, writer::write_line, Result,
 };
 use rpi_agent::{AgentError, AgentMessage, AgentTool, AgentToolResult};
-use rpi_ai::types::{InputModality, ToolResultMessage, ToolResultRole};
+use rpi_ai::types::{ToolResultMessage, ToolResultRole};
 use serde_json::{json, Value};
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -136,9 +136,9 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
             if !op.dispatched {
                 return Err("operation was not dispatched".into());
             }
-            let allow_images = shared.target.model.input.contains(&InputModality::Image);
-            let decoded = match decode_result_with_policy(msg["result"].clone(), allow_images) {
-                Err(AgentError::Validation(_)) => return Err("invalid result".into()),
+            let image_policy = tool_image_policy(&shared.target.model);
+            let decoded = match decode_result_with_policy(msg["result"].clone(), image_policy) {
+                Err(AgentError::Validation(detail)) => return Err(detail.into()),
                 Err(AgentError::Tool(message)) => Err(AgentError::StructuredTool(Box::new(
                     AgentToolResult::error_text(message),
                 ))),
@@ -173,6 +173,41 @@ pub(super) fn resolve(shared: &Shared, registry: &Registry, msg: &Value) -> Resu
         _ => return Err("invalid operation status".into()),
     }
     Ok(json!({"resolved":true,"operationId":op.operation_id}))
+}
+
+pub(super) async fn discard_turn(shared: &Shared, msg: &Value) -> Result<Value> {
+    let expected_turn = match msg.get("turnId") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(text_field(msg, "turnId")?),
+    };
+    let outcome = shared.journal.discard_turn(expected_turn, |op, turn_id| {
+        let reason = if op.dispatched {
+            "interrupted turn discarded: tool operation outcome is unknown"
+        } else {
+            "interrupted turn discarded: tool operation was not executed"
+        };
+        let message = tool_result(op, Err(AgentError::Tool(reason.into())));
+        let mut meta = match &message {
+            AgentMessage::ToolResult(tr) => {
+                tool_result_metadata(&op.operation_id, turn_id.unwrap_or_default(), true, tr)
+            }
+            _ => json!({"operationId": op.operation_id, "recovered": true}),
+        };
+        meta["discarded"] = json!(true);
+        (message, meta)
+    })?;
+    for qid in outcome.unapplied_steers {
+        write_line(
+            &shared.writer,
+            &json!({"type":"steering_unapplied","entryId":qid,"turnId":outcome.turn_id}),
+        )
+        .await;
+    }
+    Ok(json!({
+        "discarded": outcome.discarded,
+        "turnId": outcome.turn_id,
+        "discardedOperations": outcome.operations,
+    }))
 }
 
 // A recorded overrun terminates the whole batch. Run this on settlement,
