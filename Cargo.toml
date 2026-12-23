@@ -19,7 +19,7 @@ async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
-jsonschema = { version = "0.18", default-features = false }
+jsonschema = { version = "0.18", default-features = false, features = ["draft202012"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
 bytes = "1"
 memchr = "2"

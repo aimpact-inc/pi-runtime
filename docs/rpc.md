@@ -92,6 +92,20 @@ Use exactly one outcome per reply, either `result`, `error`, or `cancelled: true
 
 The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1 through 86,400,000. Treat writes with an unknown outcome as unresolved even after a timeout.
 
+### Input schemas
+
+Arguments are validated by the dialect that the root `$schema` of `inputSchema` names: `https://json-schema.org/draft/2020-12/schema`, or `http://json-schema.org/draft-07/schema`, `draft-06` or `draft-04`. A schema without `$schema` is read as Draft 7. MCP defaults to 2020-12, so a host that forwards an MCP schema without `$schema` adds the 2020-12 URI itself.
+
+Registration refuses what the validator cannot check, instead of ignoring it:
+
+- Any other dialect, and a nested `$schema` that switches between 2020-12 and an older draft.
+- References that are not root-local JSON Pointers, reference cycles, `$id`, anchors and dynamic references. No reference is ever fetched.
+- `unevaluatedItems`. In a schema without `$schema` also `unevaluatedProperties`, `minContains` and `maxContains`, which Draft 7 does not know.
+
+`format` is an annotation in 2020-12 and is checked in the older drafts. `prefixItems`, `dependentRequired` and `dependentSchemas` apply in every dialect.
+
+When a definition or its schema is refused, no tool of the batch is registered and the error names the first refused tool, for example `external tool "save": ...`.
+
 ## Failure reason
 
 `agent_settled` has a `failure` object when `outcome` is `failed`. It is null for every other outcome. A search or tool call that fails goes back to the model as an error result, so it is a failure only if it ends the turn. Choose the next step from this object. `error` is text for people.

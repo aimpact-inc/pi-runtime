@@ -53,14 +53,18 @@ impl Registry {
             .iter()
             .cloned()
         {
+            let name = raw["name"].clone();
+            let named = |e: crate::Error| format!("external tool {name}: {e}");
             let replay = raw
                 .as_object_mut()
                 .ok_or("invalid tool definition")?
                 .remove("replaySafe")
                 .map(serde_json::from_value::<bool>)
-                .transpose()?
+                .transpose()
+                .map_err(|e| named(e.into()))?
                 .unwrap_or(false);
-            let definition: ExternalToolDefinition = serde_json::from_value(raw)?;
+            let definition: ExternalToolDefinition =
+                serde_json::from_value(raw).map_err(|e| named(e.into()))?;
             if replay {
                 safe.insert(definition.name.clone());
             }
