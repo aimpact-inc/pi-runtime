@@ -207,11 +207,11 @@ The change is refused, and the session keeps its model, in two cases:
 The stored messages stay as they are, and `get_messages` returns them unchanged. Requests to the new model differ from them:
 
 - Signatures, encrypted or redacted reasoning and search replay data of the previous model are left out. This also applies after changing back. Readable reasoning is only sent as `reasoning_content`, to Chat Completions endpoints that ask for it.
-- Earlier tool calls carry new call IDs, because vendors disagree on their form.
-- Results of a provider's own search are left out. The answer that used them stays.
-- Images are replaced with a note when `inputModalities` has no `image`, and in earlier tool results sent to Gemini.
+- Earlier tool calls and the recorded outcomes in summaries carry new IDs. If a new call uses one of those IDs, its own ID takes precedence. The earlier call and its result are remapped together.
+- The earlier model's answer stays. Provider search results and replay fields stay out of requests to the new endpoint, including summary requests. The host can still read sources and citations in `get_messages`.
+- Images are replaced with a note when `inputModalities` has no `image`, including in a follow-up queued before the first prompt. Earlier tool results sent to Gemini also use that note.
 
-When the history exceeds the new model's input window, the next `prompt` compacts it first. A history larger than the window takes several summaries, each with its own `compaction_start`, `compaction_end` and usage. A single tool result that does not fit loses its middle in the summary request. The first message, the newest one and steering input are never summarized. If these alone exceed the window, the turn fails with `context_overflow`.
+When the history exceeds the new model's input window, the next `prompt` compacts it first. A history larger than the window takes several summaries, each with its own `compaction_start`, `compaction_end` and usage. The estimate reserves space for instructions, JSON escaping and request framing. If one complete group of calls and results is too large, the summary request contains its beginning and end with the omitted byte count. The original goal, the latest user request and steering input are never summarized. When these or the summary itself cannot fit, the turn fails with `context_overflow`.
 
 The new model has no cached prefix, so its first request pays for the whole history.
 
