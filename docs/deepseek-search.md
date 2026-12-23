@@ -1,8 +1,21 @@
 # DeepSeek 原生搜索与网关
 
-2026-12-23。受测模型为 OpenCode Go 的 `deepseek-v4.1-flash`。通过 Magpie 转发时，模型标识为 `opencode-go/deepseek-v4.1-flash`。本次未使用 DeepSeek 官方直连凭据。
+2026-12-23。分开记录模型服务、搜索执行方和用量。模型与付费凭据均由 Magpie 0.1.7041 管理。以下线上观测来自搜索限额修复前的版本，未将官方 Key 交给 runtime 直连。
 
-## 结论与范围
+## 同一网关的不同线路
+
+| 模型与协议 | 实际观测 |
+| --- | --- |
+| `deepseek/deepseek-flash`，Chat Completions | 原生搜索取得 15 个网址。1 个操作对应 3 次搜索用量。和宿主工具一起声明时，关闭思考收到 400，开启思考后完成了搜索和网址核对 |
+| 同一官方 API 路由，Messages | 采用 `web_search_20250305`，返回 10 条来源并完成宿主核对。该次模型与搜索账本均指向 `api.deepseek.com` |
+| `opencode-go/deepseek-v4.1-flash`，Chat Completions | 普通转发及原样转发均未取得原生搜索证据 |
+| 同一 OpenCode Go 模型，Magpie Messages | 返回 18 条来源，含 16 个不同网址。该次网关账本显示 OpenCode Go 负责回答，Codex 执行 3 次搜索。模型响应没有报告搜索计费总数 |
+
+两条 Messages 线路曾接收相同的 `max_uses: 1`。其中一次实际执行了三次代搜。新版对模型网关的正数硬上限在启动前直接拒绝。要使用单独的 [Magpie 搜索网关](providers.md#没有原生搜索时使用本机-magpie)，可以限制 runtime 发出的 MCP 调用次数。Magpie 决定一次调用背后的服务数量与重试。
+
+[DeepSeek Messages 用量](https://api-docs.deepseek.com/zh-cn/guides/anthropic_api/)里的 `web_search_requests` 包含被拒绝的尝试，`tool_search` 记录成功且有结果的搜索。只有尝试数超过上限，无法证明成功执行了多次。上述代搜结论另有网关执行记录。运行时只接受完全匹配本次请求 ID 的账本行，无法关联时保留未知。
+
+## OpenCode Go 原生接口对照
 
 这条线路能调用宿主函数，但实测没有收到原生搜索证据。运行时发出了工具声明，在 Magpie 的 OpenCode Go 付费模型路径上能双向保留搜索扩展。通过 Magpie 的原样转发入口，OpenCode Go 的响应同样没有搜索事件。这将问题定位在该上游线路，无法进一步区分是中间服务过滤、模型后端不支持，还是当前请求没有触发搜索。不能把结论外推到 DeepSeek 官方服务。
 
