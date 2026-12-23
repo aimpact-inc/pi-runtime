@@ -294,8 +294,9 @@ impl Turn {
                 .map(std::time::Duration::from_millis),
             max_retries: Some(0),
             max_retry_delay: None,
+            // `cache.rs` marks requests for every protocol.
             cache_retention: CacheRetention::None,
-            session_id: Some(target.config.session_id.clone()),
+            session_id: None,
             signal: self.signal.clone(),
         }
     }

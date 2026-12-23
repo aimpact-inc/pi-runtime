@@ -242,9 +242,11 @@ impl Exchange {
 
     fn prepare_body(&self, body: &mut Value) -> std::result::Result<(), String> {
         self.turn.shared.target.config.shape_request(body);
+        // A summary request is sent once. Writing it to a cache costs more.
         if self.kind == "compaction" {
             return Ok(());
         }
+        self.turn.shared.target.config.cache_request(body);
         let api = &self.turn.shared.target.model.api;
         if matches!(api, Api::OpenaiCompletions | Api::AnthropicMessages)
             && self.history.iter().any(|v| !v.is_null())

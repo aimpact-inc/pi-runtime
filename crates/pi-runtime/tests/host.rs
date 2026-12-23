@@ -2259,3 +2259,144 @@ async fn gemini_thinking_model_compacts_without_unsupported_level_error() {
     assert_eq!(settled["outcome"], "completed", "{settled}");
     p.stop().await;
 }
+
+fn unmarked(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(name, _)| *name != "cache_control")
+            .map(|(name, v)| (name.clone(), unmarked(v)))
+            .collect(),
+        Value::Array(items) => match items.as_slice() {
+            // Marking a string turns it into one text block, which is the same prompt.
+            [block] if block["type"] == "text" => block["text"].clone(),
+            _ => items.iter().map(unmarked).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+// Every vendor bills a request by how much of an earlier one it repeats.
+#[tokio::test]
+async fn each_request_extends_the_previous_one_across_tools_and_restart() {
+    for (api, provider, head, turns) in [
+        ("openai-completions", "deepseek", "messages", "messages"),
+        ("openai-responses", "openai", "instructions", "input"),
+        ("anthropic-messages", "anthropic", "system", "messages"),
+        (
+            "google-generative-ai",
+            "google",
+            "systemInstruction",
+            "contents",
+        ),
+    ] {
+        let mut f = Fixture::new(api, provider).await;
+        if api == "anthropic-messages" {
+            f.config["baseUrl"] = json!(format!("http://{}", f.listener.local_addr().unwrap()));
+        }
+        let tools = ["apply", "zoom"].map(
+            |name| json!({"name":name,"description":"host tool","inputSchema":{"type":"object"}}),
+        );
+        let mut bodies = Vec::new();
+        for (prompt, reversed) in [("first", false), ("second", true)] {
+            let mut p = Peer::spawn(&f, true).await;
+            let mut tools = tools.to_vec();
+            if reversed {
+                tools.reverse();
+            }
+            p.ok(json!({"type":"configure_external_tools","tools":tools}))
+                .await;
+            p.prompt(prompt).await;
+            if !reversed {
+                let (socket, _, body) = f.request().await;
+                bodies.push(body);
+                route_model_reply(socket, api, true).await;
+                let call = p.wait("external_tool_request").await;
+                p.ok(
+                    json!({"type":"external_tool_response","requestId":call["requestId"],
+                    "result":{"content":[{"type":"text","text":"done"}]}}),
+                )
+                .await;
+            }
+            let (socket, _, body) = f.request().await;
+            bodies.push(body);
+            route_model_reply(socket, api, false).await;
+            assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+            p.stop().await;
+        }
+        for pair in bodies.windows(2) {
+            let (old, new) = (unmarked(&pair[0]), unmarked(&pair[1]));
+            assert_eq!(old["tools"], new["tools"], "{api}");
+            if head != turns {
+                assert_eq!(old[head], new[head], "{api}");
+            }
+            let old = old[turns].as_array().unwrap();
+            assert_eq!(
+                old[..],
+                new[turns].as_array().unwrap()[..old.len()],
+                "{api}"
+            );
+        }
+        if api == "anthropic-messages" {
+            let control = json!({"type":"ephemeral"});
+            // A tool result ends most requests of a long task.
+            let result = &bodies[1]["messages"][2]["content"][0];
+            assert_eq!(result["type"], "tool_result");
+            assert_eq!(result["cache_control"], control);
+            for (body, marks) in bodies.iter().zip([3, 4, 4]) {
+                assert_eq!(body["tools"][1]["cache_control"], control);
+                assert_eq!(body["system"][0]["cache_control"], control);
+                assert_eq!(body.to_string().matches("cache_control").count(), marks);
+            }
+            let previous = &bodies[2]["messages"][2]["content"][0];
+            assert_eq!(previous["cache_control"], control);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cache_retention_can_be_off_and_vendor_cache_counts_are_reported() {
+    for retention in ["none", "long"] {
+        let mut f = Fixture::new("anthropic-messages", "anthropic").await;
+        f.config["baseUrl"] = json!(format!("http://{}", f.listener.local_addr().unwrap()));
+        f.config["cacheRetention"] = json!(retention);
+        let mut p = Peer::spawn(&f, true).await;
+        for text in ["goal", "evidence", "progress"] {
+            p.prompt(text).await;
+            let (socket, _, body) = f.request().await;
+            let marked = body.to_string().contains(r#""ttl":"1h""#);
+            assert_eq!(marked, retention == "long");
+            assert_eq!(body.to_string().contains("cache_control"), marked);
+            let answer = "detailed-history ".repeat(180);
+            events(socket, vec![
+                json!({"type":"message_start","message":{"role":"assistant","type":"message","content":[],
+                    "usage":{"input_tokens":3,"cache_read_input_tokens":40,"cache_creation_input_tokens":9}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":answer}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ])
+            .await;
+            let usage = p.wait("request_usage").await["usage"].clone();
+            assert_eq!(usage["cacheRead"], 40);
+            assert_eq!(usage["cacheWrite"], 9);
+            assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+        }
+        // The summary request is never repeated, so writing it to a cache is a loss.
+        p.ok(json!({"type":"compact"})).await;
+        let (socket, _, summary) = f.request().await;
+        assert!(!summary.to_string().contains("cache_control"));
+        route_model_reply(socket, "anthropic-messages", false).await;
+        assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+        p.prompt("after").await;
+        let (socket, _, body) = f.request().await;
+        let end = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            end.to_string().contains("cache_control"),
+            retention == "long"
+        );
+        route_model_reply(socket, "anthropic-messages", false).await;
+        assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+        p.stop().await;
+    }
+}

@@ -11,8 +11,8 @@ use rpi_agent::{hooks::default_convert_to_llm, AgentMessage};
 use rpi_ai::{
     event_stream::create_assistant_message_event_stream_with_cancellation, AssistantMessage,
     AssistantMessageEvent as Event, AssistantMessageEventStream as Stream,
-    AssistantMessageEventStreamProducer as Producer, Context, ErrorReason, SimpleStreamOptions,
-    StopReason, UserMessage,
+    AssistantMessageEventStreamProducer as Producer, CacheRetention, Context, ErrorReason,
+    SimpleStreamOptions, StopReason, UserMessage,
 };
 use serde_json::json;
 use std::{
@@ -236,7 +236,14 @@ impl Turn {
         )
             .into(),
         );
-        let stream = self.start_stream(context, SimpleStreamOptions::default(), true);
+        let stream = self.start_stream(
+            context,
+            SimpleStreamOptions {
+                cache_retention: CacheRetention::None,
+                ..Default::default()
+            },
+            true,
+        );
         let result = stream
             .result()
             .await
@@ -304,6 +311,9 @@ impl Turn {
         }
         if let Some(idle_ms) = config.stream_idle_timeout_ms {
             opts.stream_idle_timeout = Some(Duration::from_millis(idle_ms));
+        }
+        if !summary {
+            opts.headers = config.cache_headers();
         }
         let mut retry = 0;
         let mut overflow = false;
