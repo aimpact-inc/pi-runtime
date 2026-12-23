@@ -300,7 +300,14 @@ async fn ready_identifies_the_build_and_the_contract() {
     assert_eq!(build["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(build["target"], env!("PI_RUNTIME_TARGET"));
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").args(args).output().ok()?;
+        // As in build.rs: a git hook passes on the paths of its repository.
+        let out = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output()
+            .ok()?;
         out.status
             .success()
             .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
