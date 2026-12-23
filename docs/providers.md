@@ -45,6 +45,37 @@ pi-runtime --mode rpc --host-config /absolute/path/session.json
 
 `native_endpoints` 描述协议。它不能证明套餐具有某项服务端工具。使用 [DeepSeek 原生搜索](deepseek-search.md)时必须核实实际执行事件。不同订阅的模型不能仅凭名称推断搜索能力。
 
+### 没有原生搜索时使用本机 Magpie
+
+模型端点和搜索端点可以独立选择。直连 OpenCode Go、Ollama 和其他有预设的模型，可以在配置里加入下列字段。运行时先检查当前协议是否已有原生适配器。只有缺少适配器时，才通过本机 Magpie 的 `web_search` 发出查询。
+
+```json
+{"search":{"mode":"auto","fallback":{"type":"magpie","maxCalls":1}}}
+```
+
+当模型也走 Magpie 或 CC Switch 时，网关目录只声明模型协议。宿主已确认这条线路缺少原生搜索时，可以按下例配置。若已知网关会转发某种内置工具，改为明确声明 `search.provider` 和 `mode: "native"`。不要根据模型名字猜测是哪家执行搜索。
+
+```json
+{
+  "provider": "magpie",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "api": "openai-completions",
+  "contextWindow": 32000,
+  "maxTokens": 1024,
+  "sessionDir": "/absolute/path/to/sessions",
+  "sessionId": "search-demo",
+  "search": {
+    "mode": "auto",
+    "independentReason": "notSupported",
+    "fallback": {"type": "magpie", "baseUrl": "http://127.0.0.1:3425", "maxCalls": 1}
+  }
+}
+```
+
+`maxCalls` 限制每回合从 runtime 发出的 MCP 调用次数。一次调用可能让 Magpie 查询多家服务。要求上游最多搜一次时，使用 `maxSearches: 1`。Magpie 无法保证该限制，运行时会在请求前拒绝。模型端口变化时单独设置顶层 `baseUrl`，搜索地址用 `fallback.baseUrl`。两者的凭据互不传递。
+
+Magpie 负责选择搜索服务和账号，运行时不会启用或修改 Magpie 的设置。启用前需确认查询可以交给这些服务。授权、宿主自有搜索的回执和计量见[搜索配置](search.md#native-first-selection)。
+
 ## CC Switch
 
 默认连接 `http://127.0.0.1:15721`。必须显式选择 `api`，运行时不更改应用接管设置。先确认 CC Switch 的代理服务已经监听。安装或打开应用本身并不一定启动服务。
