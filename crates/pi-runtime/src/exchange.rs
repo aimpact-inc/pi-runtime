@@ -149,7 +149,11 @@ impl Exchange {
         }))
     }
 
-    pub(crate) async fn finish(&self, success: bool) -> Result<Observation> {
+    pub(crate) async fn finish(
+        &self,
+        reply: Option<&mut rpi_ai::AssistantMessage>,
+    ) -> Result<Observation> {
+        let success = reply.is_some();
         let mut state = std::mem::take(
             &mut *self
                 .state
@@ -160,7 +164,7 @@ impl Exchange {
         let mut metadata = json!({"attemptId":self.attempt,"turnId":self.turn.id});
         if let Some(search) = state.search.as_mut() {
             paused = search.paused;
-            let result = search.close(success);
+            let result = search.close(reply);
             if success && result.is_ok() {
                 if search.searches > 0 {
                     self.turn.searched.store(true, Ordering::Release);

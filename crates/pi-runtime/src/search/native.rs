@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{Source, Vendor};
+use super::{SearchTerms, Source, Vendor};
 use crate::{writer::RpcWriter, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -13,7 +13,8 @@ pub(crate) struct Collector {
     writer: RpcWriter,
     started: HashSet<String>,
     closed: HashSet<String>,
-    queries: BTreeMap<String, String>,
+    queries: BTreeMap<String, SearchTerms>,
+    final_reasoning: Option<String>,
     sources: Vec<Source>,
     citations: Vec<Value>,
     replay: Value,
@@ -35,6 +36,7 @@ impl Collector {
             started: HashSet::new(),
             closed: HashSet::new(),
             queries: BTreeMap::new(),
+            final_reasoning: None,
             sources: Vec::new(),
             citations: Vec::new(),
             replay: Value::Null,
@@ -53,9 +55,9 @@ impl Collector {
             "turnId":self.turn,"attemptId":self.attempt,"callId":id,"data":extra}));
     }
 
-    fn start(&mut self, id: &str, read: bool, query: Option<&str>) {
-        if let Some(q) = query {
-            self.queries.insert(id.into(), q.into());
+    fn start(&mut self, id: &str, read: bool, terms: Option<SearchTerms>) {
+        if let Some(terms) = terms {
+            self.queries.insert(id.into(), terms);
         }
         if self.started.insert(id.into()) {
             if read {
@@ -63,11 +65,9 @@ impl Collector {
             } else {
                 self.searches += 1;
             }
-            self.event(
-                "search_started",
-                id,
-                json!({"query":query,"operation":if read{"read"}else{"search"}}),
-            );
+            let mut data = json!(self.queries.get(id).unwrap_or(&SearchTerms::default()));
+            data["operation"] = json!(if read { "read" } else { "search" });
+            self.event("search_started", id, data);
         }
     }
 
@@ -86,14 +86,7 @@ impl Collector {
         }
         let sources = items
             .iter()
-            .map(|item| {
-                Source::from_item(
-                    self.vendor,
-                    id,
-                    self.queries.get(id).map(String::as_str),
-                    item,
-                )
-            })
+            .map(|item| Source::from_item(self.vendor, id, self.queries.get(id), item))
             .collect::<Vec<_>>();
         self.event("search_sources", id, json!({"sources":sources}));
         self.event("search_completed", id, json!({"count":sources.len()}));
@@ -110,12 +103,11 @@ impl Collector {
             action["type"].as_str(),
             Some("open_page" | "find_in_page" | "read_link")
         );
-        let query = action["query"].as_str().or_else(|| {
-            action["queries"]
-                .as_array()
-                .and_then(|qs| if qs.len() == 1 { qs[0].as_str() } else { None })
-        });
-        self.start(id, read, query);
+        let Ok(terms) = SearchTerms::from_action(action) else {
+            self.failed = true;
+            return;
+        };
+        self.start(id, read, terms);
         if !terminal {
             return;
         }
@@ -186,11 +178,18 @@ impl Collector {
         let choice = &v["choices"][0];
         let event = &choice["server_tool_event"];
         match event["type"].as_str() {
+            Some("step_reasoning_done") => self.final_reasoning = Some(String::new()),
             Some("call_started") => self.action(&event["call"], false),
             Some("call_completed") => self.action(&event["call"], true),
             _ => {}
         }
         let delta = &choice["delta"];
+        if let (Some(tail), Some(part)) = (
+            &mut self.final_reasoning,
+            delta["reasoning_content"].as_str(),
+        ) {
+            tail.push_str(part);
+        }
         if let Some(steps) = delta["server_tool_calls"].as_array() {
             self.replay = delta["server_tool_calls"].clone();
             for step in steps {
@@ -202,6 +201,38 @@ impl Collector {
             }
         }
         self.annotations(&delta["annotations"]);
+    }
+
+    fn finish_deepseek(&mut self, message: &mut rpi_ai::AssistantMessage) -> Result<()> {
+        let steps = self
+            .replay
+            .as_array()
+            .ok_or("missing DeepSeek server tool history")?;
+        let recorded: HashSet<_> = steps
+            .iter()
+            .filter_map(|s| s["calls"].as_array())
+            .flatten()
+            .filter_map(|call| call["id"].as_str())
+            .collect();
+        if self
+            .started
+            .iter()
+            .any(|id| !recorded.contains(id.as_str()))
+        {
+            return Err("missing server tool history for a DeepSeek call".into());
+        }
+        // The Chat adapter has one thinking block for the entire stream.
+        // Earlier steps already travel in server_tool_calls, so only the final
+        // step belongs in the assistant's top-level reasoning_content.
+        if let Some(last) = self.final_reasoning.take() {
+            for block in &mut message.content {
+                if let rpi_ai::Content::Thinking(t) = block {
+                    t.thinking = last;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn anthropic(&mut self, kind: &str, v: &Value) {
@@ -217,7 +248,11 @@ impl Collector {
                 let b = &v["content_block"];
                 if b["type"] == "server_tool_use" {
                     if let Some(id) = b["id"].as_str() {
-                        self.start(id, b["name"] == "web_fetch", b["input"]["query"].as_str());
+                        self.start(
+                            id,
+                            b["name"] == "web_fetch",
+                            b["input"]["query"].as_str().map(SearchTerms::single),
+                        );
                     }
                 }
                 if matches!(
@@ -290,7 +325,7 @@ impl Collector {
                         if let (Some(id), Some(q)) =
                             (block["id"].as_str(), block["input"]["query"].as_str())
                         {
-                            self.queries.insert(id.into(), q.into());
+                            self.queries.insert(id.into(), SearchTerms::single(q));
                         }
                     }
                 }
@@ -314,10 +349,10 @@ impl Collector {
         }
     }
 
-    pub fn close(&mut self, success: bool) -> Result<Value> {
-        // A Responses stream can finish the assistant message without finishing
-        // its web_search_call. Only the call's own terminal event is evidence.
-        if !success || self.vendor == Vendor::Openai {
+    pub fn close(&mut self, reply: Option<&mut rpi_ai::AssistantMessage>) -> Result<Value> {
+        let success = reply.is_some();
+        // A terminal model response does not prove that a search finished.
+        if !success || matches!(self.vendor, Vendor::Openai | Vendor::Deepseek) {
             for id in self.started.difference(&self.closed) {
                 let reason = if success {
                     "missing_search_result"
@@ -331,12 +366,10 @@ impl Collector {
         if self.failed {
             return Err("provider search failed or returned an invalid result".into());
         }
-        if self.vendor == Vendor::Deepseek
-            && !self.started.is_empty()
-            && self.replay.is_null()
-            && success
+        if let Some(message) =
+            reply.filter(|_| self.vendor == Vendor::Deepseek && !self.started.is_empty())
         {
-            return Err("missing signed server tool history".into());
+            self.finish_deepseek(message)?;
         }
         if self.vendor == Vendor::Anthropic
             && (!self.started.is_empty() || !self.citations.is_empty() || self.paused)

@@ -283,13 +283,13 @@ impl Turn {
                 .stream_simple(model, &ctx, &opts)
                 .await;
             let mut published = false;
-            let terminal = loop {
+            let mut terminal = loop {
                 let Some(event) = inner.next().await else {
-                    let _ = exchange.finish(false).await;
+                    let _ = exchange.finish(None).await;
                     return Err("provider closed before a terminal event".into());
                 };
                 if self.shared.target.reveals_credential(event.partial()) {
-                    let _ = exchange.finish(false).await;
+                    let _ = exchange.finish(None).await;
                     return Err("provider echoed private credential material".into());
                 }
                 if event.is_terminal() {
@@ -302,8 +302,12 @@ impl Turn {
                     return Err("run cancelled".into());
                 }
             };
-            let success = matches!(terminal, Event::Done { .. });
-            let obs = exchange.finish(success).await?;
+            let reply = match &mut terminal {
+                Event::Done { message, .. } => Some(message),
+                _ => None,
+            };
+            let success = reply.is_some();
+            let obs = exchange.finish(reply).await?;
             if !success || obs.error.is_some() {
                 if !published && !summary && obs.fault == Some(Fault::Overflow) && !overflow {
                     self.compact(false).await?;

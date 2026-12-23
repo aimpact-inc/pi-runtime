@@ -48,7 +48,7 @@ The host profile registers `web_search` with a `query` parameter and, when allow
 
 Consume `search_started`, `search_sources`, `search_completed`, `search_failed` and `search_citations` events. Correlate requests by turn, attempt and call. A configured tool is not proof of execution. A completed call can yield zero results. On the Responses protocol a search call must itself reach `completed`. If only the assistant finishes, the runtime emits `search_failed` for the unfinished call and leaves its unreported usage unknown. See the [turn summary](rpc.md#search-outcome) and [tested combinations](verification.md#模型与搜索).
 
-Sources include the provider, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. Plain text URLs are not evidence. The host owns final display and review.
+Sources include the provider, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. One query is reported in `query`. A batch uses `queries` in provider order and leaves `query` null. See the [DeepSeek relay and replay checks](deepseek-search.md). Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. Plain text URLs are not evidence. The host owns final display and review.
 
 Signed DeepSeek tool history and Anthropic search blocks are stored for replay to the bound model. Their private fields do not enter the source projection. Compaction keeps the corresponding message groups intact.
 

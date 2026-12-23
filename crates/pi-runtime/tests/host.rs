@@ -470,6 +470,129 @@ async fn deepseek_native_signed_history_replays_and_auth_error_never_reroutes() 
 }
 
 #[tokio::test]
+async fn deepseek_search_preserves_queries_and_replays_only_final_step_reasoning() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["thinkingFormat"] = json!("deepseek");
+    f.config["thinking"] = json!("high");
+    f.config["search"] = json!({"provider":"deepseek","mode":"native"});
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    p.prompt("look up the report").await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["tools"][0]["function"]["name"], "apply");
+    assert_eq!(body["tools"][1], json!({"type":"deepseek_web_search"}));
+    let queries = json!(["annual report", "年报"]);
+    let link = "https://example.org/report";
+    let call = json!({"index":0,"id":"search-one","kind":"deep_search","type":"deepseek_web_search",
+        "action":{"type":"search","queries":queries}});
+    let mut completed = call.clone();
+    completed["status"] = json!("completed");
+    completed["sources"] = json!([{"type":"url","url":link,"title":"Report"}]);
+    let next = json!({"index":0,"id":"search-two","kind":"deep_search","type":"deepseek_web_search",
+        "action":{"type":"search","queries":["report updates"]}});
+    let mut latest = next.clone();
+    latest["status"] = json!("completed");
+    latest["sources"] = json!([{"type":"url","url":"https://example.org/updates"}]);
+    let history = json!([
+        {"index":0,"reasoning_content":"before search","calls":[completed]},
+        {"index":1,"reasoning_content":"between steps","calls":[latest]},
+    ]);
+    let event =
+        |value: Value| json!({"choices":[{"index":0,"delta":{},"server_tool_event":value}]});
+    chat(
+        socket,
+        vec![
+            chunk(json!({"reasoning_content":"before search"}), Value::Null),
+            event(json!({"type":"step_reasoning_done","step":0})),
+            event(json!({"type":"call_started","step":0,"call":call})),
+            event(json!({"type":"call_completed","step":0,"call":completed})),
+            chunk(json!({"reasoning_content":"between steps"}), Value::Null),
+            event(json!({"type":"step_reasoning_done","step":1})),
+            event(json!({"type":"call_started","step":1,"call":next})),
+            event(json!({"type":"call_completed","step":1,"call":latest})),
+            chunk(json!({"reasoning_content":"last "}), Value::Null),
+            chunk(json!({"reasoning_content":"step"}), Value::Null),
+            chunk(json!({"content":"Report"}), Value::Null),
+            chunk(
+                json!({"server_tool_calls":history,"annotations":[{"type":"url_citation",
+            "url_citation":{"url":link,"start_index":0,"end_index":6}}]}),
+                json!("stop"),
+            ),
+            json!({"choices":[],"usage":{"server_tool_use":{"tool_search":2,"tool_fetch":0}}}),
+        ],
+    )
+    .await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed");
+    assert_eq!(
+        end["search"],
+        json!({"enabled":true,"executed":true,"sourceCount":2})
+    );
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|v| v["type"] == "search_completed")
+            .count(),
+        2
+    );
+    let start = p
+        .seen
+        .iter()
+        .find(|v| v["type"] == "search_started")
+        .unwrap();
+    assert_eq!(start["data"]["queries"], queries);
+    assert!(!format!("{:?}", p.seen).contains("before search"));
+    p.stop().await;
+    let mut p = Peer::spawn(&f, true).await;
+    let saved = p.ok(json!({"type":"get_messages"})).await;
+    p.prompt("continue").await;
+    let (socket, _, body) = f.request().await;
+    let prior = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["role"] == "assistant")
+        .unwrap();
+    assert_eq!(prior["server_tool_calls"], history);
+    assert_eq!(prior["reasoning_content"], "last step");
+    let response = &saved["messages"][1];
+    assert_eq!(response["sources"][0]["queries"], queries);
+    assert!(response["sources"][0]["query"].is_null());
+    assert_eq!(response["citations"][0]["verified"], true);
+    assert_eq!(response["usage"]["searches"], 2);
+    assert_eq!(response["sources"][1]["query"], "report updates");
+    assert!(response["sources"][1].get("queries").is_none());
+    finish(socket, "done").await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn deepseek_unfinished_search_cannot_be_confirmed_by_empty_history() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["search"] = json!({"provider":"deepseek","mode":"native"});
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("verify").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket,vec![
+        json!({"choices":[{"index":0,"delta":{},"server_tool_event":{"type":"call_started","step":0,
+           "call":{"id":"unfinished","type":"deepseek_web_search","action":{"type":"search","queries":["q"]}}}}]}),
+        chunk(json!({"content":"plain response","server_tool_calls":[]}),json!("stop")),
+    ]).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed");
+    assert_eq!(end["search"]["executed"], false);
+    assert_eq!(
+        p.seen
+            .iter()
+            .filter(|v| v["type"] == "search_failed" && v["callId"] == "unfinished")
+            .count(),
+        1
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn zai_native_first_and_explicit_independent_limit() {
     let mut f = Fixture::new("openai-completions", "zai").await;
     f.config["search"] = json!({"provider":"zai","mode":"native","engine":"search_pro_jina"});

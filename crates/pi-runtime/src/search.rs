@@ -218,12 +218,50 @@ impl SearchConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SearchTerms {
+    query: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queries: Vec<String>,
+}
+
+impl SearchTerms {
+    fn single(text: &str) -> Self {
+        Self {
+            query: Some(text.into()),
+            queries: Vec::new(),
+        }
+    }
+
+    fn from_action(action: &Value) -> Result<Option<Self>> {
+        if let Some(query) = action["query"].as_str() {
+            return Ok(Some(Self::single(query)));
+        }
+        let Some(raw) = action.get("queries").filter(|q| !q.is_null()) else {
+            return Ok(None);
+        };
+        let mut queries = Vec::<String>::deserialize(raw)?;
+        Ok(match queries.len() {
+            0 => None,
+            1 => Some(Self {
+                query: queries.pop(),
+                queries,
+            }),
+            _ => Some(Self {
+                query: None,
+                queries,
+            }),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Source {
     pub provider: Vendor,
     pub call_id: String,
-    pub query: Option<String>,
+    #[serde(flatten)]
+    terms: SearchTerms,
     pub url: Option<String>,
     pub title: Option<String>,
     pub snippet: Option<String>,
@@ -232,7 +270,7 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    fn from_item(provider: Vendor, call: &str, query: Option<&str>, item: &Value) -> Self {
+    fn from_item(provider: Vendor, call: &str, terms: Option<&SearchTerms>, item: &Value) -> Self {
         let text = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_owned);
         let (url, snippet, published_at) = match provider {
             Vendor::Zai => (text("link"), text("content"), text("publish_date")),
@@ -247,7 +285,7 @@ impl Source {
         Self {
             provider,
             call_id: call.into(),
-            query: query.map(str::to_owned),
+            terms: terms.cloned().unwrap_or_default(),
             url: url.filter(|u| web_url(u)),
             title: text("title"),
             snippet,
