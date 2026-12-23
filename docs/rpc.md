@@ -94,7 +94,7 @@ The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1
 
 ## Failure reason
 
-`agent_settled` has a `failure` object when `outcome` is `failed`. It is null for every other outcome. Choose the next step from this object. `error` is text for people.
+`agent_settled` has a `failure` object when `outcome` is `failed`. It is null for every other outcome. A search or tool call that fails goes back to the model as an error result, so it is a failure only if it ends the turn. Choose the next step from this object. `error` is text for people.
 
 ```json
 {"type":"agent_settled","outcome":"failed","error":"provider HTTP 429 (insufficient_quota)","failure":{"kind":"quota","httpStatus":429,"providerCode":"insufficient_quota","retryable":false}}

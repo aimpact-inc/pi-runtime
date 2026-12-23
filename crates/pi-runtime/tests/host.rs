@@ -2194,6 +2194,41 @@ async fn failed_turns_report_a_typed_reason() {
 }
 
 #[tokio::test]
+async fn a_summary_request_that_fails_is_the_reason_unless_the_turn_goes_on() {
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["maxRetries"] = json!(1);
+    let mut p = Peer::spawn(&f, false).await;
+    let large = "detailed-history ".repeat(180);
+    let overflow = r#"{"error":{"code":"context_length_exceeded"}}"#;
+    let limited = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+    p.prompt("goal").await;
+    finish(f.request().await.0, &large).await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+
+    p.prompt("second").await;
+    reply(f.request().await.0, 400, overflow).await;
+    reply(f.request().await.0, 429, limited).await;
+    finish(f.request().await.0, "short summary").await;
+    finish(f.request().await.0, &large).await;
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "completed", "{settled}");
+    assert_eq!(settled.get("failure"), Some(&Value::Null));
+
+    p.prompt("third").await;
+    reply(f.request().await.0, 400, overflow).await;
+    for _ in 0..2 {
+        reply(f.request().await.0, 429, limited).await;
+    }
+    let settled = p.wait("agent_settled").await;
+    assert_eq!(settled["outcome"], "failed", "{settled}");
+    assert_eq!(
+        settled["failure"],
+        json!({"kind":"rate_limit","httpStatus":429,"providerCode":"rate_limit_exceeded","retryable":true})
+    );
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn cli_requires_mode_rpc_idle_timeout_proxy_and_search_compaction() {
     let mut f = Fixture::new("openai-completions", "deepseek").await;
     // Missing --mode rpc without --list-models must fail closed.
@@ -3094,6 +3129,9 @@ async fn rejected_coding_plan_handshake_does_not_report_a_search() {
     assert!(body["messages"].is_array());
     finish(socket, "unavailable").await;
     let end = p.wait("agent_settled").await;
+    // The model was told and went on, so the turn has no failure.
+    assert_eq!(end["outcome"], "completed");
+    assert_eq!(end.get("failure"), Some(&Value::Null));
     assert_eq!(end["search"]["executed"], false);
     let usage = p
         .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
@@ -3412,6 +3450,36 @@ async fn a_crash_among_parallel_calls_leaves_only_the_unfinished_to_reconcile() 
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     let asked = |e: &&Value| e["type"] == "external_tool_request";
     assert_eq!(p.seen.iter().filter(asked).count(), 1);
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_writes_among_parallel_calls_give_one_failure() {
+    let f = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&f, false).await;
+    p.ok(json!({"type":"configure_external_tools","tools":[
+        {"name":"look","description":"host read","inputSchema":{"type":"object"},
+            "parallel":true,"replaySafe":true},
+        {"name":"send","description":"host write","inputSchema":{"type":"object"},
+            "parallel":true,"timeoutMs":80}]}))
+        .await;
+    p.prompt("read and send").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![calls(&["send", "look", "send"])]).await;
+    let mut asked = vec![];
+    for _ in 0..3 {
+        asked.push(p.wait("external_tool_request").await);
+    }
+    // Both writes run out of time while the read is still open.
+    p.nth("tool_execution_end", 1).await;
+    p.ok(answer(&asked[1])).await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "failed", "{end}");
+    assert_eq!(end["failure"], json!({"kind":"other","retryable":false}));
+    assert_eq!(end["pendingOperations"].as_array().unwrap().len(), 2);
+    p.ok(json!({"type":"ping"})).await;
+    let settled = |e: &&Value| e["type"] == "agent_settled";
+    assert_eq!(p.seen.iter().filter(settled).count(), 1);
     p.stop().await;
 }
 
