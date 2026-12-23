@@ -2,7 +2,7 @@
 
 A Rust agent process for applications that own their tools and credentials. It streams model replies over JSON Lines, asks the host to execute tools, and records the outcome in a session directory chosen by the host. An application can use the same executable with a local inference server or a provider API.
 
-The executable has no terminal UI, dynamic plugin loader, shell tools, account login or model weights. Search is off unless the host explicitly configures it. The runtime never switches to an external assistant or another search vendor.
+The executable has no terminal UI, dynamic plugin loader, shell tools, account login or model weights. Search is off by default. The host can [prefer native search and authorize a local Magpie gateway or host tool](docs/search.md#native-first-selection) when the endpoint lacks a compatible native tool. Errors never trigger a change of search service.
 
 ## Pick a provider
 

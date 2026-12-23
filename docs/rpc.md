@@ -21,6 +21,7 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `local` | Explicitly permits local HTTP. Local service and gateway presets default to anonymous access only on loopback |
 | `contextWindow`, `maxTokens` | Positive model context and output limits. Magpie may provide these via discovery. Set `maxTokens` below the context window |
 | `compactAt` | Optional estimated input threshold, capped at the available input window |
+| `cacheRetention` | `short` by default, `long` or `none`. See [prompt caching](#prompt-caching) |
 | `sessionDir`, `sessionId` | Absolute host state directory and identifier using 1â€“128 ASCII letters, digits, underscores or hyphens |
 | `systemPrompt`, `skills` | Optional explicit instructions and an array of `{name,content}` entries |
 | `thinking`, `thinkingFormat` | For example `"high"` and `"deepseek"` or `"zai"` on Chat Completions. Set `supportsReasoningEffort` to false for endpoints without that field |
@@ -29,6 +30,32 @@ For model selection before opening a session, use [discovery](providers.md#é€‰æ‹
 | `search` | Optional [provider search contract](search.md) |
 
 Use a fresh session for a different model, protocol, provider, plan or endpoint. Gemini replies keep their original signed model parts in this session, including the order and optional IDs of parallel function calls. Only client function calls reach the host. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
+
+### Prompt caching
+
+A long task repeats its whole history on every request. Vendors bill the repeated prefix at a reduced price when they find it in their cache. The runtime asks for this in the way each vendor documents.
+
+| Route | What the runtime sends |
+| --- | --- |
+| `anthropic-messages` | `cache_control` on the last host tool, the system prompt, the newest input and the end of the previous request |
+| OpenRouter with an `anthropic/` or `qwen/` model | The same marks, and `x-session-id` |
+| `openai-responses` | `prompt_cache_key` |
+| Chat Completions on OpenAI, Azure OpenAI, Kimi, Mistral, Fireworks, Together and Volcengine | `prompt_cache_key` |
+| Chat Completions on xAI | `x-grok-conv-id` |
+| OpenCode Go | `x-session-affinity` |
+| Other Chat Completions routes and Gemini | Nothing. DeepSeek, Z.ai, Qwen and Gemini cache repeated prefixes automatically |
+
+The key is a SHA-256 digest of `sessionId`. Keep the same `sessionId` when reopening a conversation.
+
+`long` keeps Claude's cache for one hour instead of five minutes. It applies to `anthropic`, to `anthropic/` models on OpenRouter, and to gateways and custom endpoints using `anthropic-messages`. Elsewhere it equals `short`. Claude bills a one-hour write at 2 times the input price and a five-minute write at 1.25 times. Choose `long` when a person reads and answers between turns, and `short` for unattended tasks. `none` sends no marks or keys. Vendors that cache automatically still do. Summary requests are never marked, because they are not repeated.
+
+A cache entry matches only an identical prefix, in the order tools, system prompt, messages. The host can keep it intact:
+
+- Register the same tools with the same definitions after a restart. Their order does not matter, because the runtime sorts them by name.
+- Keep `systemPrompt`, `skills` and `appendSystemPrompt` constant within a session. Put the date, open files and other changing facts in the prompt message.
+- A search limit (`maxSearches` or `maxCalls`) or `required` can change the tool list or tool choice after a search. The following request then pays for part or all of the prefix again.
+
+Check `cacheRead` and `cacheWrite` in `request_usage` to see what the vendor reported.
 
 ## Turn lifecycle
 
@@ -59,6 +86,17 @@ When a definition or its schema is refused, no tool of the batch is registered a
 
 `external_tool_request` carries `requestId`, `operationId`, `toolCallId`, `toolName`, `arguments` and `argumentsSha256`. The transport request ID expires with its waiter. The model's tool call ID may repeat. The runtime reserves its own operation ID before execution. The digest covers the JSON argument value with object keys sorted recursively. Store both runtime fields verbatim.
 
+### Parallel tool calls
+
+A model reply can hold several tool calls. By default they run one at a time, in the order the model gave. A tool declared with `"parallel": true` may run beside other parallel tools of the same reply:
+
+- When every call in the reply names a parallel tool, the host receives all the requests without waiting for an answer, up to 64 at a time. Answer them in any order.
+- When any call names a tool without that declaration, or `web_search` or `web_read`, the whole reply runs one at a time.
+
+Match progress and results by `requestId`, and store outcomes by `operationId`. `tool_execution_end` follows completion order. The model always sees the results in the order of its calls. Each result is stored when its call ends. After a crash or an abort only the unfinished calls are pending.
+
+Declare `parallel` for reads. If one call without `replaySafe` times out or ends without a confirmed outcome, the turn stops, and the other running calls stay pending for reconciliation too.
+
 ```json
 {"id":3,"type":"external_tool_progress","requestId":"<requestId>","progress":{"rows":10}}
 {"id":4,"type":"external_tool_response","requestId":"<requestId>","result":{"content":[{"type":"text","text":"committed"}]}}
@@ -70,7 +108,7 @@ The default deadline is 60 seconds. Tool declarations may set `timeoutMs` from 1
 
 ## Restart and write reconciliation
 
-Reopen the same session and register the current authorized tools. Check `ready.pendingOperations` or call `get_pending_operations`. Resolve in returned order. Bind each receipt to the original operation ID, tool name and argument digest. Do not infer success from a missing record.
+Reopen the same session and register the current authorized tools. Check `ready.pendingOperations` or call `get_pending_operations`. Several operations can be pending after [parallel calls](#parallel-tool-calls). Resolve them one by one, in any order. Resuming then issues the ones not yet run one at a time. Bind each receipt to the original operation ID, tool name and argument digest. Do not infer success from a missing record.
 
 ```json
 {"id":5,"type":"resolve_external_tool","operationId":"<operationId>","toolName":"save","argumentsSha256":"<argumentsSha256>","status":"completed","result":{"content":[{"type":"text","text":"committed"}]}}
@@ -86,6 +124,8 @@ Reopen the same session and register the current authorized tools. Check `ready.
 
 The host must implement idempotency in its own system. The runtime cannot atomically commit a mutation made in a separate application. A missing or unverifiable receipt must stop automatic execution.
 
+Reserved searches follow a separate rule. A paid read can finish while the runtime is offline. The runtime records the reservation before dispatch and will never replay it automatically. Use `resume_pending` with the same search grant and limit. `resolve_external_tool` cannot replace a reserved search with an invented result. A changed grant is allowed on a new turn. Interrupted searches keep their request ID and unknown usage. A hard limit with unresolved usage stops further capped requests. If the host reports multiple searches on a single grant, the turn fails. The runtime records the overrun and closes the remaining undispatched operations in that batch as errors. Restarting cannot authorize those writes.
+
 ## Search outcome
 
 Every `agent_settled` frame includes a `search` object. Read it together with the turn outcome and [search events](search.md#evidence).
@@ -94,8 +134,45 @@ Every `agent_settled` frame includes a `search` object. Read it together with th
 {"enabled":true,"executed":true,"sourceCount":0}
 ```
 
-This example describes a completed search that returned no sources. `enabled` records the session setting after applying a zero cap. `executed` reflects recorded searches for the turn. `sourceCount` counts source records, including repeats and entries with missing URLs. Verify each displayed link against its source record. A failed or interrupted call cannot substantiate an answer.
+This example describes a completed search without structured results. `enabled` reflects the session setting after applying a zero cap. `executed` records execution evidence, including a provider-reported overrun on a failed turn. A provider that reports a search after its grant is exhausted stops the turn before dependent host calls can run. `sourceCount` counts records, including repeats, missing URLs and unverified Magpie results. It does not count verified citations.
+
+A client-side `search_completed` event is published after the tool result is committed to the session. A cancelled or failed client search ends with `search_failed` and can be paired with its start using `attemptId` and `callId`. MCP initialization and tool discovery consume a reservation but contribute no observed query. If they fail, search usage stays unknown.
+
+The live list is at `search_sources.data.sources`. For Magpie, read the same list from the `web_search` tool result at `get_messages.data.messages[].details.search.sources` after restart. A compacted group preserves its records at `messages[].sources` on the summary. Match the attempt and call IDs to the original search. A result can have the following fields.
+
+```json
+{
+  "provenance": "magpieMcpText",
+  "verified": false,
+  "route": "gateway",
+  "provider": "codex",
+  "attemptId": "<attemptId>",
+  "callId": "<callId>",
+  "query": "Rust 1.85.0 release",
+  "title": "Announcing Rust 1.85.0 and Rust 2024 | Rust Blog",
+  "url": "https://blog.rust-lang.org/releases/1.85.0/",
+  "snippet": null,
+  "publishedAt": null
+}
+```
+
+Show these as gateway search results. Only the separate `search_citations` event carries provider citation positions and matching status. A failed or interrupted call cannot substantiate an answer.
 
 ## Usage
 
 `request_usage` identifies a physical attempt by `turnId` and `attemptId`. Missing vendor fields are null. Each cumulative stream update replaces the prior value for that field. Cache and reasoning counters preserve the vendor's inclusion rules. The runtime never adds them blindly to a reported total. `turn_usage` and `get_usage` report each known subtotal and the number of contributing requests with an unknown value. Use `get_state` and `get_messages` to inspect the current session. Current text deltas and history projections exclude private replay signatures.
+
+For a search-capable request, `usage.search` identifies its route and transport. `turn_usage.usage.searchActivity` and `get_usage` expose the same evidence by attempt ID after compaction or restart. An in-flight or interrupted request keeps its route and null observation counts.
+
+| Field | Meaning |
+| --- | --- |
+| `search.protocolProvider` | The requested model protocol adapter. It does not establish who searched |
+| `search.executor` | The direct provider, the executor in a host receipt, or the sole successful service identified by Magpie. Null if unknown or mixed |
+| `search.observedCalls` | Distinct search operations observed in the model stream or a runtime tool invocation. A single operation can contain several queries |
+| `search.reportedSearches` | Search count explicitly supplied in usage or a host receipt. Missing stays null |
+| `searchAttempts` | [DeepSeek Messages](https://api-docs.deepseek.com/zh-cn/guides/anthropic_api/) `web_search_requests`, which can include refusals, failed searches and empty results. On this route `searches` uses `tool_search`, the count with nonempty results |
+| `searchDispatches` | Per-turn client-side search reservations, including interrupted attempts. This counter enforces Magpie `maxCalls` |
+| `gatewaySearchRequests` | Per-turn subtotal of exactly correlated upstream request rows, including failed requests. A missing or incomplete ledger contributes an unknown request |
+| `search.upstreamRequests` | Individual gateway rows with provider and HTTP status. Model rows can include `model` and Magpie's `ledgerTokens`. `costUsd` appears only for priced rows. These numbers are separate from the primary model totals |
+
+For local Magpie, the runtime sends a fresh attempt ID as `X-Magpie-Session` and queries the same origin's [request ledger](https://github.com/yetone/magpie/blob/v0.1.7041/internal/usage/ledger.go). Only exact session matches for `web_search` count. Tool wrappers, client reports, log imports and unrelated calls are excluded. A missing, partial or inaccessible ledger leaves attribution unknown. No account, credential label, query text or ledger error is copied into usage. One MCP call, one upstream request, one billable query and one returned URL are distinct units.

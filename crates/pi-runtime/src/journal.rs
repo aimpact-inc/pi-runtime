@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY, turn TEXT NOT NULL, kind TEXT NOT NULL, usage TEXT
 );
 CREATE INDEX IF NOT EXISTS by_turn ON requests(turn);
+CREATE TABLE IF NOT EXISTS search_grants (
+  turn TEXT PRIMARY KEY, digest TEXT NOT NULL, route TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS queue (
   seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
 );
@@ -78,6 +81,12 @@ CREATE TABLE IF NOT EXISTS turn_state (
 );
 INSERT OR IGNORE INTO turn_state (id) VALUES (1);
 ";
+
+impl Operation {
+    pub(crate) fn is_search(&self) -> bool {
+        matches!(self.tool_name.as_str(), "web_search" | "web_read")
+    }
+}
 
 fn db_error(_: rusqlite::Error) -> String {
     "session transaction failed; operation state not confirmed".into()
@@ -191,24 +200,43 @@ impl Journal {
         })
     }
 
+    pub(crate) fn pending_call(
+        &self,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> Result<Operation> {
+        self.pending()?
+            .into_iter()
+            .find(|op| op.tool_call_id == call_id)
+            .filter(|op| op.tool_name == name && op.arguments_sha256 == digest(args))
+            .ok_or_else(|| "tool does not match the pending operation".into())
+    }
+
     pub(crate) fn reserve_dispatch(&self, op: &Operation) -> Result<()> {
-        self.transaction(|tx| {
-            let changed = tx.execute(
-                "UPDATE operations SET dispatched=1 WHERE operation_id=? AND tool=? AND digest=? AND dispatched=0 AND ordinal=(SELECT min(ordinal) FROM operations)",
-                params![op.operation_id, op.tool_name, op.arguments_sha256],
-            )?;
-            if changed != 1 {return Err("operation is not authorized for dispatch".into());}
-            Ok(())
-        })
+        self.transaction(|tx| Self::mark_dispatched(tx, op))
+    }
+
+    pub(crate) fn mark_dispatched(tx: &Transaction<'_>, op: &Operation) -> Result<()> {
+        let changed = tx.execute(
+            "UPDATE operations SET dispatched=1 WHERE operation_id=? AND tool=? AND digest=? AND dispatched=0",
+            params![op.operation_id, op.tool_name, op.arguments_sha256],
+        )?;
+        if changed != 1 {
+            return Err("operation is not authorized for dispatch".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn authorize_replay(&self, op: &Operation) -> Result<()> {
         self.transaction(|tx| {
             let changed = tx.execute(
-                "UPDATE operations SET dispatched=0 WHERE operation_id=? AND tool=? AND digest=? AND ordinal=(SELECT min(ordinal) FROM operations)",
+                "UPDATE operations SET dispatched=0 WHERE operation_id=? AND tool=? AND digest=?",
                 params![op.operation_id, op.tool_name, op.arguments_sha256],
             )?;
-            if changed != 1 {return Err("no matching pending operation".into());}
+            if changed != 1 {
+                return Err("no matching pending operation".into());
+            }
             Ok(())
         })
     }
@@ -226,29 +254,35 @@ impl Journal {
                     return Err("queued input already consumed".into());
                 }
             }
+            // An operation's ordinal is the place its result takes in the history.
+            // Results are committed as they arrive and still read in model order.
+            let mut seq: Option<i64> = None;
+            let mut calls = vec![];
             match message {
                 AgentMessage::Assistant(a) if !matches!(a.stop_reason, StopReason::Aborted|StopReason::Error|StopReason::Length) => {
                     if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
                         return Err("unresolved tool operation".into());
                     }
-                    for block in &a.content {
-                        if let Content::ToolCall(call) = block {
-                            tx.execute("INSERT INTO operations(operation_id, tool_call, tool, args, digest, safe) VALUES (?,?,?,?,?,?)",
-                                params![id(),call.id,call.name,serde_json::to_string(&call.arguments)?,digest(&call.arguments),safe(&call.name)])?;
-                        }
-                    }
+                    calls.extend(a.content.iter().filter_map(|block| match block {
+                        Content::ToolCall(call) => Some(call),
+                        _ => None,
+                    }));
                 }
                 AgentMessage::ToolResult(r) => {
-                    let changed = tx.execute("DELETE FROM operations WHERE tool_call=? AND tool=? AND ordinal=(SELECT min(ordinal) FROM operations)",
-                        params![r.tool_call_id,r.tool_name])?;
-                    if changed != 1 {
-                        return Err("unexpected or out-of-order tool result".into());
+                    seq = tx.query_row("DELETE FROM operations WHERE tool_call=? AND tool=? RETURNING ordinal",
+                        params![r.tool_call_id,r.tool_name], |row| row.get(0)).optional()?;
+                    if seq.is_none() {
+                        return Err("unexpected tool result".into());
                     }
                 }
                 _ => {}
             }
-            tx.execute("INSERT INTO messages(body,metadata) VALUES (?,?)",
-                params![serde_json::to_string(message)?,serde_json::to_string(metadata)?])?;
+            tx.execute("INSERT INTO messages(seq,body,metadata) VALUES (?,?,?)",
+                params![seq,serde_json::to_string(message)?,serde_json::to_string(metadata)?])?;
+            for (ordinal, call) in (tx.last_insert_rowid() + 1..).zip(calls) {
+                tx.execute("INSERT INTO operations(ordinal, operation_id, tool_call, tool, args, digest, safe) VALUES (?,?,?,?,?,?,?)",
+                    params![ordinal,id(),call.id,call.name,serde_json::to_string(&call.arguments)?,digest(&call.arguments),safe(&call.name)])?;
+            }
             Ok(())
         })
     }
@@ -293,6 +327,27 @@ impl Journal {
         })
     }
 
+    pub(crate) fn check_search_grant(
+        &self,
+        turn: &str,
+        search: Option<&crate::search::SearchConfig>,
+    ) -> Result<()> {
+        let expected = search.map(|s| digest(&serde_json::json!(s)));
+        self.transaction(|tx| {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT digest FROM search_grants WHERE turn=?",
+                    [turn],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if expected != stored {
+                return Err("resume requires the original search grant and limit".into());
+            }
+            Ok(())
+        })
+    }
+
     // Commit the opening input with its turn before the controller receives
     // acceptance. A queued prompt can never disappear between these writes.
     pub(crate) fn begin_prompt(
@@ -300,6 +355,7 @@ impl Journal {
         turn: &str,
         content: rpi_ai::UserContent,
         queued: Option<&str>,
+        config: &crate::config::Config,
     ) -> Result<()> {
         let user = AgentMessage::User(rpi_ai::UserMessage {
             role: rpi_ai::types::UserRole,
@@ -313,6 +369,16 @@ impl Journal {
             )? != 1
             {
                 return Err("another turn is pending".into());
+            }
+            if let Some(search) = &config.search {
+                tx.execute(
+                    "INSERT INTO search_grants(turn,digest,route) VALUES (?,?,?)",
+                    params![
+                        turn,
+                        digest(&serde_json::json!(search)),
+                        serde_json::to_string(&search.route(config))?
+                    ],
+                )?;
             }
             if let Some(qid) = queued {
                 if tx.execute("DELETE FROM queue WHERE id=? AND kind='followUp'", [qid])? != 1 {

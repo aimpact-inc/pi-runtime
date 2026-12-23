@@ -16,7 +16,7 @@ use jsonschema::JSONSchema;
 use rpi_agent::{
     agent_tool::AgentTool,
     error::AgentError,
-    types::{AgentToolResult, ToolResultPartial},
+    types::{AgentToolResult, ToolExecutionMode, ToolResultPartial},
 };
 use rpi_ai::types::{Schema, Tool};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,9 @@ pub struct ExternalToolDefinition {
     pub input_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// May run at the same time as other parallel tools of one model reply.
+    #[serde(default)]
+    pub parallel: bool,
 }
 
 /// The backend owns any resources it creates and must honor cancellation.
@@ -438,6 +441,7 @@ struct ExternalTool {
     schema: Tool,
     validator: Result<JSONSchema, AgentError>,
     timeout: Duration,
+    parallel: bool,
     backend: Arc<dyn ExternalToolBackend>,
 }
 
@@ -463,6 +467,7 @@ pub fn create_external_tool(
                 .timeout_ms
                 .unwrap_or(DEFAULT_EXTERNAL_TOOL_TIMEOUT_MS),
         ),
+        parallel: definition.parallel,
         backend,
     })
 }
@@ -474,6 +479,13 @@ impl AgentTool for ExternalTool {
     }
     fn label(&self) -> &str {
         &self.schema.name
+    }
+    fn execution_mode(&self) -> ToolExecutionMode {
+        if self.parallel {
+            ToolExecutionMode::Parallel
+        } else {
+            ToolExecutionMode::Sequential
+        }
     }
 
     async fn execute(
@@ -519,6 +531,7 @@ mod tests {
             description: "Real external tool".into(),
             input_schema: json!({"type":"object", "properties":{"value":{"type":"integer"}}, "required":["value"], "additionalProperties":false}),
             timeout_ms: None,
+            parallel: false,
         }
     }
 

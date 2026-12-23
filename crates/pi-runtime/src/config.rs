@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Explicit host input only. No discovery of cwd, provider files or shell state.
-use crate::{catalog, search::SearchConfig, Result};
+use crate::{cache::CacheRetention, catalog, search::SearchConfig, Result};
 use rpi_ai::model::{OpenaiCompletionsCompat, OpenaiThinkingFormat};
 use rpi_ai::providers::{
     anthropic::AnthropicProvider, openai_completions::OpenAiCompletionsProvider,
@@ -64,6 +64,8 @@ pub(crate) struct Config {
     pub thinking: Option<ThinkingLevel>,
     pub thinking_format: Option<OpenaiThinkingFormat>,
     pub supports_reasoning_effort: Option<bool>,
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
     pub compact_at: Option<u64>,
     pub token_limit: Option<u64>,
     pub max_retries: Option<u32>,
@@ -88,7 +90,7 @@ pub(crate) struct Skill {
 pub(crate) struct Target {
     pub model: Model,
     pub provider: Arc<dyn Provider>,
-    pub client: reqwest::Client,
+    pub search_client: reqwest::Client,
     pub config: Config,
     pub key: Option<SecretKey>,
 }
@@ -258,6 +260,13 @@ impl Config {
                 _ => {}
             }
         }
+        // Requests are not stored, so the vendor must return its reasoning for
+        // the next request to repeat it. xAI reasons without being asked.
+        if self.api == Api::OpenaiResponses
+            && (self.provider == "xai" || self.thinking.is_some_and(|t| t != ThinkingLevel::Off))
+        {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
     }
 
     pub(crate) fn prompt(&self) -> String {
@@ -271,7 +280,10 @@ impl Config {
     pub(crate) fn bind(self, key: Option<SecretKey>) -> Result<Target> {
         if key.is_none()
             && self.search.as_ref().is_some_and(|config| {
-                config.mode != crate::search::Mode::Native && config.max_searches != Some(0)
+                matches!(
+                    config.mode,
+                    crate::search::Mode::Independent | crate::search::Mode::CodingPlan
+                ) && config.max_searches != Some(0)
             })
         {
             return Err("independent search needs an explicitly supplied credential".into());
@@ -386,11 +398,24 @@ impl Config {
             _ => return Err("unsupported provider".into()),
         };
         drop(plain_key);
+        // Loading native roots can outlast a short ledger lookup. Prepare the
+        // client at startup and never route loopback queries via a model proxy.
+        let search_client = if (self.proxy_url.is_some() || self.use_system_proxy)
+            && self
+                .search
+                .as_ref()
+                .and_then(|s| s.magpie_origin(&self))
+                .is_some()
+        {
+            http_client()?
+        } else {
+            client
+        };
         Ok(Target {
             provider,
             model,
             config: self,
-            client,
+            search_client,
             key,
         })
     }

@@ -232,7 +232,10 @@ impl ExternalTools {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(AgentError::Abort)?;
-        let request = self.broker.register().map_err(AgentError::Tool)?;
+        let request = self
+            .broker
+            .register(operation.map(|op| op.operation_id.as_str()))
+            .map_err(AgentError::Tool)?;
         let mut close = CloseRequest {
             writer: writer.clone(),
             id: request.id.clone(),
@@ -243,6 +246,9 @@ impl ExternalTools {
             event["operationId"] = json!(op.operation_id);
             event["argumentsSha256"] = json!(op.arguments_sha256);
             event["toolCallId"] = json!(op.tool_call_id);
+            if op.is_search() {
+                event["search"] = json!({"route":"host","maxSearches":1});
+            }
         }
         if event.to_string().len() + 1 > super::protocol::MAX_FRAME_BYTES {
             close.close_async().await;
