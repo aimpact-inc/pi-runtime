@@ -2348,20 +2348,50 @@ async fn a_stream_that_ends_early_is_a_connection_failure_on_every_protocol() {
     }
 
     // The provider said why before it closed the stream.
-    let f = Fixture::new("openai-completions", "local").await;
-    let mut p = Peer::spawn(&f, false).await;
-    p.prompt("hi").await;
-    let body = format!(
+    let error = format!(
         "data: {}\n\n",
         json!({"error":{"code":"insufficient_quota"}})
     );
-    cut(f.request().await.0, &body, true).await;
-    let end = p.wait("agent_settled").await;
-    assert_eq!(
-        end["failure"],
-        json!({"kind":"quota","providerCode":"insufficient_quota","retryable":false})
-    );
-    p.stop().await;
+    let stop = format!("data: {}\n\n", chunk(json!({}), json!("network_error")));
+    for body in [error.clone(), error + &stop] {
+        let f = Fixture::new("openai-completions", "local").await;
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("hi").await;
+        cut(f.request().await.0, &body, true).await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(
+            end["failure"],
+            json!({"kind":"quota","providerCode":"insufficient_quota","retryable":false}),
+            "{body}: {end}"
+        );
+        p.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_json_answer_to_a_stream_request_is_read_and_not_repeated() {
+    let quota = json!({"kind":"quota","providerCode":"insufficient_quota","retryable":false});
+    let error = json!({"error":{"code":"insufficient_quota","message":"no credit"}});
+    // Pretty-printed, because an SSE decoder reads line by line.
+    let error = serde_json::to_string_pretty(&error).unwrap();
+    let answer = json!({"choices":[{"message":{"content":"complete"}}]}).to_string();
+    let other = json!({"kind":"other","retryable":false});
+    for (api, body, failure) in [
+        ("openai-completions", &error, &quota),
+        ("openai-responses", &error, &quota),
+        ("anthropic-messages", &error, &quota),
+        ("google-generative-ai", &error, &quota),
+        ("openai-completions", &answer, &other),
+    ] {
+        let f = Fixture::new(api, "local").await;
+        let mut p = Peer::spawn(&f, false).await;
+        p.prompt("hi").await;
+        respond(f.request().await.0, 200, "application/json", body).await;
+        let end = p.wait("agent_settled").await;
+        assert_eq!(&end["failure"], failure, "{api}: {end}");
+        assert_eq!(retries(&p), 0);
+        p.stop().await;
+    }
 }
 
 #[tokio::test]

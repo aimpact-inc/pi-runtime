@@ -14,6 +14,7 @@
 
 use crate::error::AiError;
 use crate::providers::anthropic::json_parse::parse_json_with_repair;
+use crate::providers::request::HTTP_ERROR_BODY_LIMIT;
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
 use std::time::Instant;
@@ -127,9 +128,28 @@ pub struct SseEventStream {
     idle_timeout: Option<std::time::Duration>,
     last_bytes_at: tokio::time::Instant,
     done: bool,
+    started: bool,
+    document: Option<Vec<u8>>,
     diagnostics_started: Option<Instant>,
     diagnostics_first_event_ns: Option<u64>,
     diagnostics_event_count: u64,
+}
+
+/// A complete document is no interruption. The request must not be repeated
+/// for it, unless its error says so.
+fn document_error(document: Vec<u8>) -> AiError {
+    let is_error = serde_json::from_slice::<serde_json::Value>(&document)
+        .is_ok_and(|v| v.get("error").is_some_and(|error| !error.is_null()));
+    if is_error {
+        AiError::Provider {
+            code: "error".into(),
+            message: String::from_utf8_lossy(&document).into_owned(),
+        }
+    } else {
+        AiError::Sse {
+            message: "the provider answered with a JSON document instead of a stream".into(),
+        }
+    }
 }
 
 impl SseEventStream {
@@ -144,6 +164,8 @@ impl SseEventStream {
             idle_timeout: Some(crate::provider::DEFAULT_STREAM_IDLE_TIMEOUT),
             last_bytes_at: tokio::time::Instant::now(),
             done: false,
+            started: false,
+            document: None,
             diagnostics_started: None,
             diagnostics_first_event_ns: None,
             diagnostics_event_count: 0,
@@ -177,6 +199,22 @@ impl SseEventStream {
     /// emitting an agent event.
     pub fn diagnostics_event_count(&self) -> u64 {
         self.diagnostics_event_count
+    }
+
+    /// Some providers answer a stream request with one JSON document and HTTP
+    /// 200. No line of an SSE body starts with a brace, so the first byte tells.
+    fn keep_document(&mut self, chunk: &[u8]) {
+        if !self.started {
+            let Some(first) = chunk.iter().find(|byte| !byte.is_ascii_whitespace()) else {
+                return;
+            };
+            self.started = true;
+            self.document = (*first == b'{').then(Vec::new);
+        }
+        if let Some(document) = &mut self.document {
+            let room = HTTP_ERROR_BODY_LIMIT - document.len();
+            document.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
     }
 
     fn record_diagnostic_event(&mut self, event: ServerSentEvent) -> ServerSentEvent {
@@ -258,6 +296,9 @@ impl SseEventStream {
                     }
                 }
                 let flushed = self.state.flush();
+                if let (None, Some(document)) = (&flushed, self.document.take()) {
+                    return Err(document_error(document));
+                }
                 return Ok(self.record_diagnostic_option(flushed));
             }
 
@@ -336,6 +377,7 @@ impl SseEventStream {
                     if !chunk.is_empty() {
                         self.last_bytes_at = tokio::time::Instant::now();
                     }
+                    self.keep_document(&chunk);
                     self.chunk = chunk;
                 }
             }
@@ -486,6 +528,8 @@ mod tests {
             idle_timeout: Some(std::time::Duration::from_secs(5)),
             last_bytes_at: tokio::time::Instant::now(),
             done: false,
+            started: false,
+            document: None,
             diagnostics_started: None,
             diagnostics_first_event_ns: None,
             diagnostics_event_count: 0,

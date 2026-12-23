@@ -609,7 +609,8 @@ impl ProviderExchange for Exchange {
             Some("network_error") => Some(Fault::Connection),
             _ => None,
         };
-        if let (Some(stop), Some(fault)) = (stop, fault) {
+        // An error that the provider reported says more than the stop reason.
+        if let (Some(stop), Some(fault), None) = (stop, fault, state.fault) {
             state.code = Some(stop.into());
             state.reason = Some(format!("provider stopped ({stop})"));
             state.fault = Some(fault);
