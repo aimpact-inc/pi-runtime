@@ -82,7 +82,27 @@ Every `agent_settled` frame includes a `search` object. Read it together with th
 {"enabled":true,"executed":true,"sourceCount":0}
 ```
 
-This example can describe a completed search with no matches or a text-only result from Magpie. Neither supplies structured source records. `enabled` records the session setting after applying a zero cap. `executed` reflects recorded searches for the turn. `sourceCount` counts source records, including repeats and entries with missing URLs. Verify each displayed link against its source record. A failed or interrupted call cannot substantiate an answer.
+This example describes a completed search without structured results. `enabled` reflects the session setting after applying a zero cap. `executed` records searches performed during the turn. `sourceCount` counts records, including repeats, missing URLs and unverified Magpie results. It does not count verified citations.
+
+The live list is at `search_sources.data.sources`. For Magpie, read the same list from the `web_search` tool result at `get_messages.data.messages[].details.search.sources` after restart. A compacted group preserves its records at `messages[].sources` on the summary. Match the attempt and call IDs to the original search. A result can have the following fields.
+
+```json
+{
+  "provenance": "magpieMcpText",
+  "verified": false,
+  "route": "gateway",
+  "provider": "codex",
+  "attemptId": "<attemptId>",
+  "callId": "<callId>",
+  "query": "Rust 1.85.0 release",
+  "title": "Announcing Rust 1.85.0 and Rust 2024 | Rust Blog",
+  "url": "https://blog.rust-lang.org/releases/1.85.0/",
+  "snippet": null,
+  "publishedAt": null
+}
+```
+
+Show these as gateway search results. Only the separate `search_citations` event carries provider citation positions and matching status. A failed or interrupted call cannot substantiate an answer.
 
 ## Usage
 

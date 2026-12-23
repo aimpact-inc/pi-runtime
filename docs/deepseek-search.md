@@ -1,8 +1,22 @@
 # DeepSeek 原生搜索与网关
 
-2026-12-23。分开记录模型服务、搜索执行方和用量。模型与付费凭据均由 Magpie 0.1.7041 管理。以下线上观测来自搜索限额修复前的版本，未将官方 Key 交给 runtime 直连。
+2026-12-23。分开记录模型服务、搜索执行方和用量。模型与付费凭据均由 Magpie 0.1.7041 管理，未将官方 Key 交给 runtime 直连。
+
+## Magpie MCP 结构化来源复测
+
+使用 [deec827](https://github.com/aimpact-inc/pi-runtime/commit/deec827639c3c2660d6e77fa861ffad5f1be2568) 的 macOS release 版，在 `opencode-go/deepseek-v4.1-flash` 的 Chat Completions 路线上复测。指定 `mode: "auto"`、`independentReason: "notSupported"`、`required: true` 和 `fallback: {"type":"magpie","maxCalls":1}`。要求检索 Rust 1.85.0 发布公告，提示词与工具查询均不含网址。
+
+| 检查项 | 观测 |
+| --- | --- |
+| 旧回包离线回放 | 同一份 7,275 字符的 Magpie 原文，在旧版返回 0 条结构化来源。新版还原 6 对标题和网址，未误收摘要中的社区链接 |
+| 同一路线再次在线查询 | 1 次 MCP 派发。用请求 ID 关联到 1 条 Codex 搜索记录，HTTP 200。2 次 DeepSeek 模型请求共 3,054 tokens。搜索计费次数未报告 |
+| 来源与回答 | 6 条标题和网址均按本次原文顺序保留。模型逐字使用了[首条网址](https://blog.rust-lang.org/releases/1.85.0/)，打开后跳转到 [Rust 官方公告](https://blog.rust-lang.org/2025/02/20/Rust-1.85.0/)，标题及日期相符 |
+| 来源与引用分离 | 6 条均标为 `route: "gateway"`、`provider: "codex"`、`provenance: "magpieMcpText"` 和 `verified: false`，未发出 `search_citations`。独立打开链接不改变这些标记 |
+| 持久化 | `search_sources.data.sources` 与重启后工具结果内的 `details.search.sources` 完全一致。`get_usage` 与回合汇总一致。压缩后保留来源和标记通过本地子进程测试 |
 
 ## 同一网关的不同线路
+
+以下对照来自搜索限额修复前的版本。
 
 | 模型与协议 | 实际观测 |
 | --- | --- |
@@ -38,6 +52,7 @@ Magpie 对[付费与免费线路](https://github.com/yetone/magpie/blob/v0.1.704
 
 ```sh
 cargo test -p pi-runtime --locked --test host deepseek_
+cargo test -p pi-runtime --locked -- magpie_mcp_isolated search::magpie
 ```
 
 [子进程测试](../crates/pi-runtime/tests/host.rs)使用合成事件。每次 `step_reasoning_done` 划定一个步骤，早先的步骤留在原始 `server_tool_calls` 中，下一轮顶层只携带最后一步的 `reasoning_content`。多个查询词原序保存在 `queries`，单个保存在 `query`。只有开始事件或缺少对应历史的搜索会使回合失败。以上修复作用于已收到的搜索流，无法让上游凭空执行搜索。

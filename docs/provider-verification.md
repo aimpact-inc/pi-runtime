@@ -2,7 +2,7 @@
 
 ## 原生优先与 Magpie MCP
 
-2026-12-23（UTC+8）。[代码与测试 754e33c](https://github.com/aimpact-inc/pi-runtime/commit/754e33c818cd984350df46117d5270b70fbd7ca9) 的 `crates` 树为 `4a8fad91e30f37713696f177e9318801f7f1f415`。在 macOS arm64、Windows x64 MSVC 和 Linux arm64 Debian Bookworm 上手动运行 `cargo test --workspace --locked`，每个平台 581 项通过，0 项失败，1 项上游文档示例按原配置忽略。包含 49 项宿主 RPC 集成测试。未启动 CI。
+2026-12-23（UTC+8）。[代码与测试 deec827](https://github.com/aimpact-inc/pi-runtime/commit/deec827639c3c2660d6e77fa861ffad5f1be2568) 的 `crates` 树为 `3ba099c2feb0e9680885ca1deab59180a7b3285e`。在 macOS arm64、Windows x64 MSVC 和 Linux arm64 Debian Bookworm 上手动运行 `cargo test --workspace --locked`，每个平台 583 项通过，0 项失败，1 项上游文档示例按原配置忽略。包含 49 项宿主 RPC 集成测试。未启动 CI。
 
 | 实验 | 结果与范围 |
 | --- | --- |
@@ -12,7 +12,7 @@
 | 实际执行方 | 本地模拟 SearXNG 和模型代搜分别通过。后者单独保留输入 10、输出 12 的网关记录。把模型转发和搜索放在同一实例也通过。MCP 外层记录没有重复计入，纯文本中的 URL 没有被列为已核实来源 |
 | 宿主和恢复 | 单次授权只派发 1 个宿主搜索请求。回执前结束进程，恢复后用量保持未知，未重搜。修改进行中回合的额度不能恢复。普通宿主写入回执仍按原规则处理 |
 
-以上搜索验证使用隔离的回环上游。此前的真实路由观察见 [DeepSeek 对照](deepseek-search.md)，未因此新增付费查询。服务商的真实价格、计量单位和账号授权仍由其账单及产品配置决定。
+以上实验使用回环服务。另在实际的 [OpenCode Go DeepSeek 线路](deepseek-search.md#magpie-mcp-结构化来源复测)做了一次付费回合。Magpie 账本中有 1 次 Codex 搜索，运行时返回 6 条结构化来源，未生成原生引用。上游未报告搜索计费次数或价格。
 
 ```sh
 cargo fmt --all --check
@@ -23,7 +23,7 @@ cargo test --workspace --locked
 cargo build --release --locked -p pi-runtime
 ```
 
-以上命令在 macOS 通过。额外的全仓严格 Clippy 在 `rpi-ai` 报错。与主线 `77ea11f` 按文件、规则、消息和主诊断源码比对，lib 30 条和 lib test 58 条均无新增。搜索改动未更改依赖、锁文件或许可清单。
+以上命令在 macOS 通过。额外的全仓严格 Clippy 在 `rpi-ai` 报错。与主线 `339dbed` 按文件、规则、消息和主诊断源码比对，lib 30 条和 lib test 58 条均无新增。搜索改动未更改依赖、锁文件或许可清单。
 
 ## 原有模型目录验收
 
@@ -49,7 +49,7 @@ cargo build --release --locked -p pi-runtime
 | 场景 | 结果 |
 | --- | --- |
 | Magpie 0.1.7041 的 `/v1/models` | 当次读取 42 个模型。33 个可由目录选择协议，另 9 个路由组和自动路由需显式 `api`。该数字随用户启用的模型而变 |
-| OpenCode Go 的 DeepSeek V4.1 Flash | 工具回合通过。原生搜索未取得服务端执行证据。见[分层对照](deepseek-search.md) |
+| OpenCode Go 的 DeepSeek V4.1 Flash | 工具回合通过。原生搜索未取得服务端执行证据。后续的 [独立 Magpie MCP 测试](deepseek-search.md#magpie-mcp-结构化来源复测)记录了网关代搜 |
 | Claude Haiku 5.5，经 Messages | 工具回合通过。搜索与工具共用测试返回 9 条带 URL 的来源，宿主匹配一次原始 URL 并回传随机验证码，模型回传正确 |
 | GPT-6 Luna，经 Responses | 工具回合通过。同一验证方法返回 12 条带 URL 的来源。使用强制搜索，未设置该线路拒绝的硬上限 |
 | Grok 4.7，经 Responses | 发出一次宿主工具调用，续答遇到上游订阅额度限制，未通过完整回合验收 |

@@ -74,6 +74,8 @@ pi-runtime --mode rpc --host-config /absolute/path/session.json
 
 `maxCalls` 限制每回合从 runtime 发出的 MCP 调用次数。一次调用可能让 Magpie 查询多家服务。要求上游最多搜一次时，使用 `maxSearches: 1`。Magpie 无法保证该限制，运行时会在请求前拒绝。模型端口变化时单独设置顶层 `baseUrl`，搜索地址用 `fallback.baseUrl`。两者的凭据互不传递。
 
+宿主可从 `search_sources.data.sources` 读取代搜结果的标题和网址。按 `provenance: "magpieMcpText"` 和 `verified: false` 显示为“网关搜索结果”。与厂商的 `search_citations` 分开展示。即使最终回答逐字使用某条网址，也保留该来源的原始标记。
+
 Magpie 负责选择搜索服务和账号，运行时不会启用或修改 Magpie 的设置。启用前需确认查询可以交给这些服务。授权、宿主自有搜索的回执和计量见[搜索配置](search.md#native-first-selection)。
 
 ## CC Switch

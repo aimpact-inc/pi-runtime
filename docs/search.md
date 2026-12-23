@@ -25,7 +25,9 @@ The MCP origin defaults to `http://127.0.0.1:3425`. Set `fallback.baseUrl` to an
 
 Magpie decides which search APIs or models it contacts. [Multiple APIs and retries](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search_api.go) are possible. `fallback.maxCalls` caps runtime dispatches to MCP per turn. Magpie's `count` controls result count. Neither controls upstream billable searches. `maxSearches: 1` on a delegated Magpie route fails before inference. Use an enforceable native endpoint or the single-call host contract for a hard cap. `maxSearches: 0` always hides search tools.
 
-Magpie 0.1.7041 returns text. The model receives it as `untrustedWebData`. The runtime leaves structured sources empty and never extracts verified citations from text. The text can inform a response, but an application that requires verified links must still enforce that requirement.
+Magpie 0.1.7041 returns text. The model receives the original text as `untrustedWebData`. The host receives structured titles and links from two Magpie formats, the [numbered result headings](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search_api.go#L452-L466) and the [final Sources list](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search.go#L1342-L1372). The parser preserves order and exact addresses, including query strings and fragments. It excludes prose, snippet links and invalid or credential-bearing URLs. If neither format matches, the source array stays empty.
+
+Each extracted record carries `route: "gateway"`, `provenance: "magpieMcpText"` and `verified: false`. The provider comes from the correlated ledger and can be null. Snippets and publication dates stay null. The runtime generates no citation spans from these records. A matching link in the final answer does not change their status.
 
 ### Host search
 
@@ -113,7 +115,9 @@ The host profile registers `web_search` with a `query` parameter and, when allow
 
 Consume `search_started`, `search_sources`, `search_completed`, `search_failed` and `search_citations` events. Correlate requests by turn, attempt and call. A configured tool is not proof of execution. A completed call can yield zero results. On the Responses protocol a search call must itself reach `completed`. If only the assistant finishes, the runtime emits `search_failed` for the unfinished call and leaves its unreported usage unknown. See the [turn summary](rpc.md#search-outcome) and [tested combinations](verification.md#模型与搜索).
 
-Sources include the route, attempt ID, provider when established, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. One query is reported in `query`. A batch uses `queries` in provider order and leaves `query` null. See the [DeepSeek relay and replay checks](deepseek-search.md). Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. Plain text URLs are not evidence. The host owns final display and review.
+Use `provenance` to identify where a source came from. `providerResponse` identifies provider-protocol evidence, including responses via a model gateway. `hostReceipt` identifies a host-supplied search result. `magpieMcpText` identifies a result extracted from gateway text. Use the route and executor fields separately to identify the service.
+
+Sources include the route, attempt ID, provider when established, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. One query is reported in `query`. A batch uses `queries` in provider order and leaves `query` null. See the [DeepSeek relay and replay checks](deepseek-search.md). Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. A URL in free text does not establish a verified citation. The host owns final display and review.
 
 Gemini grounding offsets have `unit: "utf8Bytes"` and refer to the original part. Use the supplied chunk indices for attribution. The optional `search_entry_point` event and saved `searchEntryPoint` hold provider-supplied content subject to Google's display requirements. Treat this content as untrusted and isolate it from application scripts.
 
