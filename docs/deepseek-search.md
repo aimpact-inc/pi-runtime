@@ -55,4 +55,4 @@ cargo test -p pi-runtime --locked --test host deepseek_
 cargo test -p pi-runtime --locked -- magpie_mcp_isolated search::magpie
 ```
 
-[子进程测试](../crates/pi-runtime/tests/host.rs)使用合成事件。每次 `step_reasoning_done` 划定一个步骤，早先的步骤留在原始 `server_tool_calls` 中，下一轮顶层只携带最后一步的 `reasoning_content`。多个查询词原序保存在 `queries`，单个保存在 `query`。只有开始事件或缺少对应历史的搜索会使回合失败。以上修复作用于已收到的搜索流，无法让上游凭空执行搜索。
+[子进程测试](../tests/host.rs)使用合成事件。每次 `step_reasoning_done` 划定一个步骤，早先的步骤留在原始 `server_tool_calls` 中，下一轮顶层只携带最后一步的 `reasoning_content`。多个查询词原序保存在 `queries`，单个保存在 `query`。只有开始事件或缺少对应历史的搜索会使回合失败。以上修复作用于已收到的搜索流，无法让上游凭空执行搜索。

@@ -16,7 +16,7 @@ pi-runtime --list-models --host-config /absolute/path/catalog.json
 pi-runtime --mode rpc --host-config /absolute/path/session.json
 ```
 
-- `--list-providers` 不联网。输出的 `providers[]` 包含稳定 ID、`access`、`plan` 和可用的 `routes[]`。厂商 API 默认使用第一条协议。具体 URL 和组合以[内置表](../crates/pi-runtime/src/catalog.rs)为准。空的 `baseUrl` 表示必须提供自己的地址。
+- `--list-providers` 不联网。输出的 `providers[]` 包含稳定 ID、`access`、`plan` 和可用的 `routes[]`。厂商 API 默认使用第一条协议。具体 URL 和组合以[内置表](../src/catalog.rs)为准。空的 `baseUrl` 表示必须提供自己的地址。
 - `--list-models` 只访问指定服务的模型目录，不建会话。配置可包含 `provider`、`plan`、`api`、`baseUrl`、`local`、`allowLanHttp`、`timeoutMs`、`proxyUrl`、`useSystemProxy`、`caCertPath` 和 `headers`。模型 ID 原样传回。除 `contextWindow`、`maxTokens`、`supportsTools` 外，目录行还会返回 `inputModalities`（如 `["text","image"]`）和 `supportsReasoning`；服务未声明的字段为 `null`。服务不提供目录时，宿主仍可按供应商公布的信息手动指定模型和限制。
   - Ollama 使用 `/api/tags` 与 `/api/show` 读取上下文长度和 `tools` / `vision` / `thinking` 能力；同时提供 OpenAI Chat（`http://127.0.0.1:11434/v1`）与 Anthropic Messages（`http://127.0.0.1:11434`）两条路由。
   - LM Studio 使用 `/api/v0/models` 读取 `loaded_context_length` / `max_context_length`、`vlm`/`llm` 模态和能力。

@@ -87,8 +87,8 @@ def third_party(packages):
         files = sorted(p for p in root.iterdir() if p.is_file() and
                        p.name.lower().startswith(("license", "licence", "copying", "notice", "copyright")))
         # These subcrates omit the workspace license from their crate archives.
-        if label in {"jsonschema-graph-0.65.0", "jsonschema-regex-0.65.0", "jsonschema-value-0.65.0"}:
-            files = [ROOT / "LICENSES" / "jsonschema-0.65.0.txt"]
+        if label in {"jsonschema-graph-0.67.0", "jsonschema-regex-0.67.0", "jsonschema-value-0.67.0"}:
+            files = [ROOT / "LICENSES" / "jsonschema-0.67.0.txt"]
         if label in {"uuid-simd-0.8.0", "vsimd-0.8.0"}:
             files = [ROOT / "LICENSES" / "simd-0.8.0.txt"]
         if pkg["license"] == "Apache-2.0 OR BSL-1.0":

@@ -36,7 +36,7 @@ attribution, `THIRD-PARTY-NOTICES.txt` and a manifest with the SHA-256 of
 each payload. The inventory uses Cargo artifacts for that build, including
 build dependencies. For subcrates whose archives omit the
 workspace license, `LICENSES/` retains the MIT texts from the matching
-[jsonschema](https://github.com/Stranger6667/jsonschema/blob/37f9b146aef84fc790b8482a0d24fbeadfe12933/LICENSE)
+[jsonschema](https://github.com/Stranger6667/jsonschema/blob/fbaca1d845dd9a5e74c61c6c87546c6fbe01bc0b/LICENSE)
 and [simd](https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE)
 source commits.
 For dual-licensed Apache-2.0 OR BSL-1.0 packages we select Apache-2.0.

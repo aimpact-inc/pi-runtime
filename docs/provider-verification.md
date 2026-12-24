@@ -40,7 +40,7 @@ cargo build --release --locked -p pi-runtime
 | Anthropic Messages | 22 | 逐条通过 |
 | Gemini `streamGenerateContent` | 3 | 逐条通过 |
 
-[程序级测试](../crates/pi-runtime/tests/host.rs)读取产品的协议表，将各端点的主机替换为回环测试服务，保留请求路径。每次启动真实二进制，检查认证头、模型输入和工具结果，要求宿主恰好执行一次工具，模型在第二次请求后正常完成。该测试不涉及真实厂商账号。
+[程序级测试](../tests/host.rs)读取产品的协议表，将各端点的主机替换为回环测试服务，保留请求路径。每次启动真实二进制，检查认证头、模型输入和工具结果，要求宿主恰好执行一次工具，模型在第二次请求后正常完成。该测试不涉及真实厂商账号。
 
 额外覆盖 Gemini 的有 ID 和无 ID 并行函数、签名顺序、尾部空块、来源索引、阻止或截断时不执行工具，套餐配额错误后停止，网关凭据不用于独立搜索，以及厂商用量和实际来源记录分开保存。Gemini 的真实模型、各厂商区域、套餐与账号权限需要单独实测。
 
@@ -68,7 +68,7 @@ cargo build --release --locked -p pi-runtime
 | Windows x64 MSVC | 555 | 0 | 1 |
 | Linux arm64 Debian Bookworm | 555 | 0 | 1 |
 
-每个平台包含 34 个 RPC 集成测试，忽略项是上游 [clock 文档示例](../crates/rpi-agent/src/clock.rs#L9)。macOS 下列检查通过。
+每个平台包含 34 个 RPC 集成测试，忽略项是上游 [clock 文档示例](../src/agent/clock.rs#L9)。macOS 下列检查通过。
 
 ```sh
 cargo fmt --all --check

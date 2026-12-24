@@ -6,7 +6,7 @@
 
 ## 构建与许可
 
-三个平台使用同一源码树与锁文件，在本地或本地容器中运行 `cargo test --workspace --locked`。每一行含 23 个真实子进程与模拟端点的 [RPC 测试](../crates/pi-runtime/tests/host.rs)。忽略项是上游 [clock 文档示例](../crates/rpi-agent/src/clock.rs#L9)。
+三个平台使用同一源码树与锁文件，在本地或本地容器中运行 `cargo test --workspace --locked`。每一行含 23 个真实子进程与模拟端点的 [RPC 测试](../tests/host.rs)。忽略项是上游 [clock 文档示例](../src/agent/clock.rs#L9)。
 
 | 环境 | 通过 | 失败 | 忽略 |
 | --- | ---: | ---: | ---: |

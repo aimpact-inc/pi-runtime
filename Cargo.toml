@@ -1,36 +1,61 @@
-[workspace]
-members = ["crates/rpi-ai", "crates/rpi-agent", "crates/pi-runtime"]
-resolver = "2"
-
-[workspace.package]
+[package]
+name = "pi-runtime"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
-# Packages contain both Apache-2.0 contributions and attributed MIT source.
+rust-version = "1.89"
+# Package contains both Apache-2.0 contributions and attributed MIT source.
 license = "Apache-2.0 AND MIT"
 repository = "https://github.com/aimpact-inc/pi-runtime"
+documentation = "https://docs.rs/pi-runtime"
+description = "Host-controlled JSONL LLM agent runtime without a TUI or native plugins"
+readme = "README.md"
+keywords = ["agent", "llm", "ai", "anthropic", "openai"]
+categories = ["api-bindings", "asynchronous", "command-line-utilities"]
+include = [
+    "/Cargo.toml",
+    "/build.rs",
+    "/src/**",
+    "/tests/**",
+    "/README.md",
+    "/LICENSE",
+    "/NOTICE",
+    "/UPSTREAM.md",
+    "/LICENSES/MIT.txt",
+    "/LICENSES/NOTICE-upstream.txt",
+]
 
-[workspace.dependencies]
-rpi-ai = { path = "crates/rpi-ai" }
-rpi-agent = { path = "crates/rpi-agent" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util"] }
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "process", "net"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
-jsonschema = { version = "=0.65.0", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
 bytes = "1"
 memchr = "2"
-thiserror = "1"
+thiserror = "2"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v7"] }
-base64 = "0.22"
+base64 = "0.23"
 regex = "1"
-fs2 = "0.4"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+sha2 = "0.11"
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
+
+[features]
+default = []
+# Live network smoke test, gated further by the ANTHROPIC_API_KEY env var at runtime.
+smoke = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [profile.release]
 lto = "thin"
