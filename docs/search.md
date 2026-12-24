@@ -1,6 +1,6 @@
 # Provider search
 
-The host turns search on for a session in its explicit configuration. Without `search`, the runtime does not register search tools. The provider ID is a declaration, never a guess based on a URL. Choose the native tool when supported. Require an explicit reason and a credential grant before selecting a same-vendor independent endpoint. A timeout, authentication error, quota response, empty result or model decision never changes routes.
+The host turns search on for a session in its explicit configuration. Without `search` (or with `"search": false`), the runtime does not register search tools. The provider ID is a declaration, never a guess based on a URL. Choose the native tool when supported. Require an explicit reason and a credential grant before selecting a same-vendor independent endpoint. A timeout, authentication error, quota response, empty result or model decision never changes a fixed route; only an explicit `tool` candidate pool (`providers` with `strategy: "order" | "random"`) applies cooldowns and fails over across configured providers.
 
 ## Native-first selection
 
@@ -28,6 +28,68 @@ Magpie decides which search APIs or models it contacts. [Multiple APIs and retri
 Magpie 0.1.7041 returns text. The model receives the original text as `untrustedWebData`. The host receives structured titles and links from two Magpie formats, the [numbered result headings](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search_api.go#L452-L466) and the [final Sources list](https://github.com/yetone/magpie/blob/v0.1.7041/internal/gateway/search.go#L1342-L1372). The parser preserves order and exact addresses, including query strings and fragments. It excludes prose, snippet links and invalid or credential-bearing URLs. If neither format matches, the source array stays empty.
 
 Each extracted record carries `route: "gateway"`, `provenance: "magpieMcpText"` and `verified: false`. The provider comes from the correlated ledger and can be null. Snippets and publication dates stay null. The runtime generates no citation spans from these records. A matching link in the final answer does not change their status.
+
+### Third-party HTTP search tools and pools
+
+Select `mode: "tool"` (or `mode: "auto"` with `fallback: {"type": "tool", ...}`) to run built-in HTTP search adapters using credentials delivered via `--rpc-startup-search-credential` (never read from environment variables or stored in JSON config).
+
+Supported providers: `tavily`, `exa`, `firecrawl` (`/v2/search`), `parallel` (`/v1/search`), `perplexity` (`/search`), `tinyfish` (key optional), `brave` (`/res/v1/web/search`), and `searxng` (explicit `endpoint` required, key optional). Optional model-facing `web_search` filter arguments are `count` (`1..=20`, default `6`), `allowedDomains`, `blockedDomains`, and `recencyDays`. Results strip common inline HTML highlight tags, clip snippets to 1,500 UTF-8 bytes, and disable HTTP redirects so API keys never cross origins.
+
+Single fixed provider (never fails over across providers; multi-key arrays in the credential slot still rotate on key refusal/rate limit):
+
+```json
+{
+  "search": {
+    "mode": "auto",
+    "fallback": {
+      "type": "tool",
+      "provider": "tavily",
+      "count": 6
+    }
+  }
+}
+```
+
+Explicit candidate pool with cooldown failover (`strategy: "order"` or sticky `"random"`):
+
+```json
+{
+  "search": {
+    "mode": "tool",
+    "tool": {
+      "strategy": "random",
+      "providers": [
+        {"provider": "tavily"},
+        {"provider": "exa"},
+        {"provider": "searxng", "endpoint": "http://127.0.0.1:8080/search"}
+      ]
+    }
+  }
+}
+```
+
+* Transient failures (`408`, `502`, `503`, `504`, or request timeout) retry once (`250ms`) on the same key before failing over in pool mode.
+* `429` cools down the key/provider for `Retry-After` seconds (`1..=3600`, default `60s`). `401`, `402`, `403`, Tavily `432`/`433`, and pool `5xx` responses cool down for `15m`.
+* Every upstream attempt is recorded in `search.upstreamRequests` (`provider`, `status`). When all candidates are cooling down, `web_search` fails immediately without network traffic.
+
+### API-key auxiliary model searcher
+
+Select `mode: "searcher"` (or `mode: "auto"` with `fallback: {"type": "searcher", ...}`) to borrow a separate direct API preset with `nativeSearch` (such as `openai` Responses, `anthropic` Messages, `google` Gemini, `deepseek`, `xai`, `perplexity`, `zai`, or `qwen`). Deliver its key in the `"searcher"` slot (or custom `credential` slot) via `--rpc-startup-search-credential`.
+
+```json
+{
+  "search": {
+    "mode": "auto",
+    "fallback": {
+      "type": "searcher",
+      "provider": "openai",
+      "model": "gpt-4.1-mini"
+    }
+  }
+}
+```
+
+The searcher runs a single-turn request without host tools, reuses the runtime's native `Collector`, fails closed if the model answers without executing a web search, strips private replay/encrypted blocks before returning `{summary, sources}` to the primary model, and records searcher token usage under `search.upstreamRequests[].ledgerTokens` separately from primary model totals. Positive `maxSearches` is allowed only on protocols supporting hard native caps (`openai` Responses, `anthropic`/`deepseek` Messages); use `searcher.maxCalls` to cap dispatches on other protocols.
 
 ### Host search
 
@@ -115,7 +177,7 @@ The host profile registers `web_search` with a `query` parameter and, when allow
 
 Consume `search_started`, `search_sources`, `search_completed`, `search_failed` and `search_citations` events. Correlate requests by turn, attempt and call. A configured tool is not proof of execution. A completed call can yield zero results. On the Responses protocol a search call must itself reach `completed`. If only the assistant finishes, the runtime emits `search_failed` for the unfinished call and leaves its unreported usage unknown. See the [turn summary](rpc.md#search-outcome) and [tested combinations](verification.md#模型与搜索).
 
-Use `provenance` to identify where a source came from. `providerResponse` identifies provider-protocol evidence, including responses via a model gateway. `hostReceipt` identifies a host-supplied search result. `magpieMcpText` identifies a result extracted from gateway text. Use the route and executor fields separately to identify the service.
+Use `provenance` to identify where a source came from. `providerResponse` identifies provider-protocol evidence, including responses via a model gateway. `hostReceipt` identifies a host-supplied search result. `magpieMcpText` identifies a result extracted from gateway text. `searchTool` identifies a structured result returned by a built-in HTTP search tool adapter. `searcherModel` identifies a structured source collected from an auxiliary API-key model searcher (alongside `searcherModel: "<provider>/<model>"`). Use the route and executor fields separately to identify the service.
 
 Sources include the route, attempt ID, provider when established, call ID, query when available, URL, title, snippet, publication date and runtime retrieval time. One query is reported in `query`. A batch uses `queries` in provider order and leaves `query` null. See the [DeepSeek relay and replay checks](deepseek-search.md). Missing attributes stay null. Body offsets and block positions retain their provider semantics. An unmatched citation must not be presented as verified. A URL in free text does not establish a verified citation. The host owns final display and review.
 

@@ -15,11 +15,18 @@ mod magpie;
 mod mcp;
 mod native;
 mod routing;
+mod searcher;
+mod tool_providers;
 mod tools;
 
 pub(crate) use magpie::attach_gateway_evidence;
 pub(crate) use native::Collector;
-pub(crate) use routing::{Activity, Route};
+pub(crate) use routing::{
+    Activity, PoolStrategy, Route, SearcherConfig, ToolEndpoint, ToolProvider, ToolSearchConfig,
+    Upstream,
+};
+pub(crate) use searcher::{bind as bind_searcher, BoundSearcher};
+pub(crate) use tool_providers::SearchPoolState;
 pub(crate) use tools::tools;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +81,10 @@ pub(crate) struct SearchConfig {
     pub read_endpoint: Option<String>,
     #[serde(default)]
     pub share_credential: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolSearchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searcher: Option<SearcherConfig>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +93,8 @@ pub(crate) enum Mode {
     Auto,
     Gateway,
     Host,
+    Tool,
+    Searcher,
     Native,
     Independent,
     CodingPlan,
@@ -92,8 +105,47 @@ impl SearchConfig {
         if self.required && self.max_searches == Some(0) {
             return Err("required search cannot have a zero limit".into());
         }
-        if matches!(self.mode, Mode::Gateway | Mode::Host) {
-            return self.validate_delegation();
+        if matches!(self.mode, Mode::Gateway | Mode::Host | Mode::Tool) {
+            self.validate_delegation()?;
+            if self.mode == Mode::Tool {
+                if self.provider.is_some() || self.searcher.is_some() {
+                    return Err("tool search cannot declare a native provider or searcher".into());
+                }
+                let tool = self
+                    .tool
+                    .as_ref()
+                    .ok_or("missing tool search configuration")?;
+                tool.validate(config)?;
+            }
+            return Ok(());
+        }
+        if self.mode == Mode::Searcher {
+            if self.read_pages
+                || self.share_credential
+                || self.endpoint.is_some()
+                || self.read_endpoint.is_some()
+                || self.engine.is_some()
+                || self.provider.is_some()
+                || self.tool.is_some()
+            {
+                return Err("searcher mode accepts only searcher settings and limits".into());
+            }
+            let searcher = self
+                .searcher
+                .as_ref()
+                .ok_or("missing searcher configuration")?;
+            let (api, vendor, _) = searcher.resolve_route(config.allow_lan_http)?;
+            if self.max_searches.is_some_and(|n| n > 0) {
+                let capped = matches!(
+                    (vendor, &api),
+                    (Vendor::Openai, Api::OpenaiResponses)
+                        | (Vendor::Anthropic | Vendor::Deepseek, Api::AnthropicMessages)
+                );
+                if !capped {
+                    return Err("searcher model protocol cannot enforce a hard search limit; use searcher.maxCalls to cap dispatches".into());
+                }
+            }
+            return Ok(());
         }
         let vendor = self.vendor()?;
         let preset = crate::catalog::preset(&config.provider, config.plan.as_deref())
@@ -192,23 +244,27 @@ impl SearchConfig {
     }
 
     pub(crate) fn remaining(&self, totals: &Totals) -> Result<Option<u32>> {
-        if self.max_searches != Some(0) {
-            if let Some(n) = self.gateway_calls() {
-                return Ok(Some(n.saturating_sub(
-                    u32::try_from(totals.search_dispatches).unwrap_or(u32::MAX),
-                )));
-            }
+        if self.max_searches == Some(0) {
+            return Ok(Some(0));
         }
-        match self.max_searches {
-            Some(0) => Ok(Some(0)),
+        let dispatch_rem = self
+            .dispatch_cap()
+            .map(|n| n.saturating_sub(u32::try_from(totals.search_dispatches).unwrap_or(u32::MAX)));
+        let search_rem = match self.max_searches {
             Some(_) if totals.searches.unknown_requests > 0 => {
-                Err("unreported search usage prevents a hard limit".into())
+                return Err("unreported search usage prevents a hard limit".into());
             }
-            Some(n) => Ok(Some(n.saturating_sub(
-                u32::try_from(totals.budget_used).unwrap_or(u32::MAX),
-            ))),
-            None => Ok(None),
-        }
+            Some(n) => {
+                Some(n.saturating_sub(u32::try_from(totals.budget_used).unwrap_or(u32::MAX)))
+            }
+            None => None,
+        };
+        Ok(match (dispatch_rem, search_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        })
     }
 
     pub(crate) fn add_native(
@@ -368,7 +424,14 @@ impl SearchTerms {
 enum SourceEvidence {
     ProviderResponse,
     HostReceipt,
-    MagpieMcpText { verified: bool },
+    MagpieMcpText {
+        verified: bool,
+    },
+    SearchTool,
+    SearcherModel {
+        #[serde(rename = "searcherModel")]
+        searcher_model: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

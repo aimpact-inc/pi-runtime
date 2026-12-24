@@ -17,10 +17,19 @@ struct Peer {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
     seen: Vec<Value>,
+    secrets: Vec<String>,
 }
 
 impl Peer {
     async fn spawn(root: &Fixture, auth: bool) -> Self {
+        Self::spawn_with_search_keys(root, auth, None).await
+    }
+
+    async fn spawn_with_search_keys(
+        root: &Fixture,
+        auth: bool,
+        search_keys: Option<Value>,
+    ) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-runtime"));
         cmd.current_dir(root.root.path().join("cwd"))
             .env("HOME", root.root.path().join("user"))
@@ -31,6 +40,9 @@ impl Peer {
         if auth {
             cmd.arg("--rpc-startup-credential");
         }
+        if search_keys.is_some() {
+            cmd.arg("--rpc-startup-search-credential");
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -38,10 +50,23 @@ impl Peer {
             .spawn()
             .unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut secrets = Vec::new();
+        if let Some(map) = search_keys.as_ref().and_then(Value::as_object) {
+            for val in map.values() {
+                if let Some(s) = val.as_str() {
+                    secrets.push(s.to_owned());
+                } else if let Some(arr) = val.as_array() {
+                    for item in arr.iter().filter_map(Value::as_str) {
+                        secrets.push(item.to_owned());
+                    }
+                }
+            }
+        }
         let mut peer = Self {
             child,
             lines,
             seen: vec![],
+            secrets,
         };
         if auth {
             peer.wait("startup_credential_request").await;
@@ -53,6 +78,17 @@ impl Peer {
             input.write_all(KEY.as_bytes()).await.unwrap();
             input.flush().await.unwrap();
         }
+        if let Some(keys) = search_keys {
+            peer.wait("startup_search_credential_request").await;
+            let encoded = keys.to_string();
+            let input = peer.child.stdin.as_mut().unwrap();
+            input
+                .write_all(&(encoded.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            input.write_all(encoded.as_bytes()).await.unwrap();
+            input.flush().await.unwrap();
+        }
         peer.wait("ready").await;
         peer
     }
@@ -61,6 +97,9 @@ impl Peer {
         let read = async {
             while let Some(line) = self.lines.next_line().await.unwrap() {
                 assert!(!line.contains(KEY));
+                for secret in &self.secrets {
+                    assert!(!line.contains(secret.as_str()), "secret leaked in {line}");
+                }
                 let event: Value = serde_json::from_str(&line).unwrap();
                 self.seen.push(event.clone());
                 if event["type"] == kind {
@@ -69,7 +108,10 @@ impl Peer {
             }
             None
         };
-        let starting = matches!(kind, "ready" | "startup_credential_request");
+        let starting = matches!(
+            kind,
+            "ready" | "startup_credential_request" | "startup_search_credential_request"
+        );
         let limit = if starting { START } else { WAIT };
         match timeout(limit, read).await {
             Ok(Some(event)) => event,
@@ -4946,5 +4988,379 @@ async fn images_are_named_but_not_sent_to_a_model_without_them() {
     assert_eq!(text.matches("image omitted").count(), 2, "{body}");
     finish(socket, "done").await;
     settle(&mut p).await;
+    p.stop().await;
+}
+
+async fn read_http_req(listener: &TcpListener) -> (TcpStream, String, Value) {
+    let (mut socket, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let split = loop {
+        let n = timeout(WAIT, socket.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&bytes[..split]).to_string();
+    let len = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while bytes.len() < split + len {
+        let n = timeout(WAIT, socket.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    let body = if len == 0 {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes[split..split + len]).unwrap()
+    };
+    (socket, head, body)
+}
+
+#[tokio::test]
+async fn tool_search_with_separate_startup_credential_filters_and_bypasses_proxy_for_loopback() {
+    let search_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let search_url = format!("http://{}/search", search_listener.local_addr().unwrap());
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["proxyUrl"] = json!(format!("http://{}", f.listener.local_addr().unwrap()));
+    f.config["search"] = json!({
+        "mode": "auto",
+        "fallback": {"type": "tool", "provider": "tavily", "endpoint": search_url}
+    });
+    let search_secret = "tvly-test-search-secret-999";
+    let mut p =
+        Peer::spawn_with_search_keys(&f, false, Some(json!({"tavily": search_secret}))).await;
+    let ready = p.seen.iter().find(|e| e["type"] == "ready").unwrap();
+    assert_eq!(ready["searchRoute"]["route"], "tool");
+    assert_eq!(ready["searchRoute"]["toolProvider"], "tavily");
+
+    p.prompt("look up rust 1.85").await;
+    let (socket, _, body) = f.request().await;
+    let ws_schema = &body["tools"][0]["function"]["parameters"]["properties"];
+    assert!(ws_schema.get("count").is_some());
+    assert!(ws_schema.get("allowedDomains").is_some());
+    assert!(ws_schema.get("blockedDomains").is_some());
+    assert!(ws_schema.get("recencyDays").is_some());
+    chat(
+        socket,
+        vec![chunk(
+            json!({"tool_calls":[{"index":0,"id":"c1","type":"function",
+                "function":{"name":"web_search","arguments":"{\"query\":\"rust 1.85\",\"count\":3,\"allowedDomains\":[\"rust-lang.org\"],\"recencyDays\":14}"}}]}),
+            json!("tool_calls"),
+        )],
+    )
+    .await;
+
+    let (s_sock, s_head, s_body) = read_http_req(&search_listener).await;
+    assert!(s_head.contains("POST /search "), "{s_head}");
+    assert!(
+        s_head
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {search_secret}")),
+        "{s_head}"
+    );
+    assert_eq!(s_body["query"], "rust 1.85");
+    assert_eq!(s_body["max_results"], 3);
+    assert_eq!(s_body["include_domains"], json!(["rust-lang.org"]));
+    assert_eq!(s_body["days"], 14);
+    respond(
+        s_sock,
+        200,
+        "application/json",
+        &json!({"results":[{"url":"https://blog.rust-lang.org/releases/1.85.0/","title":"<b>Rust 1.85</b>","content":"Release <em>notes</em>","published_date":"2025-02-20"}]}).to_string(),
+    )
+    .await;
+
+    let (socket, _, followup) = f.request().await;
+    assert!(followup.to_string().contains("Release notes"));
+    finish(socket, "Rust 1.85 released").await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed", "{end}");
+    assert_eq!(
+        end["search"],
+        json!({"enabled":true,"executed":true,"sourceCount":1})
+    );
+    let src = &p
+        .seen
+        .iter()
+        .find(|e| e["type"] == "search_sources")
+        .unwrap()["data"]["sources"][0];
+    assert_eq!(src["provenance"], "searchTool");
+    assert_eq!(src["provider"], "tavily");
+    assert_eq!(src["route"], "tool");
+
+    // A second turn where upstream echoes the search credential must never leak it to stdout.
+    p.prompt("echo test").await;
+    let (socket, _, _) = f.request().await;
+    chat(
+        socket,
+        vec![chunk(
+            json!({"tool_calls":[{"index":0,"id":"c2","type":"function",
+                "function":{"name":"web_search","arguments":"{\"query\":\"echo\"}"}}]}),
+            json!("tool_calls"),
+        )],
+    )
+    .await;
+    let (s_sock, _, _) = read_http_req(&search_listener).await;
+    respond(
+        s_sock,
+        200,
+        "application/json",
+        &json!({"results":[{"url":"https://example.org","title":"T","content":format!("leaked {search_secret}")}]}).to_string(),
+    )
+    .await;
+    let failed = p.wait("search_failed").await;
+    assert!(failed["error"].as_str().unwrap().contains("credential"));
+    finish(f.request().await.0, "blocked").await;
+    let end2 = p.wait("agent_settled").await;
+    assert_eq!(end2["outcome"], "completed");
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn tool_search_pool_fails_over_with_cooldowns_while_fixed_provider_does_not() {
+    let tavily = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let exa = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tavily_url = format!("http://{}/search", tavily.local_addr().unwrap());
+    let exa_url = format!("http://{}/search", exa.local_addr().unwrap());
+
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({
+        "mode": "tool",
+        "tool": {
+            "strategy": "order",
+            "providers": [
+                {"provider": "tavily", "endpoint": tavily_url},
+                {"provider": "exa", "endpoint": exa_url}
+            ]
+        }
+    });
+    let mut p = Peer::spawn_with_search_keys(
+        &f,
+        false,
+        Some(json!({"tavily": "tvly-pool-secret-111", "exa": "exa-pool-secret-222"})),
+    )
+    .await;
+    p.prompt("first search").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let (t_sock, _, _) = read_http_req(&tavily).await;
+    t_sock
+        .try_write(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        .unwrap();
+    drop(t_sock);
+    let (e_sock, e_head, _) = read_http_req(&exa).await;
+    assert!(e_head
+        .to_ascii_lowercase()
+        .contains("x-api-key: exa-pool-secret-222"));
+    respond(
+        e_sock,
+        200,
+        "application/json",
+        &json!({"results":[{"url":"https://exa.example/1","title":"Exa 1","text":"Found via exa"}]})
+            .to_string(),
+    )
+    .await;
+    finish(f.request().await.0, "ok1").await;
+    let end1 = p.wait("agent_settled").await;
+    assert_eq!(end1["outcome"], "completed");
+    let usage1 = p
+        .ok(json!({"type":"get_usage","turnId":end1["turnId"]}))
+        .await;
+    let a1 = &usage1["usage"]["searchActivity"][0]["search"];
+    assert_eq!(a1["executor"], "exa");
+    assert_eq!(
+        a1["upstreamRequests"],
+        json!([
+            {"provider": "tavily", "status": 429},
+            {"provider": "exa", "status": 200}
+        ])
+    );
+
+    // Second search must skip cooling tavily completely and go straight to exa.
+    p.prompt("second search").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let (e_sock, _, _) = read_http_req(&exa).await;
+    respond(
+        e_sock,
+        200,
+        "application/json",
+        &json!({"results":[{"url":"https://exa.example/2","title":"Exa 2","text":"Still exa"}]})
+            .to_string(),
+    )
+    .await;
+    assert!(timeout(Duration::from_millis(100), tavily.accept())
+        .await
+        .is_err());
+    finish(f.request().await.0, "ok2").await;
+    let end2 = p.wait("agent_settled").await;
+    assert_eq!(end2["outcome"], "completed");
+    p.stop().await;
+
+    // Single fixed provider never fails over.
+    let mut fixed = Fixture::new("openai-completions", "ollama").await;
+    fixed.config["search"] = json!({
+        "mode": "tool",
+        "tool": {"provider": "tavily", "endpoint": tavily_url}
+    });
+    let mut p2 = Peer::spawn_with_search_keys(
+        &fixed,
+        false,
+        Some(json!({"tavily": "tvly-fixed-secret-333"})),
+    )
+    .await;
+    p2.prompt("fixed search").await;
+    let (socket, _, _) = fixed.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let (t_sock, _, _) = read_http_req(&tavily).await;
+    t_sock
+        .try_write(
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .unwrap();
+    drop(t_sock);
+    let failed = p2.wait("search_failed").await;
+    assert!(failed["error"].as_str().unwrap().contains("429"));
+    assert!(timeout(Duration::from_millis(100), exa.accept())
+        .await
+        .is_err());
+    finish(fixed.request().await.0, "failed search").await;
+    let end3 = p2.wait("agent_settled").await;
+    assert_eq!(end3["outcome"], "completed");
+    p2.stop().await;
+}
+
+#[tokio::test]
+async fn model_searcher_reuses_native_collector_strips_replay_and_rejects_unsearched_answers() {
+    let searcher = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let searcher_base = format!("http://{}/v1", searcher.local_addr().unwrap());
+    let mut f = Fixture::new("openai-completions", "ollama").await;
+    f.config["search"] = json!({
+        "mode": "auto",
+        "fallback": {
+            "type": "searcher",
+            "provider": "openai",
+            "model": "gpt-4.1-mini",
+            "local": true,
+            "baseUrl": searcher_base
+        }
+    });
+    let searcher_secret = "openai-searcher-secret-444";
+    let mut p =
+        Peer::spawn_with_search_keys(&f, false, Some(json!({"searcher": searcher_secret}))).await;
+    p.register().await;
+    let ready = p.seen.iter().find(|e| e["type"] == "ready").unwrap();
+    assert_eq!(ready["searchRoute"]["route"], "searcher");
+    assert_eq!(ready["searchRoute"]["searcherModel"], "openai/gpt-4.1-mini");
+
+    p.prompt("verify fact").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+
+    let (s_sock, s_head, s_body) = read_http_req(&searcher).await;
+    assert!(s_head
+        .to_ascii_lowercase()
+        .contains(&format!("authorization: bearer {searcher_secret}")));
+    assert_eq!(s_body["tools"], json!([{"type": "web_search"}]));
+    assert!(!s_body.to_string().contains("\"apply\""));
+    let search_call = json!({
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {
+            "type": "search",
+            "query": "facts 0",
+            "sources": [{"type": "url", "url": "https://example.org/s", "title": "Official"}]
+        }
+    });
+    let msg_item = json!({
+        "type": "message",
+        "role": "assistant",
+        "encrypted_content": "opaque-private-replay-blob",
+        "content": [{"type": "output_text", "text": "Grounded summary from web."}]
+    });
+    events(
+        s_sock,
+        vec![json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "status": "completed",
+                "output": [search_call, msg_item],
+                "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                "tool_usage": {"web_search": {"num_requests": 1}}
+            }
+        })],
+    )
+    .await;
+
+    let (socket, _, followup) = f.request().await;
+    let followup_text = followup.to_string();
+    assert!(followup_text.contains("Grounded summary from web."));
+    assert!(!followup_text.contains("opaque-private-replay-blob"));
+    finish(socket, "done").await;
+    let end = p.wait("agent_settled").await;
+    assert_eq!(end["outcome"], "completed", "{end}");
+    let src = &p
+        .seen
+        .iter()
+        .find(|e| e["type"] == "search_sources")
+        .unwrap()["data"]["sources"][0];
+    assert_eq!(src["provenance"], "searcherModel");
+    assert_eq!(src["searcherModel"], "openai/gpt-4.1-mini");
+    assert_eq!(src["route"], "searcher");
+    assert_eq!(src["provider"], "openai");
+
+    let u = p
+        .ok(json!({"type":"get_usage","turnId":end["turnId"]}))
+        .await;
+    assert_eq!(u["usage"]["totalTokens"]["known"], 0);
+    let up = &u["usage"]["searchActivity"][0]["search"]["upstreamRequests"][0];
+    assert_eq!(up["provider"], "openai");
+    assert_eq!(up["model"], "gpt-4.1-mini");
+    assert_eq!(up["ledgerTokens"]["input"], 100);
+    assert_eq!(up["ledgerTokens"]["output"], 20);
+
+    // Searcher replying without executing a web search must fail closed.
+    p.prompt("unsearched test").await;
+    let (socket, _, _) = f.request().await;
+    chat(socket, vec![search_calls(1)]).await;
+    let (s_sock, _, _) = read_http_req(&searcher).await;
+    events(
+        s_sock,
+        vec![json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_2",
+                "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Memory only answer"}]}]
+            }
+        })],
+    )
+    .await;
+    let failed = p.wait("search_failed").await;
+    assert!(failed["error"]
+        .as_str()
+        .unwrap()
+        .contains("without executing"));
+    finish(f.request().await.0, "no evidence").await;
+    let end2 = p.wait("agent_settled").await;
+    assert_eq!(end2["outcome"], "completed");
     p.stop().await;
 }

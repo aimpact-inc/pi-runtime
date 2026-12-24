@@ -15,7 +15,7 @@ use crate::{
         build_identity, response, MAX_CLIENT_PROMPT_BYTES, MAX_FRAME_BYTES, RPC_CONTRACT_VERSION,
     },
     search::SearchConfig,
-    writer::{start_rpc_writer_with_secret, write_line, RpcWriter},
+    writer::{start_rpc_writer_with_secrets, write_line, RpcWriter},
     Result, RpcMessageUpdates,
 };
 use serde_json::{json, Value};
@@ -562,6 +562,7 @@ async fn serve(args: &[String]) -> Result<()> {
     let mut list_models = false;
     let mut rpc_mode = false;
     let mut handoff = false;
+    let mut search_handoff = false;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -571,9 +572,10 @@ async fn serve(args: &[String]) -> Result<()> {
             }
             "--host-config" if path.is_none() => path = args.next(),
             "--rpc-startup-credential" if !handoff => handoff = true,
+            "--rpc-startup-search-credential" if !search_handoff => search_handoff = true,
             _ => {
                 return Err(
-                    "expected --mode rpc --host-config <absolute path> [--rpc-startup-credential]"
+                    "expected --mode rpc --host-config <absolute path> [--rpc-startup-credential] [--rpc-startup-search-credential]"
                         .into(),
                 )
             }
@@ -584,12 +586,16 @@ async fn serve(args: &[String]) -> Result<()> {
             "expected either --mode rpc or --list-models with --host-config <absolute path>".into(),
         );
     }
+    if list_models && search_handoff {
+        return Err("--rpc-startup-search-credential is only valid with --mode rpc".into());
+    }
     let input = Config::read(Path::new(path.ok_or("--host-config is required")?))?;
     if list_models {
         println!("{}", crate::catalog::list_models(input, handoff).await?);
         return Ok(());
     }
-    let (config, key) = crate::catalog::resolve(input, handoff).await?;
+    let (config, key, search_keys) =
+        crate::catalog::resolve(input, handoff, search_handoff).await?;
     let mut identity = json!([config.provider, config.api, config.model, config.base_url]);
     if let Some(plan) = &config.plan {
         identity
@@ -598,17 +604,17 @@ async fn serve(args: &[String]) -> Result<()> {
             .push(json!(plan));
     }
     let binding = identity.to_string();
-    let target = config.bind(key)?;
+    let target = config.bind(key, search_keys)?;
     let journal = Journal::open(
         &target.config.session_dir,
         &target.config.session_id,
         &binding,
         target.config.allow_model_change,
     )?;
-    let (writer, task, failed) = start_rpc_writer_with_secret(
+    let (writer, task, failed) = start_rpc_writer_with_secrets(
         std::io::stdout(),
         RpcMessageUpdates::CompactDeltas,
-        target.key.clone(),
+        target.all_secrets(),
     );
     let external =
         ExternalTools::new_with_image_policy(writer.clone(), tool_image_policy(&target.model));
