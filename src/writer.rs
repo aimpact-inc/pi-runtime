@@ -8,7 +8,7 @@ pub struct RpcWriter {
     sender: tokio::sync::mpsc::Sender<Vec<u8>>,
     failed: CancellationToken,
     mode: crate::RpcMessageUpdates,
-    secret: Option<crate::config::SecretKey>,
+    secrets: Vec<crate::config::SecretKey>,
 }
 
 pub fn start_rpc_writer<W: Write + Send + 'static>(
@@ -19,13 +19,26 @@ pub fn start_rpc_writer<W: Write + Send + 'static>(
     tokio::task::JoinHandle<std::io::Result<()>>,
     CancellationToken,
 ) {
-    start_rpc_writer_with_secret(output, mode, None)
+    start_rpc_writer_with_secrets(output, mode, Vec::new())
 }
 
+#[cfg(test)]
 pub(crate) fn start_rpc_writer_with_secret<W: Write + Send + 'static>(
-    mut output: W,
+    output: W,
     mode: crate::RpcMessageUpdates,
     secret: Option<crate::config::SecretKey>,
+) -> (
+    RpcWriter,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    CancellationToken,
+) {
+    start_rpc_writer_with_secrets(output, mode, secret.into_iter().collect())
+}
+
+pub(crate) fn start_rpc_writer_with_secrets<W: Write + Send + 'static>(
+    mut output: W,
+    mode: crate::RpcMessageUpdates,
+    secrets: Vec<crate::config::SecretKey>,
 ) -> (
     RpcWriter,
     tokio::task::JoinHandle<std::io::Result<()>>,
@@ -69,7 +82,7 @@ pub(crate) fn start_rpc_writer_with_secret<W: Write + Send + 'static>(
             sender: tx,
             failed: failed.clone(),
             mode,
-            secret,
+            secrets,
         },
         task,
         failed,
@@ -83,33 +96,36 @@ fn encode_line(value: &serde_json::Value) -> Vec<u8> {
 }
 
 impl RpcWriter {
+    fn contains_any_secret(&self, value: &serde_json::Value) -> bool {
+        self.secrets
+            .iter()
+            .any(|secret| crate::config::includes_secret(value, secret.as_str()))
+    }
+
     fn encode_checked(&self, value: &serde_json::Value) -> Vec<u8> {
-        if let Some(secret) = &self.secret {
-            let needle = secret.as_str();
-            if crate::config::includes_secret(value, needle) {
-                let replacement = if value["type"] == "agent_settled" {
-                    let mut redacted = value.clone();
-                    redacted["error"] = serde_json::json!("credential material rejected");
-                    // The rest of `failure` cannot hold provider text.
-                    if let Some(failure) = redacted["failure"].as_object_mut() {
-                        failure.remove("providerCode");
-                    }
-                    if crate::config::includes_secret(&redacted, needle) {
-                        serde_json::json!({"type":"error","error":"credential material rejected"})
-                    } else {
-                        redacted
-                    }
-                } else if value["type"] == "response" {
-                    crate::protocol::response(
-                        None,
-                        "invalid",
-                        Err("credential material rejected".into()),
-                    )
-                } else {
+        if self.contains_any_secret(value) {
+            let replacement = if value["type"] == "agent_settled" {
+                let mut redacted = value.clone();
+                redacted["error"] = serde_json::json!("credential material rejected");
+                // The rest of `failure` cannot hold provider text.
+                if let Some(failure) = redacted["failure"].as_object_mut() {
+                    failure.remove("providerCode");
+                }
+                if self.contains_any_secret(&redacted) {
                     serde_json::json!({"type":"error","error":"credential material rejected"})
-                };
-                return encode_line(&replacement);
-            }
+                } else {
+                    redacted
+                }
+            } else if value["type"] == "response" {
+                crate::protocol::response(
+                    None,
+                    "invalid",
+                    Err("credential material rejected".into()),
+                )
+            } else {
+                serde_json::json!({"type":"error","error":"credential material rejected"})
+            };
+            return encode_line(&replacement);
         }
         encode_line(value)
     }
@@ -212,9 +228,9 @@ pub async fn write_line(out: &RpcWriter, value: &serde_json::Value) {
 
 pub async fn write_agent_event(out: &RpcWriter, event: &crate::agent::events::AgentEvent) {
     let encoded = super::events::encode(event, out.mode).unwrap_or_else(|_| b"null".to_vec());
-    let mut line = if let Some(secret) = &out.secret {
+    let mut line = if !out.secrets.is_empty() {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&encoded) {
-            if crate::config::includes_secret(&value, secret.as_str()) {
+            if out.contains_any_secret(&value) {
                 return write_line(
                     out,
                     &serde_json::json!({"type":"error","error":"credential material rejected"}),

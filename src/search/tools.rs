@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One reserved tool and one durable dispatch path for every client-side search.
-use super::{independent, magpie, web_url, Activity, Mode, SearchTerms, Source};
+use super::{
+    independent, magpie, searcher, tool_providers, web_url, Activity, Mode, SearchTerms, Source,
+};
 use crate::agent::{AgentError, AgentTool, AgentToolResult};
 use crate::external::{create_external_tool, ExternalToolBackend, ExternalToolDefinition};
 use crate::{host::Turn, journal::Operation, usage::Counts, writer::write_line, Result};
@@ -33,14 +35,30 @@ pub(crate) fn tools(turn: &Arc<Turn>) -> Result<Vec<Arc<dyn AgentTool>>> {
         if name == "web_read" && !config.read_pages {
             continue;
         }
+        let input_schema =
+            if name == "web_search" && matches!(config.mode, Mode::Tool | Mode::Searcher) {
+                json!({
+                    "type":"object",
+                    "properties":{
+                        "query":{"type":"string","minLength":1,"maxLength":10000},
+                        "count":{"type":"integer","minimum":1,"maximum":20},
+                        "allowedDomains":{"type":"array","items":{"type":"string"},"maxItems":20},
+                        "blockedDomains":{"type":"array","items":{"type":"string"},"maxItems":20},
+                        "recencyDays":{"type":"integer","minimum":1,"maximum":3650}
+                    },
+                    "required":["query"],"additionalProperties":false
+                })
+            } else {
+                json!({
+                    "type":"object",
+                    "properties":{(arg):{"type":"string","minLength":1,"maxLength":10000}},
+                    "required":[arg],"additionalProperties":false
+                })
+            };
         let definition = ExternalToolDefinition {
             name: name.into(),
             description: description.into(),
-            input_schema: json!({
-                "type":"object",
-                "properties":{(arg):{"type":"string","minLength":1,"maxLength":10000}},
-                "required":[arg],"additionalProperties":false
-            }),
+            input_schema,
             timeout_ms: None,
             parallel: false,
             host_validates: false,
@@ -139,6 +157,12 @@ impl SearchTool {
         if cancel.is_cancelled() || turn.signal.is_cancelled() {
             return Err("search cancelled".into());
         }
+        let remaining_before = if cfg.mode == Mode::Searcher {
+            cfg.remaining(&shared.journal.usage(&turn.id)?)?
+                .map(|n| n.max(1))
+        } else {
+            None
+        };
         shared.journal.start_search(&turn.id, op, cfg)?;
         let request = &op.operation_id;
         let route = cfg.route(&target.config);
@@ -168,6 +192,69 @@ impl SearchTool {
                 searches = activity.reported_searches;
                 result
             }),
+            Mode::Tool => {
+                let tool_cfg = cfg
+                    .tool
+                    .as_ref()
+                    .ok_or("missing tool search configuration")?;
+                let scope = tool_providers::SearchScope::from_args(args)?;
+                match tool_providers::search(
+                    target,
+                    tool_cfg,
+                    item,
+                    &scope,
+                    request,
+                    call_id,
+                    timeout,
+                    cancel,
+                    &mut activity,
+                )
+                .await
+                {
+                    Ok(out) => {
+                        if target.contains_secret(&out.values)
+                            || target.contains_secret(&json!(out.sources))
+                        {
+                            Err("search service echoed private credential material".into())
+                        } else {
+                            searches = Some(1);
+                            Ok((out.values, out.sources))
+                        }
+                    }
+                    Err((msg, attempted)) => {
+                        if !attempted {
+                            activity.observed_calls = Some(0);
+                            searches = Some(0);
+                        }
+                        Err(msg.into())
+                    }
+                }
+            }
+            Mode::Searcher => {
+                let bound = target.searcher.as_deref().ok_or("searcher is not bound")?;
+                let scope = tool_providers::SearchScope::from_args(args)?;
+                searcher::search(
+                    target,
+                    bound,
+                    item,
+                    &scope,
+                    &turn.id,
+                    request,
+                    call_id,
+                    remaining_before,
+                    timeout,
+                    cancel,
+                    &mut activity,
+                )
+                .await
+                .and_then(|(values, sources)| {
+                    if target.contains_secret(&values) || target.contains_secret(&json!(sources)) {
+                        return Err("searcher echoed private credential material".into());
+                    }
+                    searches = activity.reported_searches.or(activity.observed_calls);
+                    Ok((values, sources))
+                })
+            }
             Mode::Independent | Mode::CodingPlan => {
                 independent::query(target, cfg, read, item, &mut activity)
                     .await
@@ -198,7 +285,7 @@ impl SearchTool {
             return Err("host exceeded the one-search grant".into());
         }
         let (values, sources) = response?;
-        if target.contains_secret(&values) {
+        if target.contains_secret(&values) || target.contains_secret(&json!(sources)) {
             return Err("search service echoed private credential material".into());
         }
         let details = json!({"provider":activity.executor,"activity":activity,"sources":sources,

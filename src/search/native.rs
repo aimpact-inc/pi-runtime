@@ -60,6 +60,10 @@ impl Collector {
         std::mem::take(&mut self.pending_events)
     }
 
+    pub(super) fn take_sources(&mut self) -> Vec<Source> {
+        std::mem::take(&mut self.sources)
+    }
+
     fn event(&mut self, kind: &str, id: &str, extra: Value) {
         self.pending_events.push(
             json!({"type":kind,"provider":self.route.direct_executor(),"searchRoute":self.route,

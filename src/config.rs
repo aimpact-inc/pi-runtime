@@ -20,6 +20,10 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub(crate) type SecretKey = Arc<Zeroizing<String>>;
+pub(crate) type SearchCredentials = BTreeMap<String, Vec<SecretKey>>;
+
+const MAX_SEARCH_CREDENTIAL_SLOTS: usize = 32;
+const MAX_KEYS_PER_SEARCH_SLOT: usize = 16;
 
 const MAX_CUSTOM_HEADERS: usize = 32;
 const MAX_HEADER_NAME_BYTES: usize = 128;
@@ -47,13 +51,20 @@ const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
     "x-magpie-session",
 ];
 
-pub fn read_credential() -> Option<String> {
+fn valid_secret_value(key: &str) -> bool {
+    !key.trim().is_empty() && !key.chars().any(char::is_control)
+}
+
+pub(crate) fn valid_credential_slot(slot: &str) -> bool {
+    (1..=64).contains(&slot.len())
+        && slot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn read_stdin_frame(request_line: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut stdout = std::io::stdout().lock();
-    writeln!(
-        stdout,
-        "{{\"type\":\"startup_credential_request\",\"protocol\":\"rpi\",\"version\":1}}"
-    )
-    .ok()?;
+    writeln!(stdout, "{request_line}").ok()?;
     stdout.flush().ok()?;
     drop(stdout);
     let mut input = std::io::stdin().lock();
@@ -65,14 +76,76 @@ pub fn read_credential() -> Option<String> {
     }
     let mut bytes = Zeroizing::new(vec![0; length]);
     input.read_exact(&mut bytes).ok()?;
-    let key = String::from_utf8(std::mem::take(&mut *bytes)).ok()?;
-    if !key.trim().is_empty() && !key.chars().any(char::is_control) {
+    Some(bytes)
+}
+
+pub fn read_credential() -> Option<String> {
+    let mut bytes = read_stdin_frame(
+        "{\"type\":\"startup_credential_request\",\"protocol\":\"rpi\",\"version\":1}",
+    )?;
+    let mut key = String::from_utf8(std::mem::take(&mut *bytes)).ok()?;
+    if valid_secret_value(&key) {
         Some(key)
     } else {
-        let mut rejected = key;
-        zeroize::Zeroize::zeroize(&mut rejected);
+        zeroize::Zeroize::zeroize(&mut key);
         None
     }
+}
+
+pub(crate) fn parse_search_credentials_json(bytes: &[u8]) -> Result<SearchCredentials> {
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    let serde_json::Value::Object(map) = raw else {
+        return Err("search credentials must be a JSON object".into());
+    };
+    if map.is_empty() || map.len() > MAX_SEARCH_CREDENTIAL_SLOTS {
+        return Err("search credentials must contain 1 to 32 slots".into());
+    }
+    let mut out = BTreeMap::new();
+    for (slot, value) in map {
+        if !valid_credential_slot(&slot) {
+            return Err("invalid search credential slot name".into());
+        }
+        let keys = match value {
+            serde_json::Value::String(mut s) => {
+                if !valid_secret_value(&s) {
+                    zeroize::Zeroize::zeroize(&mut s);
+                    return Err("invalid search credential value".into());
+                }
+                vec![Arc::new(Zeroizing::new(s))]
+            }
+            serde_json::Value::Array(items) => {
+                if items.is_empty() || items.len() > MAX_KEYS_PER_SEARCH_SLOT {
+                    return Err("search credential slot must contain 1 to 16 keys".into());
+                }
+                let mut list = Vec::with_capacity(items.len());
+                for item in items {
+                    let serde_json::Value::String(mut s) = item else {
+                        return Err("search credential entries must be strings".into());
+                    };
+                    if !valid_secret_value(&s) {
+                        zeroize::Zeroize::zeroize(&mut s);
+                        return Err("invalid search credential value".into());
+                    }
+                    list.push(Arc::new(Zeroizing::new(s)));
+                }
+                list
+            }
+            _ => return Err("search credential slot must be a string or array of strings".into()),
+        };
+        out.insert(slot, keys);
+    }
+    Ok(out)
+}
+
+pub(crate) fn startup_search_keys(handoff: bool) -> Result<SearchCredentials> {
+    if !handoff {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = read_stdin_frame(
+        "{\"type\":\"startup_search_credential_request\",\"protocol\":\"rpi\",\"version\":1}",
+    )
+    .ok_or("invalid startup search credential")?;
+    parse_search_credentials_json(&bytes)
 }
 
 #[derive(Deserialize)]
@@ -139,8 +212,60 @@ pub(crate) struct Target {
     pub model: Model,
     pub provider: Arc<dyn Provider>,
     pub search_client: reqwest::Client,
+    pub loopback_search_client: reqwest::Client,
+    pub search_keys: SearchCredentials,
+    pub search_pool: Arc<crate::search::SearchPoolState>,
+    pub searcher: Option<Arc<crate::search::BoundSearcher>>,
     pub config: Config,
     pub key: Option<SecretKey>,
+}
+
+pub(crate) fn build_provider_instance(
+    provider_id: &str,
+    api: &Api,
+    model: Model,
+    client: reqwest::Client,
+    key: Option<&SecretKey>,
+) -> Result<Arc<dyn Provider>> {
+    let plain_key = key.map(|k| Zeroizing::new(k.as_str().to_owned()));
+    let key_str = plain_key.as_ref().map(|k| k.as_str().to_owned());
+    let reasoning = model.reasoning;
+    let model_id = model.id.clone();
+    let models = vec![model.clone()];
+    let provider: Arc<dyn Provider> = match api {
+        Api::OpenaiCompletions if key.is_none() => Arc::new(
+            OpenAiCompletionsProvider::with_models_without_auth(provider_id, client, models),
+        ),
+        Api::OpenaiCompletions => {
+            Arc::new(OpenAiCompletionsProvider::with_models_without_env_api_key(
+                provider_id,
+                key_str,
+                client,
+                models,
+            ))
+        }
+        Api::OpenaiResponses => {
+            let mut provider = OpenAiResponsesProvider::with_models_without_env_api_key(
+                provider_id,
+                key_str,
+                client,
+                models,
+            );
+            if reasoning {
+                provider = provider.with_reasoning_summary_models(HashSet::from([model_id]));
+            }
+            Arc::new(provider)
+        }
+        Api::AnthropicMessages => Arc::new(AnthropicProvider::with_models_without_env_api_key(
+            key_str, client, models,
+        )),
+        Api::GoogleGenerativeAi => Arc::new(crate::ai::providers::google::GoogleProvider::new(
+            model, client, key_str,
+        )),
+        _ => return Err("unsupported provider".into()),
+    };
+    drop(plain_key);
+    Ok(provider)
 }
 
 pub(crate) fn endpoint(url: &str, local: bool) -> Result<reqwest::Url> {
@@ -570,7 +695,11 @@ impl Config {
         prompt
     }
 
-    pub(crate) fn bind(self, key: Option<SecretKey>) -> Result<Target> {
+    pub(crate) fn bind(
+        self,
+        key: Option<SecretKey>,
+        search_keys: SearchCredentials,
+    ) -> Result<Target> {
         if key.is_none()
             && self.search.as_ref().is_some_and(|config| {
                 matches!(
@@ -585,7 +714,13 @@ impl Config {
             return Err("use --rpc-startup-credential for this endpoint".into());
         }
         if let Some(headers) = &self.headers {
-            validate_headers(headers, key.as_deref().map(|k| k.as_str()))?;
+            for secret in key
+                .iter()
+                .chain(search_keys.values().flatten())
+                .map(|k| k.as_str())
+            {
+                validate_headers(headers, Some(secret))?;
+            }
         }
         let client = http_client_for(
             &self.base_url,
@@ -609,7 +744,6 @@ impl Config {
             }
             model.input = deduped;
         }
-        let plain_key = key.as_ref().map(|k| k.as_str().to_owned());
         model.context_window = self.context_window;
         model.max_tokens = self.max_tokens;
         model.reasoning = self.thinking.is_some_and(|t| t != ThinkingLevel::Off);
@@ -659,51 +793,20 @@ impl Config {
                 },
             ));
         }
-        let models = vec![model.clone()];
-        let provider: Arc<dyn Provider> = match self.api {
-            Api::OpenaiCompletions if key.is_none() => {
-                Arc::new(OpenAiCompletionsProvider::with_models_without_auth(
-                    &self.provider,
-                    client.clone(),
-                    models,
-                ))
-            }
-            Api::OpenaiCompletions => {
-                Arc::new(OpenAiCompletionsProvider::with_models_without_env_api_key(
-                    &self.provider,
-                    plain_key.clone(),
-                    client.clone(),
-                    models,
-                ))
-            }
-            Api::OpenaiResponses => {
-                let mut provider = OpenAiResponsesProvider::with_models_without_env_api_key(
-                    &self.provider,
-                    plain_key.clone(),
-                    client.clone(),
-                    models,
-                );
-                if model.reasoning {
-                    provider =
-                        provider.with_reasoning_summary_models(HashSet::from([self.model.clone()]));
-                }
-                Arc::new(provider)
-            }
-            Api::AnthropicMessages => Arc::new(AnthropicProvider::with_models_without_env_api_key(
-                plain_key.clone(),
-                client.clone(),
-                models,
-            )),
-            Api::GoogleGenerativeAi => Arc::new(crate::ai::providers::google::GoogleProvider::new(
-                model.clone(),
-                client.clone(),
-                plain_key.clone(),
-            )),
-            _ => return Err("unsupported provider".into()),
-        };
-        drop(plain_key);
+        let provider = build_provider_instance(
+            &self.provider,
+            &self.api,
+            model.clone(),
+            client.clone(),
+            key.as_ref(),
+        )?;
         // Loading native roots can outlast a short ledger lookup. Prepare the
         // client at startup and never route loopback queries via a model proxy.
+        let loopback_search_client = if self.proxy_url.is_some() || self.use_system_proxy {
+            http_client_for("", None, false, self.ca_cert_path.as_deref())?
+        } else {
+            client.clone()
+        };
         let search_client = if (self.proxy_url.is_some() || self.use_system_proxy)
             && self
                 .search
@@ -711,15 +814,49 @@ impl Config {
                 .and_then(|s| s.magpie_origin(&self))
                 .is_some()
         {
-            http_client_for("", None, false, self.ca_cert_path.as_deref())?
+            loopback_search_client.clone()
         } else {
             client
         };
+        let mut searcher = None;
+        if let Some(search) = self.search.as_ref().filter(|s| s.max_searches != Some(0)) {
+            if search.mode == crate::search::Mode::Tool {
+                if let Some(tool) = &search.tool {
+                    for ep in tool.endpoints()? {
+                        if ep.provider.requires_key()
+                            && search_keys
+                                .get(ep.credential_slot())
+                                .is_none_or(Vec::is_empty)
+                        {
+                            return Err(format!(
+                                "missing search credential for slot '{}'; use --rpc-startup-search-credential",
+                                ep.credential_slot()
+                            )
+                            .into());
+                        }
+                    }
+                }
+            } else if search.mode == crate::search::Mode::Searcher {
+                if let Some(cfg) = &search.searcher {
+                    searcher = Some(Arc::new(crate::search::bind_searcher(
+                        cfg,
+                        self.allow_lan_http,
+                        &search_keys,
+                        &search_client,
+                        &loopback_search_client,
+                    )?));
+                }
+            }
+        }
         Ok(Target {
             provider,
             model,
             config: self,
             search_client,
+            loopback_search_client,
+            search_keys,
+            search_pool: Arc::new(crate::search::SearchPoolState::default()),
+            searcher,
             key,
         })
     }
@@ -742,44 +879,75 @@ impl Target {
         self.config.context_window - self.config.max_tokens
     }
 
+    pub(crate) fn client_for_url(&self, url: &reqwest::Url) -> &reqwest::Client {
+        if is_loopback(url) {
+            &self.loopback_search_client
+        } else {
+            &self.search_client
+        }
+    }
+
+    pub(crate) fn all_secrets(&self) -> Vec<SecretKey> {
+        let mut out = Vec::with_capacity(
+            usize::from(self.key.is_some())
+                + self.search_keys.values().map(Vec::len).sum::<usize>(),
+        );
+        if let Some(key) = &self.key {
+            out.push(key.clone());
+        }
+        for list in self.search_keys.values() {
+            out.extend(list.iter().cloned());
+        }
+        out
+    }
+
     pub(crate) fn contains_secret(&self, value: &serde_json::Value) -> bool {
         self.key
-            .as_ref()
-            .is_some_and(|secret| includes_secret(value, secret.as_str()))
+            .iter()
+            .chain(self.search_keys.values().flatten())
+            .any(|secret| includes_secret(value, secret.as_str()))
     }
 
     /// A provider may quote a part of the credential where a code belongs, or
     /// behind a prefix of its own.
     pub(crate) fn quotes_credential(&self, code: &str) -> bool {
-        self.key.as_ref().is_some_and(|key| {
-            let secret = key.as_str();
-            let run = secret.len().min(6);
-            code.as_bytes()
-                .windows(run)
-                .any(|part| secret.as_bytes().windows(run).any(|s| s == part))
-        })
+        self.key
+            .iter()
+            .chain(self.search_keys.values().flatten())
+            .any(|key| {
+                let secret = key.as_str();
+                let run = secret.len().min(6);
+                run > 0
+                    && code
+                        .as_bytes()
+                        .windows(run)
+                        .any(|part| secret.as_bytes().windows(run).any(|s| s == part))
+            })
     }
 
     /// Check the assembled stream as well as individual frames: an echoed
     /// credential may straddle chunks or be escaped in a tool argument.
     pub(crate) fn reveals_credential(&self, message: &crate::ai::AssistantMessage) -> bool {
-        self.key.as_ref().is_some_and(|key| {
-            let secret = key.as_str();
-            message
-                .error_message
-                .as_deref()
-                .is_some_and(|m| m.contains(secret))
-                || message.content.iter().any(|block| match block {
-                    crate::ai::Content::Text(t) => t.text.contains(secret),
-                    crate::ai::Content::Thinking(t) => t.thinking.contains(secret),
-                    crate::ai::Content::ToolCall(call) => {
-                        call.id.contains(secret)
-                            || call.name.contains(secret)
-                            || self.contains_secret(&call.arguments)
-                    }
-                    crate::ai::Content::Image(_) => false,
-                })
-        })
+        self.key
+            .iter()
+            .chain(self.search_keys.values().flatten())
+            .any(|key| {
+                let secret = key.as_str();
+                message
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(secret))
+                    || message.content.iter().any(|block| match block {
+                        crate::ai::Content::Text(t) => t.text.contains(secret),
+                        crate::ai::Content::Thinking(t) => t.thinking.contains(secret),
+                        crate::ai::Content::ToolCall(call) => {
+                            call.id.contains(secret)
+                                || call.name.contains(secret)
+                                || self.contains_secret(&call.arguments)
+                        }
+                        crate::ai::Content::Image(_) => false,
+                    })
+            })
     }
 }
 
@@ -832,7 +1000,7 @@ mod tests {
             "local": true
         }))
         .unwrap();
-        let target = cfg.bind(Some(secret.clone())).unwrap();
+        let target = cfg.bind(Some(secret.clone()), BTreeMap::new()).unwrap();
         assert!(target.contains_secret(&serde_json::json!({"k": "sk-\"a\\b"})));
         let mut err_msg =
             crate::ai::AssistantMessage::empty(Api::OpenaiCompletions, "local", "m", 0);
@@ -909,6 +1077,41 @@ mod tests {
             "maxTurns": 4
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn multi_secret_detection_covers_model_and_search_credentials() {
+        let model_key = Arc::new(Zeroizing::new("model-secret-123456".to_owned()));
+        let search_key = Arc::new(Zeroizing::new("tvly-search-secret-987".to_owned()));
+        let mut search_keys = SearchCredentials::new();
+        search_keys.insert("tavily".into(), vec![search_key.clone()]);
+        let parsed =
+            parse_search_credentials_json(br#"{"tavily":["k1","k2"],"exa":"k3"}"#).unwrap();
+        assert_eq!(parsed["tavily"].len(), 2);
+        assert_eq!(parsed["exa"].len(), 1);
+        assert!(parse_search_credentials_json(br#"{}"#).is_err());
+        assert!(parse_search_credentials_json(br#"{"bad slot":"k"}"#).is_err());
+        assert!(parse_search_credentials_json(br#"{"tavily":""}"#).is_err());
+
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "sessionDir": "/tmp/s",
+            "sessionId": "s",
+            "provider": "local",
+            "api": "openai-completions",
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "model": "m",
+            "contextWindow": 4096,
+            "maxTokens": 512,
+            "local": true
+        }))
+        .unwrap();
+        let target = cfg.bind(Some(model_key.clone()), search_keys).unwrap();
+        assert!(target.contains_secret(&serde_json::json!({"ok": "tvly-search-secret-987"})));
+        assert!(target.quotes_credential("err search-secret"));
+        let mut msg = crate::ai::AssistantMessage::empty(Api::OpenaiCompletions, "local", "m", 0);
+        msg.content
+            .push(crate::ai::Content::text("leak tvly-search-secret-987"));
+        assert!(target.reveals_credential(&msg));
     }
 
     #[test]

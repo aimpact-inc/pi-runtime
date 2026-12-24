@@ -581,13 +581,20 @@ impl Connection {
 pub(crate) async fn resolve(
     mut doc: Value,
     handoff: bool,
-) -> Result<(config::Config, Option<config::SecretKey>)> {
+    search_handoff: bool,
+) -> Result<(
+    config::Config,
+    Option<config::SecretKey>,
+    config::SearchCredentials,
+)> {
     let mut conn: Connection = serde_json::from_value(doc.clone())?;
-    let search: Option<crate::search::SearchConfig> = serde_json::from_value(
-        doc.get_mut("search")
-            .map(Value::take)
-            .unwrap_or(Value::Null),
-    )?;
+    let search: Option<crate::search::SearchConfig> = match doc.get_mut("search").map(Value::take) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => {
+            return Err("search configuration requires an object or false".into());
+        }
+        Some(value) => Some(serde_json::from_value(value)?),
+    };
     if let Some(policy) = &search {
         policy.preflight(conn.selected()?)?;
     }
@@ -648,7 +655,8 @@ pub(crate) async fn resolve(
     if !discover {
         key = config::startup_key(handoff)?;
     }
-    Ok((config, key))
+    let search_keys = config::startup_search_keys(search_handoff)?;
+    Ok((config, key, search_keys))
 }
 
 #[cfg(test)]
