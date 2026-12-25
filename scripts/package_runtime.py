@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import zipfile
@@ -52,13 +53,128 @@ def check_machine(data, target):
     # Check the executable itself before trusting a filename or target label.
     if target.endswith("-apple-darwin"):
         cpu = 0x0100000C if target.startswith("aarch64") else 0x01000007
-        valid = data[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(data[4:8], "little") == cpu
+        valid = len(data) >= 32 and data[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(data[4:8], "little") == cpu
     elif "windows" in target:
-        pe = int.from_bytes(data[60:64], "little")
-        valid = data[:2] == b"MZ" and data[pe:pe+6] == b"PE\0\0\x64\x86"
+        valid = len(data) >= 64 and data[:2] == b"MZ"
+        if valid:
+            pe = int.from_bytes(data[60:64], "little")
+            valid = pe + 6 <= len(data) and data[pe:pe+6] == b"PE\0\0\x64\x86"
     else:
-        valid = data[:6] == b"\x7fELF\x02\x01" and data[18:20] == b"\x3e\0"
+        valid = len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and data[18:20] == b"\x3e\0"
     require(valid, f"Wrong executable type for {target}")
+
+
+def code_sha256(data, target):
+    # Compute a canonical digest over executable image bytes excluding platform
+    # code signatures and alignment padding added during signing.
+    check_machine(data, target)
+    file_len = len(data)
+    if target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
+        page_size = 0x4000 if target == "aarch64-apple-darwin" else 0x1000
+        _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack("<IIIIIIII", data[:32])
+        require(ncmds >= 1 and 8 <= sizeofcmds <= 65536 and 32 + sizeofcmds <= file_len,
+                "Invalid Mach-O load commands range")
+        prefix = bytearray(data[:32 + sizeofcmds])
+        off = 32
+        linkedit = None
+        code_sig = None
+        for idx in range(ncmds):
+            require(off + 8 <= 32 + sizeofcmds, "Truncated Mach-O load command")
+            cmd, cmdsize = struct.unpack("<II", prefix[off:off+8])
+            require(cmdsize >= 8 and cmdsize % 8 == 0 and off + cmdsize <= 32 + sizeofcmds,
+                    "Invalid Mach-O load command size")
+            if cmd == 0x19:
+                require(cmdsize >= 72, "Short LC_SEGMENT_64 command")
+                segname = bytes(prefix[off+8:off+24]).split(b"\x00", 1)[0]
+                _, _, fileoff, filesize = struct.unpack("<QQQQ", prefix[off+24:off+56])
+                if segname == b"__LINKEDIT":
+                    require(linkedit is None, "Duplicate __LINKEDIT segment")
+                    linkedit = (off, fileoff, filesize)
+                elif filesize > 0:
+                    require(fileoff + filesize <= file_len, "Mach-O segment out of bounds")
+            elif cmd == 0x1D:
+                require(cmdsize == 16 and idx + 1 == ncmds and code_sig is None,
+                        "Invalid LC_CODE_SIGNATURE position or size")
+                dataoff, datasize = struct.unpack("<II", prefix[off+8:off+16])
+                code_sig = (off, dataoff, datasize)
+            off += cmdsize
+        require(off == 32 + sizeofcmds and linkedit is not None,
+                "Missing __LINKEDIT or Mach-O load command mismatch")
+        le_off, le_fileoff, le_filesize = linkedit
+        require(le_fileoff >= 32 + sizeofcmds and le_fileoff + le_filesize == file_len,
+                "Mach-O __LINKEDIT does not end at EOF")
+        if code_sig is not None:
+            cs_off, dataoff, datasize = code_sig
+            require(dataoff >= le_fileoff and dataoff % 16 == 0 and dataoff + datasize == file_len,
+                    "Invalid LC_CODE_SIGNATURE bounds")
+            read_end = dataoff
+            pad = 0
+            struct.pack_into("<II", prefix, 16, ncmds - 1, sizeofcmds - 16)
+            prefix[cs_off:cs_off+16] = b"\x00" * 16
+        else:
+            read_end = file_len
+            pad = (16 - (file_len % 16)) % 16
+        canon_end = read_end + pad
+        canon_le_fs = canon_end - le_fileoff
+        canon_le_vms = ((canon_le_fs + page_size - 1) // page_size) * page_size
+        struct.pack_into("<Q", prefix, le_off + 32, canon_le_vms)
+        struct.pack_into("<Q", prefix, le_off + 48, canon_le_fs)
+        hasher = hashlib.sha256()
+        hasher.update(prefix)
+        hasher.update(memoryview(data)[len(prefix):read_end])
+        if pad:
+            hasher.update(b"\x00" * pad)
+        return hasher.hexdigest()
+
+    if target == "x86_64-pc-windows-msvc":
+        pe_off = struct.unpack("<I", data[0x3C:0x40])[0]
+        require(64 <= pe_off <= 65536 and pe_off + 24 <= file_len, "Invalid PE header offset")
+        sig, mach, nsec, _, sym_ptr, nsym, opt_sz, _ = struct.unpack("<4sHHIIIHH", data[pe_off:pe_off+24])
+        require(sig == b"PE\x00\x00" and mach == 0x8664 and 1 <= nsec <= 96
+                and sym_ptr == 0 and nsym == 0 and 152 <= opt_sz <= 4096,
+                "Invalid PE COFF header")
+        opt = pe_off + 24
+        sec_tab = opt + opt_sz
+        hdr_len = sec_tab + nsec * 40
+        require(hdr_len <= 65536 and hdr_len <= file_len, "Invalid PE header length")
+        prefix = bytearray(data[:hdr_len])
+        require(struct.unpack("<H", prefix[opt:opt+2])[0] == 0x020B, "Expected PE32+ optional header")
+        size_of_headers = struct.unpack("<I", prefix[opt+60:opt+64])[0]
+        num_rva = struct.unpack("<I", prefix[opt+108:opt+112])[0]
+        require(size_of_headers >= hdr_len and size_of_headers <= file_len and num_rva >= 5,
+                "Invalid PE optional header")
+        cert_off, cert_sz = struct.unpack("<II", prefix[opt+144:opt+152])
+        max_raw_end = size_of_headers
+        for sec in range(nsec):
+            so = sec_tab + sec * 40
+            raw_sz, raw_ptr = struct.unpack("<II", prefix[so+16:so+24])
+            if raw_sz > 0:
+                require(raw_ptr >= size_of_headers and raw_ptr + raw_sz <= file_len,
+                        "PE section out of bounds")
+                max_raw_end = max(max_raw_end, raw_ptr + raw_sz)
+        if cert_off == 0 and cert_sz == 0:
+            require(file_len == max_raw_end, "Unexpected PE trailing overlay")
+            read_end = file_len
+            pad = (8 - (file_len % 8)) % 8
+        else:
+            aligned_end = ((max_raw_end + 7) // 8) * 8
+            require(cert_off == aligned_end and cert_sz > 0 and cert_off + cert_sz == file_len,
+                    "Invalid PE certificate table bounds")
+            read_end = cert_off
+            pad = 0
+        prefix[opt+64:opt+68] = b"\x00" * 4
+        prefix[opt+144:opt+152] = b"\x00" * 8
+        hasher = hashlib.sha256()
+        hasher.update(prefix)
+        hasher.update(memoryview(data)[hdr_len:read_end])
+        if pad:
+            hasher.update(b"\x00" * pad)
+        return hasher.hexdigest()
+
+    if target == "x86_64-unknown-linux-gnu":
+        return sha(data)
+
+    raise ValueError(f"Unsupported target: {target}")
 
 
 def handshake(exe):
@@ -133,6 +249,7 @@ def build(destination, target, commit):
     files[NOTICES] = third_party(deps)
     files["manifest.json"] = encode({"build": expected, "contractVersion": ready["contractVersion"],
                                      "dependencyCount": len(deps),
+                                     "codeSha256": code_sha256(data, target),
                                      "sha256": {k: sha(v) for k, v in files.items()}})
     require(clean_commit() == commit, "Source changed during packaging")
     destination.mkdir(parents=True, exist_ok=True)
@@ -175,9 +292,13 @@ def inventory(folder, commit):
             require(manifest["dependencyCount"] > 0 and
                     z.read(NOTICES).count(b"\n=== ") == manifest["dependencyCount"],
                     f"Incomplete notices in {name}")
-            check_machine(z.read(exe), target)
+            exe_data = z.read(exe)
+            expected_code_sha = code_sha256(exe_data, target)
+            require(manifest.get("codeSha256") == expected_code_sha,
+                    f"Code checksum mismatch in {name}")
         archives[name] = {"target": target, "sha256": sha(path.read_bytes()),
                           "executableSha256": manifest["sha256"][exe],
+                          "codeSha256": expected_code_sha,
                           "dependencyCount": manifest["dependencyCount"]}
     sums = "".join(f"{v['sha256']}  {k}\n" for k, v in sorted(archives.items()))
     return {"SHA256SUMS": sums.encode(), "manifest.json": encode({
