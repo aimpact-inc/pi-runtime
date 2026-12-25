@@ -53,11 +53,18 @@ python3 scripts/package_runtime.py verify --out target/dist
 ```
 
 The outer `manifest.json` records the common commit, package version, RPC
-contract, targets, archive and executable digests. `SHA256SUMS` covers the
-four ZIPs. Verification checks archive contents and both manifests without
-executing binaries from other machines. Hosts must obtain expected digests
-from a trusted source and check the extracted binary before launch.
-These commands stay local.
+contract, targets, archive digests, raw executable digests
+(`executableSha256`), and signing-invariant image digests (`codeSha256`).
+`executableSha256` verifies downloaded archive contents byte for byte.
+`codeSha256` strips platform code signatures and alignment padding added by
+signing (Mach-O `__LINKEDIT` / `LC_CODE_SIGNATURE` and PE32+ `CheckSum` /
+Certificate Table) so downstream applications can sign bundled executables
+with their own certificates while still verifying all executable code and data
+before launch. On Linux ELF64, `codeSha256` matches `executableSha256`.
+`SHA256SUMS` covers the four ZIPs. Verification checks archive contents and
+both manifests without executing binaries from other machines. Hosts must
+obtain expected digests from a trusted source and check the extracted binary
+before launch. These commands stay local.
 
 ## Publish a release
 
@@ -68,6 +75,8 @@ on one machine per target and attaches the four ZIPs, `SHA256SUMS` and
 that tag already exists. On another branch it only packages.
 
 Nothing is public until the owner publishes the draft, which creates the tag at
-the packaged commit. Executables are not signed with a developer certificate,
-so macOS or Windows may block a copy downloaded with a browser. The Linux
-executable is built on Ubuntu 22.04 (glibc 2.35).
+the packaged commit. Release executables are not signed with a developer
+certificate, so macOS or Windows may block a copy downloaded directly with a
+browser; downstream applications can sign the bundled executable with their own
+certificate and verify it against `codeSha256`. The Linux executable is built
+on Ubuntu 22.04 (glibc 2.35).
