@@ -93,7 +93,7 @@ The searcher runs a single-turn request without host tools, reuses the runtime's
 
 ### Host search
 
-Select `"fallback": {"type": "host"}` in auto mode. Use a host that can enforce one upstream search per authorized operation. The runtime owns the reserved `web_search` schema. Leave it out of `configure_external_tools`. The host receives an `external_tool_request` with `toolName: "web_search"`, `arguments.query`, `operationId` and `search: {"route":"host","maxSearches":1}`. Return the actual provider and one search using the ordinary tool response.
+Select `"fallback": {"type": "host"}` in auto mode. Use a host that can enforce one upstream search per authorized operation. The runtime owns the reserved `web_search` schema. Leave it out of `configure_external_tools`. Alongside required `query` (`1..=10000` characters), `web_search` exposes the optional filter parameters `count` (`1..=20`), `allowedDomains` (up to 20 strings), `blockedDomains` (up to 20 strings) and `recencyDays` (`1..=3650`), with `additionalProperties: false`. Invalid arguments fail schema validation before dispatching to the host. The host receives an `external_tool_request` with `toolName: "web_search"`, the validated `arguments` unchanged (including any filter parameters), `operationId` and `search: {"route":"host","maxSearches":1}`. Return the actual provider and one search using the ordinary tool response.
 
 ```json
 {
