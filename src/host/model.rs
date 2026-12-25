@@ -536,6 +536,7 @@ impl Turn {
         }
         let mut retry = 0;
         let mut overflow = false;
+        let suppress_compaction = !summary && self.expected_request_digest().is_some();
         let mut compacted = false;
         let mut continuations = 0;
         let mut emitted_start = false;
@@ -562,7 +563,8 @@ impl Turn {
                 let tokens = size(&records) + extra;
                 // A history from a larger model can take several summaries.
                 // Each one shortens it, or fails and ends the turn.
-                if tokens > allowed || (!compacted && tokens >= threshold) {
+                if !suppress_compaction && (tokens > allowed || (!compacted && tokens >= threshold))
+                {
                     self.compact_for_request((tokens > allowed).then(|| Fault::Overflow.into()))
                         .await?;
                     compacted = true;

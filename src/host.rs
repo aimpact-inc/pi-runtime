@@ -113,6 +113,7 @@ pub(crate) struct Turn {
     pub searched: AtomicBool,
     pub(crate) search_in_flight: AtomicBool,
     registry: Registry,
+    expected_digest: Mutex<Option<String>>,
     reply: Mutex<ReplyMetadata>,
     failure: Mutex<Option<String>>,
     blamed: Mutex<Option<Failure>>,
@@ -126,7 +127,12 @@ impl Turn {
     pub fn search(&self) -> Option<&SearchConfig> {
         self.shared.target.config.search.as_ref()
     }
-    fn new(shared: Arc<Shared>, registry: Registry, id: String) -> Arc<Self> {
+    fn new(
+        shared: Arc<Shared>,
+        registry: Registry,
+        id: String,
+        expected_digest: Option<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             shared,
             registry,
@@ -134,6 +140,7 @@ impl Turn {
             signal: CancellationToken::new(),
             searched: AtomicBool::new(false),
             search_in_flight: AtomicBool::new(false),
+            expected_digest: Mutex::new(expected_digest),
             reply: Mutex::default(),
             failure: Mutex::new(None),
             blamed: Mutex::new(None),
@@ -141,6 +148,17 @@ impl Turn {
             interrupted: AtomicBool::new(false),
             slots: Semaphore::new(MAX_PENDING),
         })
+    }
+    pub(crate) fn expected_request_digest(&self) -> Option<String> {
+        self.expected_digest
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+    pub(crate) fn clear_expected_request_digest(&self) {
+        if let Ok(mut slot) = self.expected_digest.lock() {
+            *slot = None;
+        }
     }
     fn search_state(&self) -> Result<Value> {
         let enabled = self.search().is_some_and(|c| c.max_searches != Some(0));
@@ -200,6 +218,110 @@ fn text_field<'a>(msg: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("invalid {key}").into())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HistoryRole {
+    User,
+    Assistant,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryEntry {
+    role: HistoryRole,
+    text: String,
+}
+
+fn parse_history(value: Option<&Value>, required: bool) -> Result<Vec<HistoryEntry>> {
+    let Some(value) = value else {
+        return if required {
+            Err("expected messages array".into())
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let entries: Vec<HistoryEntry> = serde_json::from_value(value.clone())?;
+    for entry in &entries {
+        if entry.text.trim().is_empty() {
+            return Err("history message text must not be empty".into());
+        }
+    }
+    Ok(entries)
+}
+
+fn build_history_messages(
+    entries: Vec<HistoryEntry>,
+    model: &crate::ai::Model,
+) -> Vec<crate::agent::AgentMessage> {
+    entries
+        .into_iter()
+        .map(|entry| match entry.role {
+            HistoryRole::User => {
+                crate::agent::AgentMessage::User(crate::ai::UserMessage::new(entry.text, 0))
+            }
+            HistoryRole::Assistant => {
+                let mut msg = crate::ai::AssistantMessage::empty(
+                    model.api.clone(),
+                    model.provider.clone(),
+                    model.id.clone(),
+                    0,
+                );
+                msg.content.push(crate::ai::Content::text(entry.text));
+                msg.stop_reason = crate::ai::StopReason::Stop;
+                crate::agent::AgentMessage::Assistant(Box::new(msg))
+            }
+        })
+        .collect()
+}
+
+fn parse_sha256_digest(value: &Value) -> Result<String> {
+    value
+        .as_str()
+        .filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| "invalid expectedRequestBodySha256".into())
+}
+
+fn definition_to_tool(def: ExternalToolDefinition) -> crate::ai::Tool {
+    crate::ai::Tool {
+        name: def.name,
+        description: def.description,
+        parameters: crate::ai::Schema::new(def.input_schema),
+        constrained_sampling: None,
+    }
+}
+
+fn seed_history(shared: &Shared, msg: &Value) -> Result<Value> {
+    let entries = parse_history(msg.get("messages"), true)?;
+    let count = entries.len();
+    let messages = build_history_messages(entries, &shared.target.model);
+    let metadata = serde_json::to_string(&json!({"seeded": true}))?;
+    shared.journal.transaction(|tx| {
+        for check in [
+            "SELECT 1 FROM messages LIMIT 1",
+            "SELECT 1 FROM summaries LIMIT 1",
+            "SELECT 1 FROM operations LIMIT 1",
+            "SELECT 1 FROM turn_state WHERE turn IS NOT NULL LIMIT 1",
+        ] {
+            if tx.prepare(check)?.exists([])? {
+                return Err("cannot seed history: session is not empty".into());
+            }
+        }
+        for (idx, message) in messages.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO messages(seq,body,metadata,active) VALUES (?,?,?,1)",
+                rusqlite::params![(idx + 1) as i64, serde_json::to_string(message)?, metadata],
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(json!({"seeded": count}))
 }
 
 pub(super) fn tool_image_policy(model: &crate::ai::Model) -> ImagePolicy {
@@ -276,6 +398,7 @@ impl Host {
         }
         let pending = db.active_turn()?;
         let mut turn_id = id();
+        let mut expected_digest = None;
         let action = match msg["type"].as_str() {
             Some("resume_pending") => {
                 let Some(saved) = pending else {
@@ -324,6 +447,10 @@ impl Host {
                 if request_id.is_none() && pending.is_some() {
                     return Err("interrupted turn must be resolved first".into());
                 }
+                expected_digest = msg
+                    .get("expectedRequestBodySha256")
+                    .map(parse_sha256_digest)
+                    .transpose()?;
                 let allow_images = self
                     .shared
                     .target
@@ -360,7 +487,12 @@ impl Host {
                 }
             }
         };
-        let turn = Turn::new(self.shared.clone(), self.registry.clone(), turn_id.clone());
+        let turn = Turn::new(
+            self.shared.clone(),
+            self.registry.clone(),
+            turn_id.clone(),
+            expected_digest,
+        );
         let resume = matches!(action, Action::Resume);
         if resume && turn.search_state()?["executed"] == true {
             turn.searched
@@ -392,6 +524,7 @@ impl Host {
             "get_pending_operations" => Ok(json!({"operations":db.pending()?})),
             "resolve_external_tool" if idle => recovery::resolve(&self.shared, &self.registry, msg),
             "discard_turn" if idle => recovery::discard_turn(&self.shared, msg).await,
+            "seed_history" if idle => seed_history(&self.shared, msg),
             "configure_external_tools" if idle => {
                 let registry = Registry::configure(msg)?;
                 self.registry = registry;
@@ -454,9 +587,10 @@ impl Host {
             "cancel_queued" => {
                 Ok(json!({"cancelled":db.cancel_queued(text_field(msg,"entryId")?)?}))
             }
-            "configure_external_tools" | "resolve_external_tool" | "discard_turn" => {
-                Err("not permitted during a run".into())
-            }
+            "configure_external_tools"
+            | "resolve_external_tool"
+            | "discard_turn"
+            | "seed_history" => Err("not permitted during a run".into()),
             _ => Err("unsupported host command".into()),
         }
     }
@@ -534,7 +668,7 @@ impl Host {
                 let next = id();
                 db.admit_prompt(&next, text, Some(&qid), None, &self.shared.target.config)?;
                 self.begin(
-                    Turn::new(self.shared.clone(), self.registry.clone(), next),
+                    Turn::new(self.shared.clone(), self.registry.clone(), next, None),
                     drive::Action::Prompt,
                 );
             }
@@ -553,6 +687,103 @@ pub async fn run(args: &[String]) -> i32 {
     }
 }
 
+async fn run_prepare(input: Value) -> Result<()> {
+    // Reject implicit Magpie discovery before catalog::resolve so prepare stays strictly offline.
+    if input.get("provider").and_then(Value::as_str) == Some("magpie")
+        && (input.get("api").is_none()
+            || input.get("contextWindow").is_none()
+            || input.get("maxTokens").is_none())
+    {
+        return Err(
+            "prepare mode requires explicit api, contextWindow, and maxTokens for magpie".into(),
+        );
+    }
+    let (config, _, _) = crate::catalog::resolve(input, false, false).await?;
+    let target = Arc::new(config.bind_for_prepare()?);
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let raw = read_frame(&mut stdin)
+        .await
+        .map_err(|_| "invalid RPC frame")?
+        .ok_or("missing prepare input frame")?;
+    let msg: Value = serde_json::from_slice(&raw)?;
+    let obj = msg
+        .as_object()
+        .ok_or("prepare input must be a JSON object")?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "tools" | "appendSystemPrompt" | "history" | "message" | "content"
+        ) {
+            return Err(format!("unexpected prepare field: {key}").into());
+        }
+    }
+    let mut registry_msg = json!({
+        "tools": obj.get("tools").cloned().unwrap_or_else(|| json!([])),
+    });
+    if let Some(append) = obj.get("appendSystemPrompt") {
+        registry_msg["appendSystemPrompt"] = append.clone();
+    }
+    let registry = Registry::configure(&registry_msg)?;
+    let history = parse_history(obj.get("history"), false)?;
+    let allow_images = target
+        .model
+        .input
+        .contains(&crate::ai::InputModality::Image);
+    let content = parse_user_content(&msg, allow_images)?;
+    let mut messages = build_history_messages(history, &target.model);
+    messages.push(crate::agent::AgentMessage::User(crate::ai::UserMessage {
+        role: crate::ai::types::UserRole,
+        content,
+        timestamp: 0,
+    }));
+    let mut tools = Vec::new();
+    if let Some(search) = &target.config.search {
+        tools.extend(
+            crate::search::tool_definitions(search)
+                .into_iter()
+                .map(definition_to_tool),
+        );
+    }
+    tools.extend(registry.definitions.iter().cloned().map(definition_to_tool));
+    let system_prompt = drive::assemble_system_prompt(&target.config, &registry);
+    let ctx = crate::ai::Context {
+        system_prompt: (!system_prompt.is_empty()).then_some(system_prompt),
+        messages: crate::agent::hooks::default_convert_to_llm(messages),
+        tools,
+    };
+    let exchange = Arc::new(crate::exchange::PrepareExchange::new(target.clone()));
+    let mut opts = crate::ai::SimpleStreamOptions::default();
+    drive::apply_turn_stream_options(&target.config, &mut opts, true);
+    opts.exchange = Some(exchange.clone());
+    let mut stream = target
+        .provider
+        .stream_simple(&target.model, &ctx, &opts)
+        .await;
+    let mut last_error = None;
+    while let Some(event) = stream.next().await {
+        if let crate::ai::AssistantMessageEvent::Error { error, .. } = event {
+            last_error = error.error_message;
+        }
+    }
+    let Some((body_sha256, body_bytes)) = exchange.take_captured() else {
+        return Err(last_error
+            .unwrap_or_else(|| "failed to prepare request body".into())
+            .into());
+    };
+    println!(
+        "{}",
+        json!({
+            "type": "prepared_request",
+            "protocol": "rpi",
+            "version": 1,
+            "contractVersion": RPC_CONTRACT_VERSION,
+            "bodySha256": body_sha256,
+            "bodyBytes": body_bytes,
+        })
+    );
+    Ok(())
+}
+
 async fn serve(args: &[String]) -> Result<()> {
     if args.len() == 1 && args[0] == "--list-providers" {
         println!("{}", crate::catalog::describe());
@@ -561,35 +792,50 @@ async fn serve(args: &[String]) -> Result<()> {
     let mut path = None;
     let mut list_models = false;
     let mut rpc_mode = false;
+    let mut prepare_mode = false;
     let mut handoff = false;
     let mut search_handoff = false;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--list-models" if !list_models => list_models = true,
-            "--mode" if !rpc_mode && args.next().map(String::as_str) == Some("rpc") => {
-                rpc_mode = true
-            }
+            "--mode" if !rpc_mode && !prepare_mode => match args.next().map(String::as_str) {
+                Some("rpc") => rpc_mode = true,
+                Some("prepare") => prepare_mode = true,
+                _ => {
+                    return Err(
+                        "expected --mode rpc|prepare --host-config <absolute path> [--rpc-startup-credential] [--rpc-startup-search-credential]"
+                            .into(),
+                    )
+                }
+            },
             "--host-config" if path.is_none() => path = args.next(),
             "--rpc-startup-credential" if !handoff => handoff = true,
             "--rpc-startup-search-credential" if !search_handoff => search_handoff = true,
             _ => {
                 return Err(
-                    "expected --mode rpc --host-config <absolute path> [--rpc-startup-credential] [--rpc-startup-search-credential]"
+                    "expected --mode rpc|prepare --host-config <absolute path> [--rpc-startup-credential] [--rpc-startup-search-credential]"
                         .into(),
                 )
             }
         }
     }
-    if list_models == rpc_mode {
+    if usize::from(list_models) + usize::from(rpc_mode) + usize::from(prepare_mode) != 1 {
         return Err(
-            "expected either --mode rpc or --list-models with --host-config <absolute path>".into(),
+            "expected exactly one of --mode rpc, --mode prepare, or --list-models with --host-config <absolute path>"
+                .into(),
         );
+    }
+    if prepare_mode && (handoff || search_handoff) {
+        return Err("startup credential flags are not permitted with --mode prepare".into());
     }
     if list_models && search_handoff {
         return Err("--rpc-startup-search-credential is only valid with --mode rpc".into());
     }
     let input = Config::read(Path::new(path.ok_or("--host-config is required")?))?;
+    if prepare_mode {
+        return run_prepare(input).await;
+    }
     if list_models {
         println!("{}", crate::catalog::list_models(input, handoff).await?);
         return Ok(());
@@ -648,7 +894,7 @@ async fn serve(args: &[String]) -> Result<()> {
         "limits": {"frameBytes": MAX_FRAME_BYTES, "maxConcurrentPrompts": 1},
         "promptRequestId": true,
         "supportedCommands": [
-            "ping", "get_state", "get_messages", "prompt", "resume_pending", "discard_turn",
+            "ping", "get_state", "get_messages", "seed_history", "prompt", "resume_pending", "discard_turn",
             "compact", "queue_message", "resume_queue", "cancel_queued",
             "configure_external_tools", "external_tool_response", "external_tool_progress",
             "get_pending_operations", "resolve_external_tool", "get_usage", "abort", "stop_run",

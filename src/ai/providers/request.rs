@@ -90,6 +90,15 @@ impl PreparedJsonRequest {
         idle_timeout: Option<Duration>,
         exchange: Option<&dyn ProviderExchange>,
     ) -> Result<reqwest::Response, crate::ai::AiError> {
+        if let Some(exchange) = exchange {
+            let Some(body) = self.request.body().and_then(|b| b.as_bytes()) else {
+                return Err(crate::ai::AiError::Provider {
+                    code: "request_not_replayable".into(),
+                    message: "encoded JSON request body is unavailable".into(),
+                });
+            };
+            exchange.before_send(body)?;
+        }
         let request = self
             .request
             .try_clone()
