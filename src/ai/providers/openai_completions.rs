@@ -220,7 +220,7 @@ async fn run_stream(
     };
     drop(body);
     let response = retry_provider_request(
-        || request.send(idle_timeout),
+        || request.send_with_exchange(idle_timeout, opts.exchange.as_deref()),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,
