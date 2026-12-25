@@ -110,6 +110,11 @@ pub trait ProviderExchange: Send + Sync {
         None
     }
     fn prepare(&self, body: &mut serde_json::Value) -> Result<(), String>;
+    /// Invoked with the exact encoded HTTP request body bytes immediately before
+    /// any network I/O. Returning `Err` aborts the request without sending.
+    fn before_send(&self, _body: &[u8]) -> Result<(), crate::ai::AiError> {
+        Ok(())
+    }
     /// Latest normalized, non-secret rate-limit snapshot extracted from HTTP
     /// response headers for this attempt (`None` when absent on the latest
     /// response). Raw headers never cross this boundary.

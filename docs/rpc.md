@@ -20,6 +20,12 @@ Pin the archive digest before starting the process. Check the expected package v
 
 For model selection before opening a session, use [discovery](providers.md#选择与发现). `--list-providers` is local. `--list-models --host-config <absolute path>` accepts the startup credential flag and exits after its `models` frame. It does not open a session or send prompts.
 
+For offline request-body inspection before opening a session, run `pi-runtime --mode prepare --host-config /absolute/path/to/config.json` (startup credential flags are rejected). Write one UTF-8 JSON object (at most 4 MiB) to stdin with `message` (or multimodal `content`) and optional `tools`, `appendSystemPrompt`, and ordered `history` (`[{"role":"user"|"assistant","text":"..."}]`); unknown fields are rejected. It reuses the exact provider serialization path with no API key, no network I/O, and no session written to disk, prints one `prepared_request` line with `bodySha256` (64 lowercase hex characters) and `bodyBytes`, and exits `0`.
+
+```json
+{"type":"prepared_request","protocol":"rpi","version":1,"contractVersion":1,"bodySha256":"<64 lowercase hex>","bodyBytes":1234}
+```
+
 ### Configuration
 
 | Field | Meaning |
@@ -75,12 +81,15 @@ Check `cacheRead` and `cacheWrite` in `request_usage` to see what the vendor rep
 
 ## Turn lifecycle
 
-1. Register authorized tools while idle. Validation covers the whole registration batch. Set `appendSystemPrompt` on the same command if needed.
-2. Submit `prompt` with a string `message` (or multimodal `content`) and an optional idempotent `requestId` (1–128 non-control characters, advertised by `ready.promptRequestId: true`). The runtime emits ordered events including `message_update` deltas for text, available reasoning summaries and tool parameters. Incomplete parameters are previews. Only `external_tool_request` authorizes the host to consider execution.
+1. On a brand-new empty session while idle, optionally call `seed_history` with `{"type":"seed_history","messages":[{"role":"user"|"assistant","text":"..."}]}` to write ordered prior text messages in one transaction. Sessions with any existing message, summary, pending operation, or active turn are rejected.
+2. Register authorized tools while idle. Validation covers the whole registration batch. Set `appendSystemPrompt` on the same command if needed.
+3. Submit `prompt` with a string `message` (or multimodal `content`), an optional idempotent `requestId` (1–128 non-control characters, advertised by `ready.promptRequestId: true`), and an optional `expectedRequestBodySha256` (64 lowercase hex characters from `--mode prepare`).
+   - When `expectedRequestBodySha256` is present, pre-first-request auto-compaction and `steer` injection are suppressed for that prompt. Immediately before network I/O, the runtime hashes the exact encoded HTTP request body bytes; on mismatch it aborts immediately without sending any HTTP request and settles `failed` with `failure.kind: "request_digest_mismatch"`, `retryable: false`, `expectedSha256`, `actualSha256`, and `actualBytes`.
+   - The runtime emits ordered events including `message_update` deltas for text, available reasoning summaries and tool parameters. Incomplete parameters are previews. Only `external_tool_request` authorizes the host to consider execution.
    - When `requestId` is supplied, it is committed atomically with the turn and content digest. Replaying the same `requestId` with identical content after the turn settles (including after restart or `discard_turn`) returns `{"accepted":true,"duplicate":true,"turnId":"...","resumed":false,"settled":{"outcome":"...","error":...,"failure":...}}` without starting a new turn or model request. Replaying a `requestId` whose turn is still interrupted fails closed until resolved/resumed via `resume_pending` or `discard_turn`. Reusing a `requestId` with different content fails closed.
-3. The host validates arguments and current authorization before execution. On each write, it stores the operation identity and outcome durably with its business mutation. It must retain the outcome for later recovery.
-4. During a run, `queue_message` with `deliverAs: "steer"` adds an instruction at a tool boundary. A late instruction is refused or reported as `steering_unapplied`. With `"followUp"`, each item starts a separate turn in FIFO order. Use `cancel_queued` with `entryId` to withdraw it.
-5. `abort` and `stop_run` stop dispatch and pause queued work. The host can issue `resume_queue` after resolving any interrupted turn. `compact` requests a summary while idle. `stop` exits the process. EOF cancels active work.
+4. The host validates arguments and current authorization before execution. On each write, it stores the operation identity and outcome durably with its business mutation. It must retain the outcome for later recovery.
+5. During a run, `queue_message` with `deliverAs: "steer"` adds an instruction at a tool boundary. A late instruction is refused or reported as `steering_unapplied`. With `"followUp"`, each item starts a separate turn in FIFO order. Use `cancel_queued` with `entryId` to withdraw it.
+6. `abort` and `stop_run` stop dispatch and pause queued work. The host can issue `resume_queue` after resolving any interrupted turn. `compact` requests a summary while idle. `stop` exits the process. EOF cancels active work.
 
 ```json
 {"id":"config","type":"configure_external_tools","tools":[{"name":"save","description":"Commit a reviewed change","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"}},"required":["revision"],"additionalProperties":false},"timeoutMs":120000}]}
@@ -160,6 +169,7 @@ By default an argument object that fails `inputSchema` validation goes back to t
 | `rate_limit` | Too many requests for now |
 | `model_not_found` | The model does not exist, or the account cannot use it |
 | `context_overflow` | The input does not fit. The runtime already tried one compaction where the history allowed it |
+| `request_digest_mismatch` | The encoded first HTTP request body did not match `expectedRequestBodySha256`; no network request was sent. `failure` also reports `expectedSha256`, `actualSha256`, and `actualBytes` |
 | `connection` | No connection, or the response ended before its final event |
 | `timeout` | No complete response in time |
 | `other` | Everything else, including a failed TLS verification and failures that no model request caused |

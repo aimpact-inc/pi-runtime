@@ -31,6 +31,8 @@ pub(crate) enum Fault {
     ModelNotFound,
     #[serde(rename = "context_overflow")]
     Overflow,
+    #[serde(rename = "request_digest_mismatch")]
+    RequestDigestMismatch,
     Connection,
     Timeout,
     #[serde(rename = "other")]
@@ -49,6 +51,12 @@ pub(crate) struct Failure {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_code: Option<String>,
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_bytes: Option<usize>,
 }
 
 impl From<Fault> for Failure {
@@ -58,6 +66,9 @@ impl From<Fault> for Failure {
             http_status: None,
             provider_code: None,
             retryable: kind.retryable(),
+            expected_sha256: None,
+            actual_sha256: None,
+            actual_bytes: None,
         }
     }
 }
@@ -164,7 +175,168 @@ struct Observed {
     retry_after: Option<Duration>,
     code: Option<String>,
     reason: Option<String>,
+    digest_mismatch: Option<(String, String, usize)>,
     content: bool,
+}
+
+pub(crate) fn first_request_search(
+    config: &crate::config::Config,
+    summary: bool,
+    remaining: Option<u32>,
+    already_searched: bool,
+) -> (&'static str, bool) {
+    let search = config.search.as_ref().filter(|_| !summary);
+    let native = search.filter(|s| s.mode == Mode::Native);
+    let force = search.is_some_and(|s| s.required) && !already_searched;
+    let kind = if summary {
+        "compaction"
+    } else if native.is_some() && remaining != Some(0) {
+        if config.access() == crate::catalog::Access::Gateway {
+            "gateway_search"
+        } else {
+            "native_search"
+        }
+    } else {
+        "model"
+    };
+    (kind, force)
+}
+
+pub(crate) fn prepare_request_body(
+    config: &crate::config::Config,
+    api: &Api,
+    history: &[Value],
+    kind: &str,
+    remaining: Option<u32>,
+    force: bool,
+    body: &mut Value,
+) -> std::result::Result<(), String> {
+    config.shape_request(body);
+    // A summary request is sent once. Writing it to a cache costs more.
+    if kind == "compaction" {
+        return Ok(());
+    }
+    config.cache_request(body);
+    if matches!(api, Api::OpenaiCompletions | Api::AnthropicMessages)
+        && history.iter().any(|v| !v.is_null())
+    {
+        let mut assistant = body["messages"]
+            .as_array_mut()
+            .ok_or("missing provider history")?
+            .iter_mut()
+            .filter(|m| m["role"] == "assistant");
+        for raw in history {
+            let m = assistant
+                .next()
+                .ok_or("cannot associate provider replay data")?;
+            if !raw.is_null() {
+                match api {
+                    Api::AnthropicMessages => m["content"] = raw.clone(),
+                    Api::OpenaiCompletions => {
+                        for field in [
+                            "server_tool_calls",
+                            "reasoning_details",
+                            "reasoning",
+                            "reasoning_content",
+                            "encrypted_content",
+                        ] {
+                            if let Some(value) = raw.get(field) {
+                                m[field] = value.clone();
+                            }
+                        }
+                    }
+                    _ => return Err("replay data belongs to another protocol".into()),
+                }
+            }
+        }
+        if assistant.next().is_some() {
+            return Err("ambiguous provider history".into());
+        }
+    }
+    if let Some(search) = &config.search {
+        if matches!(kind, "native_search" | "gateway_search") {
+            search.add_native(api, body, remaining, force)?;
+        } else if force && remaining != Some(0) {
+            match api {
+                Api::OpenaiCompletions => {
+                    body["tool_choice"] =
+                        json!({"type":"function","function":{"name":"web_search"}})
+                }
+                Api::OpenaiResponses => {
+                    body["tool_choice"] = json!({"type":"function","name":"web_search"})
+                }
+                Api::AnthropicMessages => {
+                    body["tool_choice"] = json!({"type":"tool","name":"web_search"})
+                }
+                Api::GoogleGenerativeAi => {
+                    body["toolConfig"]["functionCallingConfig"] =
+                        json!({"mode":"ANY","allowedFunctionNames":["web_search"]})
+                }
+                _ => return Err("unsupported search protocol".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Offline request-body capture exchange for `--mode prepare`. It reuses the
+/// exact body shaping path and aborts immediately before network I/O.
+pub(crate) struct PrepareExchange {
+    target: Arc<crate::config::Target>,
+    kind: &'static str,
+    remaining: Option<u32>,
+    force: bool,
+    captured: Mutex<Option<(String, usize)>>,
+}
+
+impl PrepareExchange {
+    pub(crate) fn new(target: Arc<crate::config::Target>) -> Self {
+        let remaining = target.config.search.as_ref().and_then(|s| s.max_searches);
+        let (kind, force) = first_request_search(&target.config, false, remaining, false);
+        Self {
+            target,
+            kind,
+            remaining,
+            force,
+            captured: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn take_captured(&self) -> Option<(String, usize)> {
+        self.captured.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+impl ProviderExchange for PrepareExchange {
+    fn permits_anonymous(&self) -> bool {
+        true
+    }
+
+    fn prepare(&self, body: &mut Value) -> std::result::Result<(), String> {
+        prepare_request_body(
+            &self.target.config,
+            &self.target.model.api,
+            &[],
+            self.kind,
+            self.remaining,
+            self.force,
+            body,
+        )
+    }
+
+    fn before_send(&self, body: &[u8]) -> std::result::Result<(), AiError> {
+        if let Ok(mut slot) = self.captured.lock() {
+            *slot = Some((crate::sha256_hex(body), body.len()));
+        }
+        Err(AiError::Provider {
+            code: "prepared_request_captured".into(),
+            message: "prepared request captured without sending".into(),
+        })
+    }
+
+    fn observe(&self, _kind: &str, _frame: &Value) {}
+
+    fn failed(&self, _error: &AiError) {}
 }
 
 pub(crate) struct Exchange {
@@ -195,24 +367,18 @@ impl Exchange {
             .map(|s| s.remaining(&shared.journal.usage(&turn.id)?))
             .transpose()?
             .flatten();
-        let force = search.is_some_and(|s| s.required) && !turn.searched.load(Ordering::Acquire);
+        let (kind, force) = first_request_search(
+            &shared.target.config,
+            summary,
+            remaining,
+            turn.searched.load(Ordering::Acquire),
+        );
         if force && remaining == Some(0) {
             return Err("required search exceeds turn limit".into());
         }
         // Keep observing the declared protocol after exhaustion. The server
         // may emit a search call without reporting a usage counter.
         let native = search.filter(|s| s.mode == Mode::Native);
-        let kind = if summary {
-            "compaction"
-        } else if native.is_some() && remaining != Some(0) {
-            if shared.target.config.access() == crate::catalog::Access::Gateway {
-                "gateway_search"
-            } else {
-                "native_search"
-            }
-        } else {
-            "model"
-        };
         let attempt =
             shared
                 .journal
@@ -397,11 +563,18 @@ impl Exchange {
             .reason
             .or_else(|| state.status.map(|status| format!("provider HTTP {status}")))
             .or_else(|| state.fault.map(|_| provider_error(state.code.as_deref())));
+        let (expected_sha256, actual_sha256, actual_bytes) = match state.digest_mismatch {
+            Some((expected, actual, bytes)) => (Some(expected), Some(actual), Some(bytes)),
+            None => (None, None, None),
+        };
         Ok(Observation {
             metadata,
             failure: Failure {
                 http_status: state.status,
                 provider_code: state.code,
+                expected_sha256,
+                actual_sha256,
+                actual_bytes,
                 ..state.fault.unwrap_or(Fault::Terminal).into()
             },
             retry_after: state.retry_after,
@@ -432,73 +605,15 @@ impl Exchange {
     }
 
     fn prepare_body(&self, body: &mut Value) -> std::result::Result<(), String> {
-        self.turn.shared.target.config.shape_request(body);
-        // A summary request is sent once. Writing it to a cache costs more.
-        if self.kind == "compaction" {
-            return Ok(());
-        }
-        self.turn.shared.target.config.cache_request(body);
-        let api = &self.turn.shared.target.model.api;
-        if matches!(api, Api::OpenaiCompletions | Api::AnthropicMessages)
-            && self.history.iter().any(|v| !v.is_null())
-        {
-            let mut assistant = body["messages"]
-                .as_array_mut()
-                .ok_or("missing provider history")?
-                .iter_mut()
-                .filter(|m| m["role"] == "assistant");
-            for raw in &self.history {
-                let m = assistant
-                    .next()
-                    .ok_or("cannot associate provider replay data")?;
-                if !raw.is_null() {
-                    match api {
-                        Api::AnthropicMessages => m["content"] = raw.clone(),
-                        Api::OpenaiCompletions => {
-                            for field in [
-                                "server_tool_calls",
-                                "reasoning_details",
-                                "reasoning",
-                                "reasoning_content",
-                                "encrypted_content",
-                            ] {
-                                if let Some(value) = raw.get(field) {
-                                    m[field] = value.clone();
-                                }
-                            }
-                        }
-                        _ => return Err("replay data belongs to another protocol".into()),
-                    }
-                }
-            }
-            if assistant.next().is_some() {
-                return Err("ambiguous provider history".into());
-            }
-        }
-        if let Some(search) = self.turn.search() {
-            if self.offers_model_search() {
-                search.add_native(api, body, self.remaining, self.force)?;
-            } else if self.force && self.remaining != Some(0) {
-                match api {
-                    Api::OpenaiCompletions => {
-                        body["tool_choice"] =
-                            json!({"type":"function","function":{"name":"web_search"}})
-                    }
-                    Api::OpenaiResponses => {
-                        body["tool_choice"] = json!({"type":"function","name":"web_search"})
-                    }
-                    Api::AnthropicMessages => {
-                        body["tool_choice"] = json!({"type":"tool","name":"web_search"})
-                    }
-                    Api::GoogleGenerativeAi => {
-                        body["toolConfig"]["functionCallingConfig"] =
-                            json!({"mode":"ANY","allowedFunctionNames":["web_search"]})
-                    }
-                    _ => return Err("unsupported search protocol".into()),
-                }
-            }
-        }
-        Ok(())
+        prepare_request_body(
+            &self.turn.shared.target.config,
+            &self.turn.shared.target.model.api,
+            &self.history,
+            self.kind,
+            self.remaining,
+            self.force,
+            body,
+        )
     }
 }
 
@@ -523,6 +638,25 @@ impl ProviderExchange for Exchange {
                 s.fault = Some(Fault::Terminal);
             }
         })
+    }
+
+    fn before_send(&self, body: &[u8]) -> std::result::Result<(), AiError> {
+        if let Some(expected) = self.turn.expected_request_digest() {
+            let actual = crate::sha256_hex(body);
+            if actual != expected {
+                if let Ok(mut state) = self.state.lock() {
+                    state.fault = Some(Fault::RequestDigestMismatch);
+                    state.reason = Some("request body SHA-256 mismatch".into());
+                    state.digest_mismatch = Some((expected, actual, body.len()));
+                }
+                return Err(AiError::Provider {
+                    code: "request_digest_mismatch".into(),
+                    message: "request body SHA-256 mismatch".into(),
+                });
+            }
+            self.turn.clear_expected_request_digest();
+        }
+        Ok(())
     }
 
     fn observe_rate_limits(&self, limits: Option<&RateLimits>) {

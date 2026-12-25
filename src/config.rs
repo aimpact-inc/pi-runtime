@@ -700,34 +700,58 @@ impl Config {
         key: Option<SecretKey>,
         search_keys: SearchCredentials,
     ) -> Result<Target> {
-        if key.is_none()
-            && self.search.as_ref().is_some_and(|config| {
-                matches!(
-                    config.mode,
-                    crate::search::Mode::Independent | crate::search::Mode::CodingPlan
-                ) && config.max_searches != Some(0)
-            })
-        {
-            return Err("independent search needs an explicitly supplied credential".into());
-        }
-        if key.is_none() && !self.local {
-            return Err("use --rpc-startup-credential for this endpoint".into());
-        }
-        if let Some(headers) = &self.headers {
-            for secret in key
-                .iter()
-                .chain(search_keys.values().flatten())
-                .map(|k| k.as_str())
+        self.bind_inner(key, search_keys, false)
+    }
+
+    /// Build a `Target` solely for offline request-body preparation without
+    /// requiring credentials, reading CA files, or initializing network searchers.
+    pub(crate) fn bind_for_prepare(self) -> Result<Target> {
+        self.bind_inner(None, BTreeMap::new(), true)
+    }
+
+    fn bind_inner(
+        self,
+        key: Option<SecretKey>,
+        search_keys: SearchCredentials,
+        for_prepare: bool,
+    ) -> Result<Target> {
+        if !for_prepare {
+            if key.is_none()
+                && self.search.as_ref().is_some_and(|config| {
+                    matches!(
+                        config.mode,
+                        crate::search::Mode::Independent | crate::search::Mode::CodingPlan
+                    ) && config.max_searches != Some(0)
+                })
             {
-                validate_headers(headers, Some(secret))?;
+                return Err("independent search needs an explicitly supplied credential".into());
+            }
+            if key.is_none() && !self.local {
+                return Err("use --rpc-startup-credential for this endpoint".into());
+            }
+            if let Some(headers) = &self.headers {
+                for secret in key
+                    .iter()
+                    .chain(search_keys.values().flatten())
+                    .map(|k| k.as_str())
+                {
+                    validate_headers(headers, Some(secret))?;
+                }
             }
         }
-        let client = http_client_for(
-            &self.base_url,
-            self.proxy_url.as_deref(),
-            self.use_system_proxy,
-            self.ca_cert_path.as_deref(),
-        )?;
+        let client = if for_prepare {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|_| "failed to build offline HTTP client")?
+        } else {
+            http_client_for(
+                &self.base_url,
+                self.proxy_url.as_deref(),
+                self.use_system_proxy,
+                self.ca_cert_path.as_deref(),
+            )?
+        };
         let mut model = Model::new(
             &self.model,
             &self.model,
@@ -802,11 +826,12 @@ impl Config {
         )?;
         // Loading native roots can outlast a short ledger lookup. Prepare the
         // client at startup and never route loopback queries via a model proxy.
-        let loopback_search_client = if self.proxy_url.is_some() || self.use_system_proxy {
-            http_client_for("", None, false, self.ca_cert_path.as_deref())?
-        } else {
-            client.clone()
-        };
+        let loopback_search_client =
+            if !for_prepare && (self.proxy_url.is_some() || self.use_system_proxy) {
+                http_client_for("", None, false, self.ca_cert_path.as_deref())?
+            } else {
+                client.clone()
+            };
         let search_client = if (self.proxy_url.is_some() || self.use_system_proxy)
             && self
                 .search
@@ -819,32 +844,34 @@ impl Config {
             client
         };
         let mut searcher = None;
-        if let Some(search) = self.search.as_ref().filter(|s| s.max_searches != Some(0)) {
-            if search.mode == crate::search::Mode::Tool {
-                if let Some(tool) = &search.tool {
-                    for ep in tool.endpoints()? {
-                        if ep.provider.requires_key()
-                            && search_keys
-                                .get(ep.credential_slot())
-                                .is_none_or(Vec::is_empty)
-                        {
-                            return Err(format!(
-                                "missing search credential for slot '{}'; use --rpc-startup-search-credential",
-                                ep.credential_slot()
-                            )
-                            .into());
+        if !for_prepare {
+            if let Some(search) = self.search.as_ref().filter(|s| s.max_searches != Some(0)) {
+                if search.mode == crate::search::Mode::Tool {
+                    if let Some(tool) = &search.tool {
+                        for ep in tool.endpoints()? {
+                            if ep.provider.requires_key()
+                                && search_keys
+                                    .get(ep.credential_slot())
+                                    .is_none_or(Vec::is_empty)
+                            {
+                                return Err(format!(
+                                    "missing search credential for slot '{}'; use --rpc-startup-search-credential",
+                                    ep.credential_slot()
+                                )
+                                .into());
+                            }
                         }
                     }
-                }
-            } else if search.mode == crate::search::Mode::Searcher {
-                if let Some(cfg) = &search.searcher {
-                    searcher = Some(Arc::new(crate::search::bind_searcher(
-                        cfg,
-                        self.allow_lan_http,
-                        &search_keys,
-                        &search_client,
-                        &loopback_search_client,
-                    )?));
+                } else if search.mode == crate::search::Mode::Searcher {
+                    if let Some(cfg) = &search.searcher {
+                        searcher = Some(Arc::new(crate::search::bind_searcher(
+                            cfg,
+                            self.allow_lan_http,
+                            &search_keys,
+                            &search_client,
+                            &loopback_search_client,
+                        )?));
+                    }
                 }
             }
         }

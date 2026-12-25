@@ -12,14 +12,19 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn tools(turn: &Arc<Turn>) -> Result<Vec<Arc<dyn AgentTool>>> {
-    let Some(config) = turn
-        .search()
-        .filter(|c| c.mode != Mode::Native && c.max_searches != Some(0))
-    else {
-        return Ok(Vec::new());
-    };
+    let definitions = turn.search().map(tool_definitions).unwrap_or_default();
     let backend = Arc::new(SearchTool(turn.clone()));
-    let mut tools = Vec::new();
+    Ok(definitions
+        .into_iter()
+        .map(|definition| create_external_tool(definition, backend.clone()))
+        .collect())
+}
+
+pub(crate) fn tool_definitions(config: &super::SearchConfig) -> Vec<ExternalToolDefinition> {
+    if config.mode == Mode::Native || config.max_searches == Some(0) {
+        return Vec::new();
+    }
+    let mut definitions = Vec::new();
     for (name, arg, description) in [
         (
             "web_search",
@@ -56,17 +61,16 @@ pub(crate) fn tools(turn: &Arc<Turn>) -> Result<Vec<Arc<dyn AgentTool>>> {
                 "required":[arg],"additionalProperties":false
             })
         };
-        let definition = ExternalToolDefinition {
+        definitions.push(ExternalToolDefinition {
             name: name.into(),
             description: description.into(),
             input_schema,
             timeout_ms: None,
             parallel: false,
             host_validates: false,
-        };
-        tools.push(create_external_tool(definition, backend.clone()));
+        });
     }
-    Ok(tools)
+    definitions
 }
 
 struct SearchTool(Arc<Turn>);
