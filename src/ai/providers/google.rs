@@ -675,7 +675,7 @@ async fn run(
         .map_err(|_| invalid("cannot encode Gemini request"))?;
     let idle = opts.stream_idle_timeout();
     let response = retry_provider_request(
-        || request.send(idle),
+        || request.send_with_exchange(idle, opts.exchange.as_deref()),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,

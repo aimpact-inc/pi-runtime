@@ -8,6 +8,7 @@ use crate::ai::event_stream::AssistantMessageEventStream;
 use crate::ai::model::Model;
 use crate::ai::redact::RedactedHeaders;
 use crate::ai::types::{AssistantMessage, Context, DeferredHandle, ThinkingBudgets, ThinkingLevel};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
@@ -30,6 +31,67 @@ pub enum CacheRetention {
     Long,
 }
 
+/// Normalized non-secret rate-limit snapshot for one quota window.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<u64>,
+    /// Validated RFC 3339 timestamp when supplied (or converted from Unix epoch
+    /// seconds on generic reset headers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    /// Relative reset duration in seconds when supplied as a duration or delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_after_seconds: Option<f64>,
+}
+
+impl RateLimitWindow {
+    pub fn is_empty(&self) -> bool {
+        self.limit.is_none()
+            && self.remaining.is_none()
+            && self.reset_at.is_none()
+            && self.reset_after_seconds.is_none()
+    }
+}
+
+/// Normalized, non-secret rate-limit and quota response headers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general: Option<RateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<f64>,
+}
+
+impl RateLimits {
+    pub fn is_empty(&self) -> bool {
+        self.requests.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self.tokens.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self
+                .input_tokens
+                .as_ref()
+                .is_none_or(RateLimitWindow::is_empty)
+            && self
+                .output_tokens
+                .as_ref()
+                .is_none_or(RateLimitWindow::is_empty)
+            && self.general.as_ref().is_none_or(RateLimitWindow::is_empty)
+            && self.retry_after_seconds.is_none()
+    }
+}
+
 /// Per-request host integration at the decoded protocol boundary. It never
 /// receives transport credentials, headers, or a mutable URL.
 pub trait ProviderExchange: Send + Sync {
@@ -48,6 +110,10 @@ pub trait ProviderExchange: Send + Sync {
         None
     }
     fn prepare(&self, body: &mut serde_json::Value) -> Result<(), String>;
+    /// Latest normalized, non-secret rate-limit snapshot extracted from HTTP
+    /// response headers for this attempt (`None` when absent on the latest
+    /// response). Raw headers never cross this boundary.
+    fn observe_rate_limits(&self, _limits: Option<&RateLimits>) {}
     fn observe(&self, kind: &str, frame: &serde_json::Value);
     fn failed(&self, error: &crate::ai::AiError);
 }

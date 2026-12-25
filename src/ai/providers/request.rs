@@ -1,8 +1,11 @@
 //! Prepare replayable provider requests and bound HTTP error diagnostics.
+use crate::ai::provider::{ProviderExchange, RateLimitWindow, RateLimits};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const HTTP_ERROR_BODY_LIMIT: usize = 16 * 1024;
 const MAX_PARSED_RETRY_AFTER_SECS: u64 = 86_400 * 365;
+const MIN_UNIX_EPOCH_RESET_SECS: u64 = 1_000_000_000;
+const MAX_UNIX_EPOCH_RESET_SECS: u64 = 253_402_300_799;
 
 pub(super) struct PreparedJsonRequest {
     client: reqwest::Client,
@@ -74,9 +77,18 @@ impl PreparedJsonRequest {
         self.request.body()?.as_bytes().map(|body| body.len())
     }
 
+    #[cfg(test)]
     pub(super) async fn send(
         &self,
         idle_timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, crate::ai::AiError> {
+        self.send_with_exchange(idle_timeout, None).await
+    }
+
+    pub(super) async fn send_with_exchange(
+        &self,
+        idle_timeout: Option<Duration>,
+        exchange: Option<&dyn ProviderExchange>,
     ) -> Result<reqwest::Response, crate::ai::AiError> {
         let request = self
             .request
@@ -90,12 +102,305 @@ impl PreparedJsonRequest {
             .execute(request)
             .await
             .map_err(transport_error)?;
+        if let Some(exchange) = exchange {
+            // Replace the snapshot per HTTP response so a retry never retains
+            // stale quota or retry-after headers from an earlier attempt.
+            let limits = extract_rate_limits(response.headers(), SystemTime::now());
+            exchange.observe_rate_limits(limits.as_ref());
+        }
         if response.status().is_success() {
             Ok(response)
         } else {
             Err(read_http_error(response, idle_timeout).await)
         }
     }
+}
+
+fn first_parsed<T>(
+    headers: &reqwest::header::HeaderMap,
+    names: &[&str],
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    names.iter().find_map(|name| {
+        headers
+            .get(*name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(&parse)
+    })
+}
+
+fn parse_u64_strict(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_fixed_digits(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_duration_seconds(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.bytes().filter(|&b| b == b'.').count() <= 1
+        && s != "."
+    {
+        let secs: f64 = s.parse().ok()?;
+        return (secs.is_finite() && secs >= 0.0 && secs <= MAX_PARSED_RETRY_AFTER_SECS as f64)
+            .then_some(secs);
+    }
+    let mut rest = s;
+    let mut total = 0.0_f64;
+    let mut saw_part = false;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let num_str = &rest[..num_end];
+        if num_str == "." || num_str.bytes().filter(|&b| b == b'.').count() > 1 {
+            return None;
+        }
+        let value: f64 = num_str.parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        rest = &rest[num_end..];
+        let (unit_len, secs) = if rest.starts_with("ms") {
+            (2, value / 1_000.0)
+        } else if rest.starts_with("us") {
+            (2, value / 1_000_000.0)
+        } else if rest.starts_with("µs") {
+            ("µs".len(), value / 1_000_000.0)
+        } else if rest.starts_with("ns") {
+            (2, value / 1_000_000_000.0)
+        } else if rest.starts_with('h') {
+            (1, value * 3_600.0)
+        } else if rest.starts_with('m') {
+            (1, value * 60.0)
+        } else if rest.starts_with('s') {
+            (1, value)
+        } else {
+            return None;
+        };
+        total += secs;
+        if !total.is_finite() || total > MAX_PARSED_RETRY_AFTER_SECS as f64 {
+            return None;
+        }
+        rest = &rest[unit_len..];
+        saw_part = true;
+    }
+    saw_part.then_some(total)
+}
+
+/// Inverse of `days_from_civil` (Howard Hinnant's civil-from-days formula).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn unix_secs_to_rfc3339(secs: u64) -> Option<String> {
+    if !(MIN_UNIX_EPOCH_RESET_SECS..=MAX_UNIX_EPOCH_RESET_SECS).contains(&secs) {
+        return None;
+    }
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+fn parse_rfc3339(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if !s.is_ascii() {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_fixed_digits(&s[0..4])? as i64;
+    let month = parse_fixed_digits(&s[5..7])?;
+    let day = parse_fixed_digits(&s[8..10])?;
+    let hour = parse_fixed_digits(&s[11..13])?;
+    let minute = parse_fixed_digits(&s[14..16])?;
+    let second = parse_fixed_digits(&s[17..19])?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut tz = &s[19..];
+    if let Some(after_dot) = tz.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=9).contains(&frac_len) {
+            return None;
+        }
+        tz = &after_dot[frac_len..];
+    }
+    let tz_ok = match tz.as_bytes() {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', _, _, b':', _, _] => matches!(
+            (parse_fixed_digits(&tz[1..3]), parse_fixed_digits(&tz[4..6])),
+            (Some(oh), Some(om)) if oh <= 23 && om <= 59
+        ),
+        _ => false,
+    };
+    tz_ok.then(|| s.to_owned())
+}
+
+fn parse_reset(raw: &str, allow_unix_epoch: bool) -> Option<(Option<String>, Option<f64>)> {
+    if let Some(ts) = parse_rfc3339(raw) {
+        return Some((Some(ts), None));
+    }
+    if allow_unix_epoch {
+        if let Some(secs) = parse_u64_strict(raw) {
+            if let Some(ts) = unix_secs_to_rfc3339(secs) {
+                return Some((Some(ts), None));
+            }
+        }
+    }
+    parse_duration_seconds(raw).map(|secs| (None, Some(secs)))
+}
+
+fn extract_window(
+    headers: &reqwest::header::HeaderMap,
+    limit_names: &[&str],
+    remaining_names: &[&str],
+    reset_names: &[&str],
+    allow_unix_epoch: bool,
+) -> Option<RateLimitWindow> {
+    let limit = first_parsed(headers, limit_names, parse_u64_strict);
+    let remaining = first_parsed(headers, remaining_names, parse_u64_strict);
+    let (reset_at, reset_after_seconds) = first_parsed(headers, reset_names, |raw| {
+        parse_reset(raw, allow_unix_epoch)
+    })
+    .unwrap_or((None, None));
+    let window = RateLimitWindow {
+        limit,
+        remaining,
+        reset_at,
+        reset_after_seconds,
+    };
+    (!window.is_empty()).then_some(window)
+}
+
+/// Extract normalized, strictly typed rate-limit metadata from an allowlist of
+/// response headers. Arbitrary strings, credentials, and unknown headers never
+/// pass this boundary.
+pub(super) fn extract_rate_limits(
+    headers: &reqwest::header::HeaderMap,
+    now: SystemTime,
+) -> Option<RateLimits> {
+    let limits = RateLimits {
+        requests: extract_window(
+            headers,
+            &[
+                "anthropic-ratelimit-requests-limit",
+                "x-ratelimit-limit-requests",
+            ],
+            &[
+                "anthropic-ratelimit-requests-remaining",
+                "x-ratelimit-remaining-requests",
+            ],
+            &[
+                "anthropic-ratelimit-requests-reset",
+                "x-ratelimit-reset-requests",
+            ],
+            false,
+        ),
+        tokens: extract_window(
+            headers,
+            &[
+                "anthropic-ratelimit-tokens-limit",
+                "x-ratelimit-limit-tokens",
+            ],
+            &[
+                "anthropic-ratelimit-tokens-remaining",
+                "x-ratelimit-remaining-tokens",
+            ],
+            &[
+                "anthropic-ratelimit-tokens-reset",
+                "x-ratelimit-reset-tokens",
+            ],
+            false,
+        ),
+        input_tokens: extract_window(
+            headers,
+            &[
+                "anthropic-ratelimit-input-tokens-limit",
+                "x-ratelimit-limit-input-tokens",
+            ],
+            &[
+                "anthropic-ratelimit-input-tokens-remaining",
+                "x-ratelimit-remaining-input-tokens",
+            ],
+            &[
+                "anthropic-ratelimit-input-tokens-reset",
+                "x-ratelimit-reset-input-tokens",
+            ],
+            false,
+        ),
+        output_tokens: extract_window(
+            headers,
+            &[
+                "anthropic-ratelimit-output-tokens-limit",
+                "x-ratelimit-limit-output-tokens",
+            ],
+            &[
+                "anthropic-ratelimit-output-tokens-remaining",
+                "x-ratelimit-remaining-output-tokens",
+            ],
+            &[
+                "anthropic-ratelimit-output-tokens-reset",
+                "x-ratelimit-reset-output-tokens",
+            ],
+            false,
+        ),
+        general: extract_window(
+            headers,
+            &["x-ratelimit-limit"],
+            &["x-ratelimit-remaining"],
+            &["x-ratelimit-reset"],
+            true,
+        ),
+        retry_after_seconds: parse_retry_after_headers(headers, now).map(|d| d.as_secs_f64()),
+    };
+    (!limits.is_empty()).then_some(limits)
 }
 
 /// Parse `retry-after-ms` (preferred) or `Retry-After` (delta-seconds or
@@ -821,5 +1126,209 @@ mod tests {
                 retry_after: Duration::from_millis(325),
             }
         );
+    }
+
+    #[test]
+    fn extract_rate_limits_normalizes_allowlisted_headers_and_rejects_secrets() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let empty = reqwest::header::HeaderMap::new();
+        assert_eq!(extract_rate_limits(&empty, now), None);
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        // OpenAI-style durations, generic epoch reset, and zero values.
+        headers.insert("x-ratelimit-limit-requests", "100".parse().unwrap());
+        headers.insert("x-ratelimit-remaining-requests", "0".parse().unwrap());
+        headers.insert("x-ratelimit-reset-requests", "1m30s".parse().unwrap());
+        headers.insert("x-ratelimit-limit-tokens", "50000".parse().unwrap());
+        headers.insert("x-ratelimit-remaining-tokens", "49500".parse().unwrap());
+        headers.insert("x-ratelimit-reset-tokens", "120ms".parse().unwrap());
+        headers.insert("x-ratelimit-limit", "10".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "9".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "1700000000".parse().unwrap());
+        headers.insert("retry-after", "0".parse().unwrap());
+        // Decoy secrets and malformed values must never cross the boundary.
+        headers.insert("set-cookie", "sid=secret".parse().unwrap());
+        headers.insert("authorization", "Bearer sk-secret".parse().unwrap());
+        headers.insert("x-ratelimit-token", "sk-secret".parse().unwrap());
+        headers.insert(
+            "x-ratelimit-limit-input-tokens",
+            "Bearer sk-secret".parse().unwrap(),
+        );
+        headers.insert(
+            "x-ratelimit-reset-input-tokens",
+            "1s trailing".parse().unwrap(),
+        );
+        headers.insert(
+            "anthropic-ratelimit-output-tokens-reset",
+            "2026-02-30T10:00:00Z".parse().unwrap(),
+        );
+        // Non-ASCII bytes at timestamp delimiters must be rejected without panicking.
+        headers.insert(
+            "anthropic-ratelimit-requests-reset",
+            reqwest::header::HeaderValue::from_bytes(b"2026\xc3\xa9-01-01T00:00:00Z").unwrap(),
+        );
+
+        let limits = extract_rate_limits(&headers, now).unwrap();
+        assert_eq!(
+            limits,
+            RateLimits {
+                requests: Some(RateLimitWindow {
+                    limit: Some(100),
+                    remaining: Some(0),
+                    reset_at: None,
+                    reset_after_seconds: Some(90.0),
+                }),
+                tokens: Some(RateLimitWindow {
+                    limit: Some(50_000),
+                    remaining: Some(49_500),
+                    reset_at: None,
+                    reset_after_seconds: Some(0.12),
+                }),
+                input_tokens: None,
+                output_tokens: None,
+                general: Some(RateLimitWindow {
+                    limit: Some(10),
+                    remaining: Some(9),
+                    reset_at: Some("2023-11-14T22:13:20Z".into()),
+                    reset_after_seconds: None,
+                }),
+                retry_after_seconds: Some(0.0),
+            }
+        );
+
+        // Anthropic RFC 3339 timestamps and millisecond retry-after precedence.
+        headers.clear();
+        headers.insert("anthropic-ratelimit-requests-limit", "50".parse().unwrap());
+        headers.insert(
+            "anthropic-ratelimit-requests-remaining",
+            "48".parse().unwrap(),
+        );
+        headers.insert(
+            "anthropic-ratelimit-requests-reset",
+            "2026-12-25T10:00:00.250Z".parse().unwrap(),
+        );
+        headers.insert("retry-after", "5".parse().unwrap());
+        headers.insert("retry-after-ms", "325".parse().unwrap());
+        let anthropic = extract_rate_limits(&headers, now).unwrap();
+        assert_eq!(
+            anthropic.requests.unwrap(),
+            RateLimitWindow {
+                limit: Some(50),
+                remaining: Some(48),
+                reset_at: Some("2026-12-25T10:00:00.250Z".into()),
+                reset_after_seconds: None,
+            }
+        );
+        assert_eq!(anthropic.retry_after_seconds, Some(0.325));
+        assert_eq!(parse_duration_seconds("1h2m3ms"), Some(3_720.003));
+        assert_eq!(parse_duration_seconds("6m0s"), Some(360.0));
+        assert_eq!(parse_duration_seconds("999999999999s"), None);
+    }
+
+    #[tokio::test]
+    async fn send_with_exchange_captures_non_stream_headers_and_clears_stale_snapshots() {
+        use std::sync::Mutex;
+
+        struct RecordingExchange(Mutex<Vec<Option<RateLimits>>>);
+        impl ProviderExchange for RecordingExchange {
+            fn prepare(&self, _body: &mut serde_json::Value) -> Result<(), String> {
+                Ok(())
+            }
+            fn observe_rate_limits(&self, limits: Option<&RateLimits>) {
+                self.0.lock().unwrap().push(limits.cloned());
+            }
+            fn observe(&self, _kind: &str, _frame: &serde_json::Value) {}
+            fn failed(&self, _error: &crate::ai::AiError) {}
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (status, extra, body) in [
+                (
+                    429,
+                    "x-ratelimit-remaining-requests: 0\r\nretry-after-ms: 250\r\n",
+                    r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+                ),
+                (
+                    200,
+                    "x-ratelimit-limit-requests: 10\r\nx-ratelimit-remaining-requests: 9\r\n",
+                    r#"{"ok":true}"#,
+                ),
+                (200, "", r#"{"ok":true}"#),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = PreparedJsonRequest::new_body(
+            client
+                .get(format!("http://{address}/"))
+                .timeout(Duration::from_secs(5)),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let exchange = RecordingExchange(Mutex::new(Vec::new()));
+        assert!(request
+            .send_with_exchange(None, Some(&exchange))
+            .await
+            .is_err());
+        let ok1 = request
+            .send_with_exchange(None, Some(&exchange))
+            .await
+            .unwrap();
+        assert_eq!(ok1.text().await.unwrap(), r#"{"ok":true}"#);
+        let ok2 = request
+            .send_with_exchange(None, Some(&exchange))
+            .await
+            .unwrap();
+        assert_eq!(ok2.text().await.unwrap(), r#"{"ok":true}"#);
+        server.await.unwrap();
+
+        let observed = exchange.0.lock().unwrap();
+        assert_eq!(observed.len(), 3);
+        assert_eq!(
+            observed[0].as_ref().unwrap().retry_after_seconds,
+            Some(0.25)
+        );
+        assert_eq!(
+            observed[0]
+                .as_ref()
+                .unwrap()
+                .requests
+                .as_ref()
+                .unwrap()
+                .remaining,
+            Some(0)
+        );
+        assert_eq!(
+            observed[1]
+                .as_ref()
+                .unwrap()
+                .requests
+                .as_ref()
+                .unwrap()
+                .remaining,
+            Some(9)
+        );
+        assert_eq!(observed[1].as_ref().unwrap().retry_after_seconds, None);
+        assert_eq!(observed[2], None);
     }
 }

@@ -3,7 +3,7 @@
 //! vendor-reported totals when present and derive protocol-defined totals when
 //! input and output are known. Cached and reasoning tokens preserve vendor
 //! inclusion rules.
-use crate::ai::Api;
+use crate::ai::{provider::RateLimits, Api};
 use crate::{
     journal::{id, Journal, Operation},
     search::{Activity, Route, SearchConfig, Vendor},
@@ -357,11 +357,36 @@ impl Journal {
         kind: &str,
         usage: &Counts,
     ) -> Result<Value> {
-        self.transaction(|tx|{
-            let rows=tx.execute("UPDATE requests SET usage=? WHERE id=? AND turn=? AND kind=? AND usage IS NULL",
-                params![serde_json::to_string(usage)?,request,turn,kind])?;
-            if rows!=1 {return Err("request unknown or already counted".into());}
-            Ok(json!({"type":"request_usage","turnId":turn,"attemptId":request,"kind":kind,"usage":usage}))
+        self.finish_request_with_rate_limits(turn, request, kind, usage, None)
+    }
+
+    pub(crate) fn finish_request_with_rate_limits(
+        &self,
+        turn: &str,
+        request: &str,
+        kind: &str,
+        usage: &Counts,
+        rate_limits: Option<&RateLimits>,
+    ) -> Result<Value> {
+        self.transaction(|tx| {
+            let rows = tx.execute(
+                "UPDATE requests SET usage=? WHERE id=? AND turn=? AND kind=? AND usage IS NULL",
+                params![serde_json::to_string(usage)?, request, turn, kind],
+            )?;
+            if rows != 1 {
+                return Err("request unknown or already counted".into());
+            }
+            let mut event = json!({
+                "type": "request_usage",
+                "turnId": turn,
+                "attemptId": request,
+                "kind": kind,
+                "usage": usage,
+            });
+            if let Some(rate_limits) = rate_limits.filter(|rl| !rl.is_empty()) {
+                event["rateLimits"] = serde_json::to_value(rate_limits)?;
+            }
+            Ok(event)
         })
     }
 }
@@ -474,5 +499,56 @@ mod tests {
             None,
         );
         assert_eq!(gemini_explicit.total_tokens, Some(30));
+    }
+
+    #[test]
+    fn finish_request_with_rate_limits_omits_absent_and_preserves_ledger() {
+        use crate::ai::provider::RateLimitWindow;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = Journal::open(root.path(), "s", "model", false).unwrap();
+        let mut counts = Counts::default();
+        counts.observe(
+            &Api::OpenaiCompletions,
+            &json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}),
+            None,
+        );
+
+        let r1 = db.start_request("turn", "model", None).unwrap();
+        let ev1 = db.finish_request("turn", &r1, "model", &counts).unwrap();
+        assert!(ev1.get("rateLimits").is_none());
+
+        let r2 = db.start_request("turn", "model", None).unwrap();
+        let empty = RateLimits::default();
+        let ev2 = db
+            .finish_request_with_rate_limits("turn", &r2, "model", &counts, Some(&empty))
+            .unwrap();
+        assert!(ev2.get("rateLimits").is_none());
+
+        let r3 = db.start_request("turn", "model", None).unwrap();
+        let limits = RateLimits {
+            requests: Some(RateLimitWindow {
+                limit: Some(100),
+                remaining: Some(97),
+                reset_at: None,
+                reset_after_seconds: Some(1.5),
+            }),
+            ..Default::default()
+        };
+        let ev3 = db
+            .finish_request_with_rate_limits("turn", &r3, "model", &counts, Some(&limits))
+            .unwrap();
+        assert_eq!(
+            ev3["rateLimits"],
+            json!({"requests":{"limit":100,"remaining":97,"resetAfterSeconds":1.5}})
+        );
+        assert!(db
+            .finish_request_with_rate_limits("turn", &r3, "model", &counts, Some(&limits))
+            .is_err());
+
+        let sum = db.usage("turn").unwrap();
+        assert_eq!(sum.requests, 3);
+        assert_eq!(sum.total_tokens.known, 21);
+        assert_eq!(sum.total_tokens.unknown_requests, 0);
     }
 }

@@ -2,7 +2,9 @@
 //! A single physical request. Accounting and server tool observations happen
 //! before provider normalization loses absent fields and opaque signatures.
 use crate::ai::{
-    provider::ProviderExchange, providers::openai_responses::response_error_payload, AiError, Api,
+    provider::{ProviderExchange, RateLimits},
+    providers::openai_responses::response_error_payload,
+    AiError, Api,
 };
 use crate::{
     host::Turn,
@@ -153,6 +155,7 @@ impl Fault {
 #[derive(Default)]
 struct Observed {
     counts: Counts,
+    rate_limits: Option<RateLimits>,
     model_parts: Vec<Value>,
     chat_fields: serde_json::Map<String, Value>,
     search: Option<Collector>,
@@ -380,9 +383,13 @@ impl Exchange {
         for ev in search_events {
             write_line(&s.writer, &ev).await;
         }
-        let event =
-            s.journal
-                .finish_request(&self.turn.id, &self.attempt, self.kind, &state.counts)?;
+        let event = s.journal.finish_request_with_rate_limits(
+            &self.turn.id,
+            &self.attempt,
+            self.kind,
+            &state.counts,
+            state.rate_limits.as_ref(),
+        )?;
         write_line(&s.writer, &event).await;
         metadata["usage"] = json!(state.counts);
         // A provider can report an error and still end its stream normally.
@@ -516,6 +523,12 @@ impl ProviderExchange for Exchange {
                 s.fault = Some(Fault::Terminal);
             }
         })
+    }
+
+    fn observe_rate_limits(&self, limits: Option<&RateLimits>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.rate_limits = limits.cloned();
+        }
     }
 
     fn observe(&self, kind: &str, v: &Value) {

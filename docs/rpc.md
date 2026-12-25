@@ -259,6 +259,18 @@ Show these as gateway search results. Only the separate `search_citations` event
 
 `request_usage` identifies a physical attempt by `turnId` and `attemptId`. Missing vendor fields are null. Each cumulative stream update replaces the prior value for that field. Cache and reasoning counters preserve the vendor's inclusion rules. The runtime never adds them blindly to a reported total. `turn_usage` and `get_usage` report each known subtotal and the number of contributing requests with an unknown value. Use `get_state` and `get_messages` to inspect the current session. Current text deltas and history projections exclude private replay signatures.
 
+When the latest HTTP response for an attempt includes recognized non-secret rate-limit or quota headers (`x-ratelimit-*`, `anthropic-ratelimit-*`, `retry-after`, `retry-after-ms`), `request_usage` also includes an optional `rateLimits` object. It is omitted completely when no recognized valid header is present, and it is not persisted into `usage` or `turn_usage` totals. Each window contains only strictly parsed fields actually reported by the vendor:
+
+| Field | Meaning |
+| --- | --- |
+| `rateLimits.requests` / `tokens` / `inputTokens` / `outputTokens` / `general` | Quota window for the matching header family (`general` holds unscoped `x-ratelimit-{limit,remaining,reset}`) |
+| `<window>.limit` / `remaining` | Non-negative integer count parsed strictly from ASCII digits |
+| `<window>.resetAt` | Validated RFC 3339 timestamp (or UTC RFC 3339 converted from Unix epoch seconds on `x-ratelimit-reset`) |
+| `<window>.resetAfterSeconds` | Relative reset duration in seconds (parsed from Go-style durations such as `1m30s` or `120ms`, or plain non-negative seconds) |
+| `rateLimits.retryAfterSeconds` | Retry delay in seconds from `retry-after-ms` or `Retry-After` (delta-seconds or RFC 9110 HTTP-date) |
+
+Unknown, malformed, and credential-bearing headers (such as `authorization`, `set-cookie`, `x-api-key`, or non-numeric quota values) are never copied into `rateLimits`. On retry, the latest HTTP response replaces the previous snapshot so stale headers are not carried forward.
+
 For a search-capable request, `usage.search` identifies its route and transport. `turn_usage.usage.searchActivity` and `get_usage` expose the same evidence by attempt ID after compaction or restart. An in-flight or interrupted request keeps its route and null observation counts.
 
 | Field | Meaning |
