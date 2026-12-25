@@ -35,26 +35,27 @@ pub(crate) fn tools(turn: &Arc<Turn>) -> Result<Vec<Arc<dyn AgentTool>>> {
         if name == "web_read" && !config.read_pages {
             continue;
         }
-        let input_schema =
-            if name == "web_search" && matches!(config.mode, Mode::Tool | Mode::Searcher) {
-                json!({
-                    "type":"object",
-                    "properties":{
-                        "query":{"type":"string","minLength":1,"maxLength":10000},
-                        "count":{"type":"integer","minimum":1,"maximum":20},
-                        "allowedDomains":{"type":"array","items":{"type":"string"},"maxItems":20},
-                        "blockedDomains":{"type":"array","items":{"type":"string"},"maxItems":20},
-                        "recencyDays":{"type":"integer","minimum":1,"maximum":3650}
-                    },
-                    "required":["query"],"additionalProperties":false
-                })
-            } else {
-                json!({
-                    "type":"object",
-                    "properties":{(arg):{"type":"string","minLength":1,"maxLength":10000}},
-                    "required":[arg],"additionalProperties":false
-                })
-            };
+        let input_schema = if name == "web_search"
+            && matches!(config.mode, Mode::Tool | Mode::Searcher | Mode::Host)
+        {
+            json!({
+                "type":"object",
+                "properties":{
+                    "query":{"type":"string","minLength":1,"maxLength":10000},
+                    "count":{"type":"integer","minimum":1,"maximum":20},
+                    "allowedDomains":{"type":"array","items":{"type":"string"},"maxItems":20},
+                    "blockedDomains":{"type":"array","items":{"type":"string"},"maxItems":20},
+                    "recencyDays":{"type":"integer","minimum":1,"maximum":3650}
+                },
+                "required":["query"],"additionalProperties":false
+            })
+        } else {
+            json!({
+                "type":"object",
+                "properties":{(arg):{"type":"string","minLength":1,"maxLength":10000}},
+                "required":[arg],"additionalProperties":false
+            })
+        };
         let definition = ExternalToolDefinition {
             name: name.into(),
             description: description.into(),
