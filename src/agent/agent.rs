@@ -624,6 +624,7 @@ impl Agent {
                 .as_ref()
                 .and_then(|hooks| hooks.provider_hooks.clone()),
             tool_execution: self.inner.tool_execution,
+            stop_on_tool_loop: false,
             thinking_level: state.thinking_level,
             api_key: None,
             timeout: None,

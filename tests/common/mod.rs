@@ -220,6 +220,7 @@ pub fn loop_config_with_converter(
         after_tool_call: None,
         provider_hooks: None,
         tool_execution: pi_runtime::agent::ToolExecutionMode::Parallel,
+        stop_on_tool_loop: false,
         thinking_level: pi_runtime::ai::types::ThinkingLevel::Off,
         api_key: None,
         timeout: None,

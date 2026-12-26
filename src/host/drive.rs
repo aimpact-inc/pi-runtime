@@ -386,6 +386,7 @@ impl Turn {
             provider_hooks: None,
             // Each tool declares whether it may run beside others.
             tool_execution: ToolExecutionMode::Parallel,
+            stop_on_tool_loop: target.config.stop_on_tool_loop,
             thinking_level: target.config.thinking.unwrap_or(ThinkingLevel::Off),
             api_key: None,
             timeout: target

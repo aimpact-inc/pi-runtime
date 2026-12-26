@@ -65,6 +65,10 @@ pub enum RemoteEvent {
         delay_ms: u64,
         error: String,
     },
+    ToolLoopWarning {
+        pattern: crate::agent::events::ToolLoopPattern,
+        count: u8,
+    },
     TurnStart,
     TurnEnd {
         message: Value,
@@ -150,6 +154,7 @@ impl RemoteEvent {
             RemoteEvent::AgentStart => "agent_start",
             RemoteEvent::AgentEnd { .. } => "agent_end",
             RemoteEvent::RetryScheduled { .. } => "retry_scheduled",
+            RemoteEvent::ToolLoopWarning { .. } => "tool_loop_warning",
             RemoteEvent::TurnStart => "turn_start",
             RemoteEvent::TurnEnd { .. } => "turn_end",
             RemoteEvent::MessageStart { .. } => "message_start",
@@ -185,6 +190,10 @@ impl RemoteEvent {
                 max_retries: *max_retries,
                 delay_ms: *delay_ms,
                 error: error.clone(),
+            },
+            AgentEvent::ToolLoopWarning { pattern, count } => RemoteEvent::ToolLoopWarning {
+                pattern: *pattern,
+                count: *count,
             },
             AgentEvent::TurnStart => RemoteEvent::TurnStart,
             AgentEvent::TurnEnd {

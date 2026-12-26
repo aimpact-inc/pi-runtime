@@ -145,6 +145,10 @@ pub struct AgentLoopConfig {
     /// Per-batch execution mode. Default `Parallel`.
     pub tool_execution: ToolExecutionMode,
 
+    /// Stop with an error after the current batch when a tool loop is detected.
+    /// With this disabled, warning events are observational.
+    pub stop_on_tool_loop: bool,
+
     // ---- provider-options subset (forwarded into SimpleStreamOptions) ----
     pub thinking_level: ThinkingLevel,
     pub api_key: Option<String>,
@@ -164,6 +168,7 @@ impl std::fmt::Debug for AgentLoopConfig {
         f.debug_struct("AgentLoopConfig")
             .field("model", &self.model)
             .field("tool_execution", &self.tool_execution)
+            .field("stop_on_tool_loop", &self.stop_on_tool_loop)
             .field("thinking_level", &self.thinking_level)
             .field("cache_retention", &self.cache_retention)
             .field("session_id", &self.session_id)
