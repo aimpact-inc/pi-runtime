@@ -405,6 +405,7 @@ async fn repeated_receipts_report_once_and_only_stop_when_enabled() {
             let mut f = Fixture::new(api, overrides).await;
             f.prompt().await;
             let total = if stop { 20 } else { 22 };
+            let mut steer_id = Value::Null;
             for n in 1..=total {
                 // A different object key order is the same model invocation.
                 let nested = if n % 2 == 0 {
@@ -420,6 +421,15 @@ async fn repeated_receipts_report_once_and_only_stop_when_enabled() {
                 .await;
                 let request = f.wait_kind("external_tool_request").await;
                 assert_eq!(request["arguments"], args);
+                if stop && n == total {
+                    let queued = f
+                        .command(json!({"type":"queue_message","deliverAs":"steer",
+                        "message":"do not acknowledge this as delivered"}))
+                        .await;
+                    assert_eq!(queued["accepted"], true);
+                    steer_id = queued["entryId"].clone();
+                    assert!(steer_id.is_string());
+                }
                 f.settle_read(request, json!({"job":{"progress":1}}), n)
                     .await;
             }
@@ -430,6 +440,22 @@ async fn repeated_receipts_report_once_and_only_stop_when_enabled() {
                     "Tool loop detected. Stopped before the next model request."
                 );
                 assert_eq!(end["failure"]["retryable"], false, "{end}");
+                let unapplied: Vec<_> = f
+                    .events
+                    .iter()
+                    .filter(|e| e["type"] == "steering_unapplied")
+                    .collect();
+                assert_eq!(unapplied.len(), 1, "{api:?}");
+                assert_eq!(unapplied[0]["entryId"], steer_id, "{api:?}");
+                assert_eq!(unapplied[0]["turnId"], end["turnId"], "{api:?}");
+                assert_eq!(
+                    f.events
+                        .iter()
+                        .filter(|e| e["type"] == "message_end" && e["message"]["role"] == "user")
+                        .count(),
+                    1,
+                    "{api:?}: only the original prompt entered the conversation"
+                );
                 assert!(
                     timeout(Duration::from_millis(50), f.listener.accept())
                         .await

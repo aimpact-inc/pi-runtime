@@ -386,7 +386,6 @@ impl Turn {
             provider_hooks: None,
             // Each tool declares whether it may run beside others.
             tool_execution: ToolExecutionMode::Parallel,
-            stop_on_tool_loop: target.config.stop_on_tool_loop,
             thinking_level: target.config.thinking.unwrap_or(ThinkingLevel::Off),
             api_key: None,
             timeout: target
@@ -439,12 +438,13 @@ impl Turn {
                 let Some(prompt @ AgentMessage::User(_)) = ctx.messages.pop() else {
                     return Err("admitted prompt is missing".into());
                 };
-                crate::agent::run_agent_loop_with_stream(
+                crate::agent::agent_loop::run_prompt_with_tool_loop_policy(
                     vec![prompt],
                     ctx,
                     config,
                     emitter,
                     stream.into(),
+                    self.shared.target.config.stop_on_tool_loop,
                 )
                 .await
             }
@@ -468,11 +468,12 @@ impl Turn {
                 if ctx.messages.is_empty() {
                     return Err("cannot resume paused turn without prior context".into());
                 }
-                crate::agent::run_agent_loop_continue_with_stream(
+                crate::agent::agent_loop::continue_with_tool_loop_policy(
                     ctx,
                     config,
                     emitter,
                     stream.into(),
+                    self.shared.target.config.stop_on_tool_loop,
                 )
                 .await
             }

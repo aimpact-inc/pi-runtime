@@ -99,6 +99,17 @@ pub async fn run_agent_loop_with_stream(
     emit: Arc<dyn AgentEmitter>,
     stream_fn: StreamSource,
 ) -> Result<NewMessages, AgentError> {
+    run_prompt_with_tool_loop_policy(prompts, context, config, emit, stream_fn, false).await
+}
+
+pub(crate) async fn run_prompt_with_tool_loop_policy(
+    prompts: Vec<AgentMessage>,
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: Arc<dyn AgentEmitter>,
+    stream_fn: StreamSource,
+    stop_on_tool_loop: bool,
+) -> Result<NewMessages, AgentError> {
     let mut new_messages: Vec<AgentMessage> = prompts.clone();
     // The caller transferred ownership. Only prompts need a separate copy for
     // the returned additions; the existing history can move into the loop.
@@ -133,6 +144,7 @@ pub async fn run_agent_loop_with_stream(
         &emit,
         &stream_fn,
         None,
+        stop_on_tool_loop,
     )
     .await?;
     Ok(new_messages)
@@ -156,6 +168,16 @@ pub async fn run_agent_loop_continue_with_stream(
     config: AgentLoopConfig,
     emit: Arc<dyn AgentEmitter>,
     stream_fn: StreamSource,
+) -> Result<NewMessages, AgentError> {
+    continue_with_tool_loop_policy(context, config, emit, stream_fn, false).await
+}
+
+pub(crate) async fn continue_with_tool_loop_policy(
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: Arc<dyn AgentEmitter>,
+    stream_fn: StreamSource,
+    stop_on_tool_loop: bool,
 ) -> Result<NewMessages, AgentError> {
     if context.messages.is_empty() {
         return Err(AgentError::State(
@@ -181,6 +203,7 @@ pub async fn run_agent_loop_continue_with_stream(
         &emit,
         &stream_fn,
         None,
+        stop_on_tool_loop,
     )
     .await?;
     Ok(new_messages)
@@ -234,6 +257,7 @@ pub async fn run_agent_loop_from_assistant_with_stream(
         &emit,
         &stream_fn,
         Some(*assistant),
+        false,
     )
     .await?;
     Ok(new_messages)
@@ -270,6 +294,7 @@ async fn run_loop(
     // tools instead of calling the provider — and does *not* push it into
     // `new_messages`, because it is already in the transcript.
     pending_assistant: Option<AssistantMessage>,
+    stop_on_tool_loop: bool,
 ) -> Result<LoopOutcome, AgentError> {
     let mut pending_assistant = pending_assistant;
     let mut provider_cache = ProviderMessageCache::new();
@@ -395,7 +420,7 @@ async fn run_loop(
                     debug_assert_eq!(call.id, result.tool_call_id);
                     if let Some((pattern, count)) = repeat_monitor.observe(call, result) {
                         emit_event(emit, AgentEvent::ToolLoopWarning { pattern, count }).await;
-                        stop_on_repeat |= config.stop_on_tool_loop;
+                        stop_on_repeat |= stop_on_tool_loop;
                     }
                 }
             }
@@ -467,15 +492,11 @@ async fn run_loop(
                 return Ok(LoopOutcome::Completed);
             }
 
-            // Retain steering queued during the tool batch even on abort. A
-            // cancelled tool continuation must end with a NEW terminal assistant:
-            // public callers return messages, not LoopOutcome, and the harness
-            // derives/persists its authoritative outcome from that assistant.
-            pending_messages = if stop_on_repeat {
-                Vec::new()
-            } else {
-                drain_steering(config).await
-            };
+            // RPC reports a queued steer as unapplied if the loop guard stops
+            // before a provider request. Keep it in the queue for that report.
+            if !stop_on_repeat {
+                pending_messages = drain_steering(config).await;
+            }
             let stop = if config.signal.is_cancelled() && !tool_calls.is_empty() {
                 Some((StopReason::Aborted, "Operation aborted"))
             } else if stop_on_repeat {
@@ -496,8 +517,8 @@ async fn run_loop(
                     detail,
                     crate::agent::clock::now_ms(),
                 )));
-                // Only the terminal message records a local stop. Never mutate
-                // the original tool-call assistant and its settled tool results.
+                // A local stop needs a new terminal assistant. Callers derive
+                // the outcome from messages. The completed calls are already logged.
                 let queued_count = pending_messages.len();
                 for (ordinal, message) in pending_messages
                     .drain(..)
