@@ -398,7 +398,8 @@ async fn run_loop(
             has_more_tool_calls = false;
             if !tool_calls.is_empty() {
                 let batch = if matches!(message.stop_reason, StopReason::Length) {
-                    // Truncate-fail invariant: Length → fail ALL without executing.
+                    // The synthetic error receipts break the streak of executed calls.
+                    repeat_monitor = RepeatMonitor::default();
                     fail_tool_calls_from_truncated_message(&tool_calls, emit).await?
                 } else {
                     execute_tool_calls(current_context, &message, &tool_calls, config, emit).await?

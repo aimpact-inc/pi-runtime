@@ -70,6 +70,10 @@ impl Protocol {
             (Completions, ProviderError) => sse(&[json!({"error":{
                 "message":"fixture rejection", "code":"invalid_request_error"
             }})]),
+            (Completions, LengthLimitedToolCall) => {
+                let delta = chat_tool(json!("length-limit"), r#"{"n":1}"#.into());
+                sse(&[chat(delta, "length")]) + "data: [DONE]\n\n"
+            }
             (Completions, CutOff) => {
                 sse(&[chat(
                     chat_tool(json!("cut"), "{\"n\":".into()),
@@ -127,7 +131,9 @@ impl Protocol {
                 }}),
                 false,
             ),
-            (_, ParallelPair { .. }) => unreachable!("parallel ordering uses Completions"),
+            (_, ParallelPair { .. } | LengthLimitedToolCall) => {
+                unreachable!("this fixture uses Completions")
+            }
         }
     }
 }
@@ -138,6 +144,7 @@ enum Reply {
     Answer,
     ProviderError,
     CutOff,
+    LengthLimitedToolCall,
 }
 
 fn sse(frames: &[Value]) -> String {
@@ -522,6 +529,53 @@ async fn tool_results_keep_nested_progress_and_a_steer_restarts_alternating_dete
         assert_eq!(f.warnings(), [(22 + 19 + 20, "alternating", 20)], "{api:?}");
         f.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_length_limited_tool_batch_breaks_a_repeat_streak() {
+    let mut f = Fixture::new(Protocol::Completions, json!({"stopOnToolLoop":true})).await;
+    f.prompt().await;
+    for n in 1..=20 {
+        if n == 20 {
+            f.reply(Reply::LengthLimitedToolCall).await;
+        }
+        f.reply(Reply::Tool {
+            id: n,
+            args: json!({"n":1}),
+        })
+        .await;
+        let request = f.wait_kind("external_tool_request").await;
+        assert_eq!(request["toolCallId"], format!("call_{n}"));
+        let first_result_event = f.events.len();
+        f.settle_read(request, json!({"ready":true}), n).await;
+        if n == 20
+            && !f.events[first_result_event..]
+                .iter()
+                .any(|e| e["type"] == "turn_end")
+        {
+            f.wait_kind("turn_end").await;
+        }
+    }
+    assert!(f.warnings().is_empty(), "{:?}", f.warnings());
+    f.reply(Reply::Answer).await;
+    f.settled("completed").await;
+    assert_eq!(
+        f.events
+            .iter()
+            .filter(|e| e["type"] == "external_tool_request")
+            .count(),
+        20
+    );
+    let rejected = f
+        .events
+        .iter()
+        .find(|e| e["type"] == "tool_execution_end" && e["toolCallId"] == "length-limit")
+        .expect("the excluded call's lifecycle still settles");
+    assert_eq!(rejected["isError"], true);
+    assert!(rejected["result"]
+        .to_string()
+        .contains("output token limit"));
+    f.stop().await;
 }
 
 #[tokio::test]
