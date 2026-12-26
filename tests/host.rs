@@ -4778,7 +4778,7 @@ async fn a_smaller_model_summarizes_the_history_in_parts_that_fit() {
 }
 
 #[tokio::test]
-async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constraints() {
+async fn two_compactions_preserve_recent_identifiers_and_expose_newer_user_context() {
     let mut f = Fixture::new("openai-completions", "deepseek").await;
     f.config["search"] = json!({"provider":"deepseek","mode":"native","readPages":true});
     let mut p = Peer::spawn(&f, true).await;
@@ -4864,20 +4864,6 @@ async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constrai
     assert!(failed["error"].as_str().unwrap().contains("did not reduce"));
     assert_eq!(p.ok(json!({"type":"get_messages"})).await, before);
 
-    let latest_user = |input: &str, text: &str| {
-        let (_, retained) = input.split_once("<retained user context>\n").unwrap();
-        let (retained, _) = retained.split_once("\n</retained user context>").unwrap();
-        let context: Value = serde_json::from_str(retained).unwrap();
-        let record = &context["lastUserMessageAfterSegment"];
-        assert!(record["content"].as_str().unwrap().contains(text));
-        record["userMessageSeq"].as_i64().unwrap()
-    };
-    let checkpoint = |reviewed: i64, current: Value, retained: Value| {
-        format!(
-            "Goal: build the report.\nCurrent user constraints: {}\nProgress: report saved.",
-            json!({"reviewedThrough":reviewed,"current":current,"retained":retained}),
-        )
-    };
     let expected_handles = (8..205)
         .map(|n| format!("- `ref-{n:03}`\n"))
         .collect::<String>()
@@ -4885,13 +4871,12 @@ async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constrai
     p.ok(json!({"type":"compact"})).await;
     let (socket, _, request) = f.request().await;
     let input = visible_request(&request);
-    let crimson = "Use the crimson layout.";
-    let crimson_source = latest_user(&input, crimson);
+    assert!(input.contains("Use the crimson layout."));
     assert!(!input.contains("private-handle") && !input.contains("hidden.example"));
     assert_eq!(read_block(&input), expected_handles);
     finish(
         socket,
-        &checkpoint(crimson_source, json!([crimson]), json!([])),
+        "The report was saved. The user asked for the crimson layout.",
     )
     .await;
     settle(&mut p).await;
@@ -4902,43 +4887,22 @@ async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constrai
     assert!(text.contains("[Recorded tool outcomes]") && text.contains("apply"));
     assert_eq!(read_block(text), expected_handles);
 
-    let cobalt = "Use the cobalt layout.";
-    p.prompt(&format!(
-        "Replace the previous layout constraint.\n{cobalt}"
-    ))
-    .await;
+    p.prompt("Replace the previous layout constraint. Use the cobalt layout.")
+        .await;
     finish(f.request().await.0, &"cobalt layout detail ".repeat(500)).await;
     settle(&mut p).await;
-    let before_replacement = p.ok(json!({"type":"get_messages"})).await;
     p.ok(json!({"type":"compact"})).await;
     let (socket, _, request) = f.request().await;
     let input = visible_request(&request);
-    let (history, _) = input.split_once("<retained user context>").unwrap();
-    assert!(history.contains(crimson));
-    let cobalt_source = latest_user(&input, cobalt);
+    let (history, retained) = input.split_once("<retained user context>").unwrap();
+    assert!(history.contains("asked for the crimson layout"));
+    assert!(history.contains(r#""earlierSummary":true"#));
+    assert!(retained.contains("Replace the previous layout constraint. Use the cobalt layout."));
     assert!(!input.contains("private-handle") && !input.contains("hidden.example"));
     assert_eq!(read_block(&input), expected_handles);
-    // Even a checkpoint that acknowledges the current source must prove its quotes.
     finish(
         socket,
-        &checkpoint(cobalt_source, json!([crimson]), json!([])),
-    )
-    .await;
-    let rejected = p.wait("agent_settled").await;
-    assert_eq!(rejected["outcome"], "failed");
-    assert!(rejected["error"]
-        .as_str()
-        .unwrap()
-        .contains("current constraints could not be verified"));
-    assert_eq!(
-        p.ok(json!({"type":"get_messages"})).await,
-        before_replacement
-    );
-
-    p.ok(json!({"type":"compact"})).await;
-    finish(
-        f.request().await.0,
-        &checkpoint(cobalt_source, json!([cobalt]), json!([])),
+        "The report was saved. See the newest user instruction for the layout.",
     )
     .await;
     settle(&mut p).await;
@@ -4947,33 +4911,9 @@ async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constrai
     assert_eq!(second["sources"], sources);
     assert_eq!(second["citations"], citations);
     let text = second["content"].as_str().unwrap();
-    assert!(text.contains(cobalt));
-    assert!(!view.to_string().to_lowercase().contains("crimson"));
+    assert!(text.contains("The report was saved."));
     assert!(text.contains("[Recorded tool outcomes]") && text.contains("apply"));
     assert_eq!(read_block(text), expected_handles);
-    p.stop().await;
-
-    let mut p = Peer::spawn(&f, false).await;
-    let unrelated = "Thanks for the update.";
-    p.prompt(unrelated).await;
-    finish(f.request().await.0, &"status detail ".repeat(500)).await;
-    settle(&mut p).await;
-    p.ok(json!({"type":"compact"})).await;
-    let (socket, _, request) = f.request().await;
-    let input = visible_request(&request);
-    let latest = latest_user(&input, unrelated);
-    let standing = json!({"source":cobalt_source,"text":cobalt});
-    finish(socket, &checkpoint(latest, json!([]), json!([standing]))).await;
-    settle(&mut p).await;
-    let view = p.ok(json!({"type":"get_messages"})).await;
-    let third = saved_summary(&view);
-    assert_eq!(third["sources"], sources);
-    assert_eq!(third["citations"], citations);
-    assert!(third["content"]
-        .as_str()
-        .unwrap()
-        .contains(&standing.to_string()));
-    assert!(!view.to_string().to_lowercase().contains("crimson"));
     p.stop().await;
 }
 
