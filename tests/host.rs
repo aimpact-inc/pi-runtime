@@ -4798,7 +4798,11 @@ async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constrai
     let handles = (0..205)
         .map(|n| format!("`ref-{n:03}` "))
         .collect::<String>();
-    let content = format!("{handles} `ref-000` {url}\n{}", "evidence ".repeat(500));
+    let linked = "https://en.wikipedia.org/wiki/Foo_(bar)";
+    let content = format!(
+        "{handles} `ref-000` ({linked}). {url}\n{}",
+        "evidence ".repeat(500)
+    );
     p.ok(json!({"type":"external_tool_response","requestId":op["requestId"],"result":{
         "content":[{"type":"text","text":content}], "_meta":{"hidden":"`private-handle` https://hidden.example/private"}
     }})).await;
@@ -4860,17 +4864,36 @@ async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constrai
     assert!(failed["error"].as_str().unwrap().contains("did not reduce"));
     assert_eq!(p.ok(json!({"type":"get_messages"})).await, before);
 
-    let expected_handles = (7..205)
+    let latest_user = |input: &str, text: &str| {
+        let (_, retained) = input.split_once("<retained user context>\n").unwrap();
+        let (retained, _) = retained.split_once("\n</retained user context>").unwrap();
+        let context: Value = serde_json::from_str(retained).unwrap();
+        let record = &context["lastUserMessageAfterSegment"];
+        assert!(record["content"].as_str().unwrap().contains(text));
+        record["userMessageSeq"].as_i64().unwrap()
+    };
+    let checkpoint = |reviewed: i64, current: Value, retained: Value| {
+        format!(
+            "Goal: build the report.\nCurrent user constraints: {}\nProgress: report saved.",
+            json!({"reviewedThrough":reviewed,"current":current,"retained":retained}),
+        )
+    };
+    let expected_handles = (8..205)
         .map(|n| format!("- `ref-{n:03}`\n"))
         .collect::<String>()
-        + &format!("- `ref-000`\n- `{url}`\n");
+        + &format!("- `ref-000`\n- `{linked}`\n- `{url}`\n");
     p.ok(json!({"type":"compact"})).await;
     let (socket, _, request) = f.request().await;
     let input = visible_request(&request);
-    assert!(input.contains("Use the crimson layout."));
+    let crimson = "Use the crimson layout.";
+    let crimson_source = latest_user(&input, crimson);
     assert!(!input.contains("private-handle") && !input.contains("hidden.example"));
     assert_eq!(read_block(&input), expected_handles);
-    finish(socket, "Goal: build the report.\nCurrent user constraints: use the crimson layout.\nProgress: report saved.").await;
+    finish(
+        socket,
+        &checkpoint(crimson_source, json!([crimson]), json!([])),
+    )
+    .await;
     settle(&mut p).await;
     let first = saved_summary(&p.ok(json!({"type":"get_messages"})).await);
     assert_eq!(first["sources"], sources);
@@ -4879,29 +4902,78 @@ async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constrai
     assert!(text.contains("[Recorded tool outcomes]") && text.contains("apply"));
     assert_eq!(read_block(text), expected_handles);
 
-    p.prompt("Replace the previous layout constraint. Use the cobalt layout.")
-        .await;
+    let cobalt = "Use the cobalt layout.";
+    p.prompt(&format!(
+        "Replace the previous layout constraint.\n{cobalt}"
+    ))
+    .await;
     finish(f.request().await.0, &"cobalt layout detail ".repeat(500)).await;
     settle(&mut p).await;
+    let before_replacement = p.ok(json!({"type":"get_messages"})).await;
     p.ok(json!({"type":"compact"})).await;
     let (socket, _, request) = f.request().await;
     let input = visible_request(&request);
-    let (history, retained) = input.split_once("<retained user context>").unwrap();
-    assert!(history.contains("use the crimson layout"));
-    assert!(retained.contains("Replace the previous layout constraint. Use the cobalt layout."));
+    let (history, _) = input.split_once("<retained user context>").unwrap();
+    assert!(history.contains(crimson));
+    let cobalt_source = latest_user(&input, cobalt);
     assert!(!input.contains("private-handle") && !input.contains("hidden.example"));
     assert_eq!(read_block(&input), expected_handles);
-    finish(socket, "Goal: build the report.\nCurrent user constraints: use the cobalt layout.\nProgress: report saved.").await;
+    // Even a checkpoint that acknowledges the current source must prove its quotes.
+    finish(
+        socket,
+        &checkpoint(cobalt_source, json!([crimson]), json!([])),
+    )
+    .await;
+    let rejected = p.wait("agent_settled").await;
+    assert_eq!(rejected["outcome"], "failed");
+    assert!(rejected["error"]
+        .as_str()
+        .unwrap()
+        .contains("current constraints could not be verified"));
+    assert_eq!(
+        p.ok(json!({"type":"get_messages"})).await,
+        before_replacement
+    );
+
+    p.ok(json!({"type":"compact"})).await;
+    finish(
+        f.request().await.0,
+        &checkpoint(cobalt_source, json!([cobalt]), json!([])),
+    )
+    .await;
     settle(&mut p).await;
     let view = p.ok(json!({"type":"get_messages"})).await;
     let second = saved_summary(&view);
     assert_eq!(second["sources"], sources);
     assert_eq!(second["citations"], citations);
     let text = second["content"].as_str().unwrap();
-    assert!(text.contains("use the cobalt layout"));
+    assert!(text.contains(cobalt));
     assert!(!view.to_string().to_lowercase().contains("crimson"));
     assert!(text.contains("[Recorded tool outcomes]") && text.contains("apply"));
     assert_eq!(read_block(text), expected_handles);
+    p.stop().await;
+
+    let mut p = Peer::spawn(&f, false).await;
+    let unrelated = "Thanks for the update.";
+    p.prompt(unrelated).await;
+    finish(f.request().await.0, &"status detail ".repeat(500)).await;
+    settle(&mut p).await;
+    p.ok(json!({"type":"compact"})).await;
+    let (socket, _, request) = f.request().await;
+    let input = visible_request(&request);
+    let latest = latest_user(&input, unrelated);
+    let standing = json!({"source":cobalt_source,"text":cobalt});
+    finish(socket, &checkpoint(latest, json!([]), json!([standing]))).await;
+    settle(&mut p).await;
+    let view = p.ok(json!({"type":"get_messages"})).await;
+    let third = saved_summary(&view);
+    assert_eq!(third["sources"], sources);
+    assert_eq!(third["citations"], citations);
+    assert!(third["content"]
+        .as_str()
+        .unwrap()
+        .contains(&standing.to_string()));
+    assert!(!view.to_string().to_lowercase().contains("crimson"));
     p.stop().await;
 }
 
