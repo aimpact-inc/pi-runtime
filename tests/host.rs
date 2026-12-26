@@ -4665,6 +4665,14 @@ async fn a_model_change_waits_for_pending_operations_and_the_unfinished_turn() {
 
     f.config["model"] = json!("fixture");
     let mut p = Peer::spawn(&f, false).await;
+    let before = p.ok(json!({"type":"get_messages"})).await;
+    let compact = p.command(json!({"type":"compact"})).await;
+    assert_eq!(compact["success"], false, "{compact}");
+    assert!(compact["error"]
+        .as_str()
+        .unwrap()
+        .contains("finish interrupted turn before compaction"));
+    assert_eq!(p.ok(json!({"type":"get_messages"})).await, before);
     p.register().await;
     p.ok(
         json!({"type":"resolve_external_tool","operationId":op["operationId"],
@@ -4766,6 +4774,134 @@ async fn a_smaller_model_summarizes_the_history_in_parts_that_fit() {
     ] {
         assert!(last.contains(part), "{part}: {last}");
     }
+    p.stop().await;
+}
+
+#[tokio::test]
+async fn two_compactions_preserve_recent_identifiers_and_reconcile_user_constraints() {
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["search"] = json!({"provider":"deepseek","mode":"native","readPages":true});
+    let mut p = Peer::spawn(&f, true).await;
+    p.register().await;
+    p.prompt("Build the report.").await;
+    let mut step = tool();
+    let url = "https://example.org/report";
+    let delta = &mut step["choices"][0]["delta"];
+    delta["content"] = json!("Report looked up.");
+    delta["server_tool_calls"] = json!([{"index":0,"calls":[{
+        "id":"srv","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":url},
+        "page":{"url":url,"title":"Report"},"signature":"private-search-signature"}]}]);
+    delta["annotations"] = json!([{"type":"url_citation","url_citation":{
+        "url":url,"start_index":0,"end_index":6}}]);
+    chat(f.request().await.0, vec![step]).await;
+    let op = p.wait("external_tool_request").await;
+    let handles = (0..205)
+        .map(|n| format!("`ref-{n:03}` "))
+        .collect::<String>();
+    let content = format!("{handles} `ref-000` {url}\n{}", "evidence ".repeat(500));
+    p.ok(json!({"type":"external_tool_response","requestId":op["requestId"],"result":{
+        "content":[{"type":"text","text":content}], "_meta":{"hidden":"`private-handle` https://hidden.example/private"}
+    }})).await;
+    finish(f.request().await.0, "Report saved once.").await;
+    settle(&mut p).await;
+    let initial = p.ok(json!({"type":"get_messages"})).await;
+    let sources = initial["messages"][1]["sources"].clone();
+    let citations = initial["messages"][1]["citations"].clone();
+    assert_eq!(sources[0]["url"], url);
+    assert_eq!(citations[0]["url"], url);
+    assert_eq!(citations[0]["verified"], true);
+    p.stop().await;
+
+    aim(&mut f, "openai-completions", "local", "new");
+    f.config["search"] = json!(false);
+    f.config["allowModelChange"] = json!(true);
+    let mut p = Peer::spawn(&f, false).await;
+    p.prompt("Use the crimson layout.").await;
+    finish(f.request().await.0, &"layout detail ".repeat(700)).await;
+    settle(&mut p).await;
+
+    let read_block = |input: &str| {
+        input
+            .split("<identifiers>\n")
+            .last()
+            .unwrap()
+            .split_once("</identifiers>")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let visible_request = |body: &Value| {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let saved_summary = |view: &Value| {
+        view["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("[Earlier conversation summary]"))
+            })
+            .unwrap()
+            .clone()
+    };
+    let before = p.ok(json!({"type":"get_messages"})).await;
+    p.ok(json!({"type":"compact"})).await;
+    finish(f.request().await.0, &"oversized summary ".repeat(2500)).await;
+    let failed = p.wait("agent_settled").await;
+    assert_eq!(failed["outcome"], "failed");
+    assert!(failed["error"].as_str().unwrap().contains("did not reduce"));
+    assert_eq!(p.ok(json!({"type":"get_messages"})).await, before);
+
+    let expected_handles = (7..205)
+        .map(|n| format!("- `ref-{n:03}`\n"))
+        .collect::<String>()
+        + &format!("- `ref-000`\n- `{url}`\n");
+    p.ok(json!({"type":"compact"})).await;
+    let (socket, _, request) = f.request().await;
+    let input = visible_request(&request);
+    assert!(input.contains("Use the crimson layout."));
+    assert!(!input.contains("private-handle") && !input.contains("hidden.example"));
+    assert_eq!(read_block(&input), expected_handles);
+    finish(socket, "Goal: build the report.\nCurrent user constraints: use the crimson layout.\nProgress: report saved.").await;
+    settle(&mut p).await;
+    let first = saved_summary(&p.ok(json!({"type":"get_messages"})).await);
+    assert_eq!(first["sources"], sources);
+    assert_eq!(first["citations"], citations);
+    let text = first["content"].as_str().unwrap();
+    assert!(text.contains("[Recorded tool outcomes]") && text.contains("apply"));
+    assert_eq!(read_block(text), expected_handles);
+
+    p.prompt("Replace the previous layout constraint. Use the cobalt layout.")
+        .await;
+    finish(f.request().await.0, &"cobalt layout detail ".repeat(500)).await;
+    settle(&mut p).await;
+    p.ok(json!({"type":"compact"})).await;
+    let (socket, _, request) = f.request().await;
+    let input = visible_request(&request);
+    let (history, retained) = input.split_once("<retained user context>").unwrap();
+    assert!(history.contains("use the crimson layout"));
+    assert!(retained.contains("Replace the previous layout constraint. Use the cobalt layout."));
+    assert!(!input.contains("private-handle") && !input.contains("hidden.example"));
+    assert_eq!(read_block(&input), expected_handles);
+    finish(socket, "Goal: build the report.\nCurrent user constraints: use the cobalt layout.\nProgress: report saved.").await;
+    settle(&mut p).await;
+    let view = p.ok(json!({"type":"get_messages"})).await;
+    let second = saved_summary(&view);
+    assert_eq!(second["sources"], sources);
+    assert_eq!(second["citations"], citations);
+    let text = second["content"].as_str().unwrap();
+    assert!(text.contains("use the cobalt layout"));
+    assert!(!view.to_string().to_lowercase().contains("crimson"));
+    assert!(text.contains("[Recorded tool outcomes]") && text.contains("apply"));
+    assert_eq!(read_block(text), expected_handles);
     p.stop().await;
 }
 
