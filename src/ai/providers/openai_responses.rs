@@ -205,6 +205,8 @@ struct ResponseSlot {
     arguments: String,
     /// Regular function deltas must include output_item.added's raw prefix once.
     function_arguments_started: bool,
+    /// A completed input advances the stream once, even when its bytes match the last delta.
+    function_arguments_done: bool,
     /// Custom Responses tools stream a raw string in `input` rather than a
     /// JSON object in `arguments`. Keep that wire distinction while exposing
     /// the provider-neutral object shape to the rest of pi.
@@ -625,6 +627,7 @@ impl ResponsesStreamState {
                 name,
                 arguments,
                 function_arguments_started: false,
+                function_arguments_done: false,
                 custom,
                 custom_input_property,
                 custom_input_started: false,
@@ -1237,8 +1240,6 @@ fn responses_progress(state: &ResponsesStreamState, kind: &str, frame: &Value) -
         | "response.reasoning_text.delta"
         | "response.function_call_arguments.delta"
         | "response.custom_tool_call_input.delta" => nonempty_text(&frame["delta"]),
-        "response.function_call_arguments.done" => nonempty_text(&frame["arguments"]),
-        "response.custom_tool_call_input.done" => frame["input"].is_string(),
         "response.output_item.added" | "response.output_item.done" => {
             let item = &frame["item"];
             match item["type"].as_str() {
@@ -1578,7 +1579,7 @@ async fn run_stream(
                     emit_error(p, &mut out, error.to_string(), false).await;
                     return;
                 }
-                let progress = responses_progress(&state, kind, &value);
+                let mut progress = responses_progress(&state, kind, &value);
                 match kind {
                     "response.created" => {
                         if let Some(response) = value.get("response") {
@@ -1717,19 +1718,18 @@ async fn run_stream(
                         else {
                             continue;
                         };
-                        let previous = state
-                            .slots
-                            .get(&index)
-                            .map(|slot| slot.arguments.clone())
-                            .unwrap_or_default();
-                        if arguments.starts_with(&previous) {
-                            let suffix = &arguments[previous.len()..];
+                        let Some(slot) = state.slots.get_mut(&index).filter(|slot| !slot.ended)
+                        else {
+                            continue;
+                        };
+                        let first_completion =
+                            !std::mem::replace(&mut slot.function_arguments_done, true);
+                        progress = first_completion || slot.arguments != arguments;
+                        if let Some(suffix) = arguments.strip_prefix(slot.arguments.as_str()) {
                             if !suffix.is_empty() {
                                 state.append_tool_delta(index, suffix, &mut out, p).await;
                             }
-                        } else if let Some(slot) =
-                            state.slots.get_mut(&index).filter(|slot| !slot.ended)
-                        {
+                        } else {
                             slot.arguments = arguments.to_string();
                             if let Some(Content::ToolCall(call)) =
                                 out.content.get_mut(slot.content_index)
@@ -1801,9 +1801,18 @@ async fn run_stream(
                             emit_error(p, &mut out, error.to_string(), false).await;
                             return;
                         }
+                        let was_closed = state
+                            .slots
+                            .get(&index)
+                            .is_some_and(|slot| slot.custom_input_closed);
                         state
                             .append_custom_tool_input(index, &input, true, &mut out, p)
                             .await;
+                        progress = !was_closed
+                            && state
+                                .slots
+                                .get(&index)
+                                .is_some_and(|slot| slot.custom_input_closed);
                     }
                     "response.output_item.done" => {
                         if let Some(item) = value.get("item") {

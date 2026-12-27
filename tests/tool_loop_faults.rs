@@ -1004,3 +1004,74 @@ async fn gemini_inert_function_continuations_do_not_extend_semantic_idle() {
         .any(|e| e["type"] == "external_tool_request"));
     f.stop().await;
 }
+
+#[tokio::test]
+async fn responses_repeated_tool_input_completions_do_not_extend_semantic_idle() {
+    let api = Protocol::Responses;
+    let mut errors = Vec::new();
+    for custom in [false, true] {
+        let mut fixture = Fixture::new(
+            api,
+            json!({"semanticIdleTimeoutMs":275,"streamIdleTimeoutMs":350,"timeoutMs":1400}),
+        )
+        .await;
+        fixture.prompt().await;
+        let (mut socket, _) = fixture.request().await;
+
+        let serve = async {
+            let (item_type, done_type, field, input) = if custom {
+                (
+                    "custom_tool_call",
+                    "response.custom_tool_call_input.done",
+                    "input",
+                    "literal",
+                )
+            } else {
+                (
+                    "function_call",
+                    "response.function_call_arguments.done",
+                    "arguments",
+                    r#"{"n":1}"#,
+                )
+            };
+            let mut item =
+                json!({"type":item_type,"name":"lookup","id":"item_1","call_id":"call_1"});
+            item[field] = json!(input);
+            let start = json!({"type":"response.output_item.added","output_index":0,"item":item});
+            let mut done = json!({"type":done_type,"output_index":0,"item_id":"item_1"});
+            done[field] = json!(input);
+
+            socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+            socket.write_all(sse(&[start]).as_bytes()).await.unwrap();
+            for seq in 1.. {
+                if custom {
+                    // A provider can repeat a snapshot with a new wire sequence.
+                    done["sequence_number"] = json!(seq);
+                }
+                if socket
+                    .write_all(sse(std::slice::from_ref(&done)).as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(70)).await;
+            }
+        };
+        let end = tokio::select! {
+            end = fixture.settled("failed") => end,
+            () = serve => fixture.settled("failed").await,
+        };
+        assert_eq!(end["failure"]["kind"], "timeout", "{end}");
+        errors.push(end["error"].clone());
+        assert!(!fixture
+            .events
+            .iter()
+            .any(|e| e["type"] == "external_tool_request"));
+        fixture.stop().await;
+    }
+    assert_eq!(
+        errors,
+        vec![json!("provider stream timed out waiting for model progress"); 2]
+    );
+}
