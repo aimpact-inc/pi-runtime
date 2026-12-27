@@ -192,6 +192,7 @@ pub(crate) struct Config {
     pub stop_on_tool_loop: bool,
     pub timeout_ms: Option<u64>,
     pub stream_idle_timeout_ms: Option<u64>,
+    pub semantic_idle_timeout_ms: Option<u64>,
     pub input_modalities: Option<Vec<InputModality>>,
     #[serde(default)]
     pub stream_reasoning: bool,
@@ -557,6 +558,7 @@ impl Config {
             || self.max_turns == Some(0)
             || self.timeout_ms == Some(0)
             || self.stream_idle_timeout_ms == Some(0)
+            || self.semantic_idle_timeout_ms == Some(0)
         {
             return Err(
                 "invalid model, context window, token limit, retry, turn or timeout settings"

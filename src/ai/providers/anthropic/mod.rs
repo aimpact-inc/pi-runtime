@@ -648,6 +648,7 @@ async fn run_anthropic_stream(
     // event (mirrors the inline `calculateCost(model, output.usage)` calls).
     let mut sse = SseEventStream::new(response, opts.signal.clone())
         .with_idle_timeout(idle_timeout)
+        .with_semantic_idle_timeout(opts.semantic_idle_timeout)
         .with_diagnostics(diagnostics.enabled);
     let cost_model = model.cost.clone();
     let cost_fn = move |usage: &Usage| calculate_cost(&cost_model, usage);

@@ -13,6 +13,55 @@ pub mod openai_completions;
 pub mod openai_responses;
 mod request;
 
+pub(crate) const TOOL_ARGUMENTS_TOO_LARGE: &str = "provider tool arguments exceed 4 MiB";
+pub(crate) const SEMANTIC_IDLE: &str = "provider stream timed out waiting for model progress";
+const MAX_TOOL_ARGUMENT_BYTES: usize = 4 * 1024 * 1024;
+
+fn check_tool_argument_bytes(current: usize, added: usize) -> Result<(), crate::ai::AiError> {
+    if current.saturating_add(added) > MAX_TOOL_ARGUMENT_BYTES {
+        Err(tool_arguments_too_large())
+    } else {
+        Ok(())
+    }
+}
+
+fn tool_arguments_too_large() -> crate::ai::AiError {
+    crate::ai::AiError::Sse {
+        message: TOOL_ARGUMENTS_TOO_LARGE.into(),
+    }
+}
+
+/// Count compact JSON bytes without allocating a second copy. The caller uses
+/// the same limit for already encoded arguments and object-shaped wire inputs.
+fn check_tool_argument_json(value: &impl serde::Serialize) -> Result<(), crate::ai::AiError> {
+    check_json_bytes(value, MAX_TOOL_ARGUMENT_BYTES)
+}
+
+fn check_json_bytes(value: &impl serde::Serialize, bytes: usize) -> Result<(), crate::ai::AiError> {
+    struct Limit(usize);
+    impl std::io::Write for Limit {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other(TOOL_ARGUMENTS_TOO_LARGE))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Limit(bytes), value).map_err(|_| tool_arguments_too_large())
+}
+
+fn nonempty_text(value: &serde_json::Value) -> bool {
+    value.as_str().is_some_and(|s| !s.is_empty())
+}
+
+fn nonempty_array(value: &serde_json::Value) -> bool {
+    value.as_array().is_some_and(|items| !items.is_empty())
+}
+
 /// Preserve legacy provider defaults for standard requests. Models with an explicit
 /// list and provider-native requests use the same clamp as runtime selection.
 fn request_reasoning_level(

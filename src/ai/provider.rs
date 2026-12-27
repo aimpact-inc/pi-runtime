@@ -138,6 +138,9 @@ pub struct SimpleStreamOptions {
     /// Maximum silence between streamed or HTTP error body bytes. `None` uses the 300-second
     /// default; `Some(Duration::ZERO)` disables it. Independent of `timeout`.
     pub stream_idle_timeout: Option<Duration>,
+    /// Maximum time without model progress once response headers arrive.
+    /// Disabled when unset or zero. Transport heartbeats do not extend it.
+    pub semantic_idle_timeout: Option<Duration>,
     /// Max retry attempts on retryable errors (408/409/429/>=500). `None` = 0.
     pub max_retries: Option<u32>,
     /// Cap on a server-requested retry delay. `None` uses 60 seconds when the
@@ -182,6 +185,7 @@ impl Default for SimpleStreamOptions {
             api_key: None,
             timeout: Some(DEFAULT_LLM_API_TIMEOUT),
             stream_idle_timeout: Some(DEFAULT_STREAM_IDLE_TIMEOUT),
+            semantic_idle_timeout: None,
             max_retries: None,
             max_retry_delay: None,
             headers: None,
@@ -208,6 +212,7 @@ impl fmt::Debug for SimpleStreamOptions {
             api_key,
             timeout,
             stream_idle_timeout,
+            semantic_idle_timeout,
             max_retries,
             max_retry_delay,
             headers,
@@ -225,6 +230,7 @@ impl fmt::Debug for SimpleStreamOptions {
             .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout", timeout)
             .field("stream_idle_timeout", stream_idle_timeout)
+            .field("semantic_idle_timeout", semantic_idle_timeout)
             .field("max_retries", max_retries)
             .field("max_retry_delay", max_retry_delay)
             .field("headers", &headers.as_ref().map(RedactedHeaders))

@@ -222,8 +222,10 @@ fn apply_partial_arg(
         let s = text
             .as_str()
             .ok_or_else(|| invalid("invalid Gemini partialArg stringValue"))?;
+        super::check_tool_argument_bytes(0, s.len())?;
         if continuing.contains(path) {
             if let Value::String(existing) = cursor {
+                super::check_tool_argument_bytes(existing.len(), s.len())?;
                 existing.push_str(s);
             } else {
                 *cursor = Value::String(s.to_owned());
@@ -266,11 +268,13 @@ fn apply_partial_args(
             .ok_or_else(|| invalid("invalid Gemini partialArgs"))?;
         for item in items {
             apply_partial_arg(args, item, continuing)?;
+            super::check_tool_argument_json(args)?;
         }
     } else if let Some(explicit) = call.get("args") {
         if !explicit.is_object() {
             return Err(invalid("invalid Gemini function arguments"));
         }
+        super::check_tool_argument_json(explicit)?;
         *args = explicit.clone();
     }
     Ok(())
@@ -620,6 +624,9 @@ impl Provider for GoogleProvider {
                         ref code,
                         ref message,
                     } if code == "invalid_gemini_message" => message.as_str(),
+                    AiError::Sse { ref message } if message == super::TOOL_ARGUMENTS_TOO_LARGE => {
+                        message.as_str()
+                    }
                     _ => "Gemini request failed",
                 };
                 let error = AssistantMessage::terminal(
@@ -681,7 +688,9 @@ async fn run(
         &opts.signal,
     )
     .await?;
-    let mut frames = SseEventStream::new(response, opts.signal.clone()).with_idle_timeout(idle);
+    let mut frames = SseEventStream::new(response, opts.signal.clone())
+        .with_idle_timeout(idle)
+        .with_semantic_idle_timeout(opts.semantic_idle_timeout);
     let mut message = AssistantMessage::empty(
         model.api.clone(),
         model.provider.clone(),
@@ -691,12 +700,15 @@ async fn run(
     let mut ids = HashSet::new();
     let mut active_call: Option<ActiveFunctionCall> = None;
     let mut stop = None;
+    let track_progress = opts.semantic_idle_timeout.is_some_and(|ms| !ms.is_zero());
+    let mut last_signature = None::<String>;
+    let mut last_grounding = None::<Value>;
     out.push(Event::Start {
         partial: Arc::new(message.clone()),
     })
     .await;
     while let Some(event) = frames.next_event().await? {
-        if event.data.trim().is_empty() {
+        if event.data.trim().is_empty() || event.is_keepalive() {
             continue;
         }
         let value: Value =
@@ -731,6 +743,16 @@ async fn run(
             }
         }
         let candidate = &value["candidates"][0];
+        let mut progress = false;
+        let grounding = &candidate["groundingMetadata"];
+        if track_progress
+            && (super::nonempty_array(&grounding["groundingChunks"])
+                || super::nonempty_array(&grounding["webSearchQueries"]))
+            && last_grounding.as_ref() != Some(grounding)
+        {
+            last_grounding = Some(grounding.clone());
+            progress = true;
+        }
         for part in candidate["content"]["parts"]
             .as_array()
             .into_iter()
@@ -738,6 +760,12 @@ async fn run(
         {
             if stop.is_some() {
                 return Err(invalid("Gemini content arrived after completion"));
+            }
+            if let Some(signature) = part["thoughtSignature"].as_str().filter(|s| !s.is_empty()) {
+                if last_signature.as_deref() != Some(signature) {
+                    last_signature = Some(signature.to_owned());
+                    progress = true;
+                }
             }
             if let Some(call) = part.get("functionCall") {
                 let will_continue = call["willContinue"] == true;
@@ -768,6 +796,7 @@ async fn run(
                             partial: Arc::new(message.clone()),
                         })
                         .await;
+                        progress = true;
                         active_call = Some(ActiveFunctionCall {
                             content_index: i,
                             id,
@@ -791,7 +820,10 @@ async fn run(
                     if let Some(Content::ToolCall(tc)) =
                         message.content.get_mut(current.content_index)
                     {
-                        tc.arguments = current.args.clone();
+                        if tc.arguments != current.args {
+                            tc.arguments = current.args.clone();
+                            progress = true;
+                        }
                     }
                     if let Some(partial_args) = call.get("partialArgs") {
                         let delta = partial_args.to_string();
@@ -805,6 +837,7 @@ async fn run(
                         }
                     }
                     if !will_continue {
+                        progress = true;
                         let done = active_call.take().expect("active call");
                         if !done.args.is_object() {
                             return Err(invalid("invalid Gemini function arguments"));
@@ -828,6 +861,9 @@ async fn run(
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| invalid("missing Gemini function name"))?;
+                    if let Some(args) = call.get("args") {
+                        super::check_tool_argument_json(args)?;
+                    }
                     let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                     if !args.is_object() {
                         return Err(invalid("invalid Gemini function arguments"));
@@ -846,6 +882,7 @@ async fn run(
                     let Content::ToolCall(tool_call) = content.clone() else {
                         return Err(invalid("missing tool call"));
                     };
+                    progress = true;
                     message.content.push(content);
                     let partial = Arc::new(message.clone());
                     out.push(Event::ToolCallStart {
@@ -870,6 +907,7 @@ async fn run(
                 if active_call.is_some() {
                     return Err(invalid("incomplete Gemini function arguments"));
                 }
+                progress |= super::nonempty_text(&part["text"]);
                 if part["thought"] == true {
                     if include_thoughts {
                         if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
@@ -929,6 +967,7 @@ async fn run(
             }
         }
         if let Some(reason) = candidate["finishReason"].as_str() {
+            progress = true;
             if stop.is_some() {
                 return Err(invalid("duplicate Gemini finish reason"));
             }
@@ -949,6 +988,9 @@ async fn run(
                 "MAX_TOKENS" => DoneReason::Length,
                 _ => return Err(invalid("Gemini returned a blocked or incomplete response")),
             });
+        }
+        if progress {
+            frames.record_progress();
         }
     }
     if active_call.is_some() {

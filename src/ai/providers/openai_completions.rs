@@ -241,17 +241,18 @@ async fn run_stream(
     };
 
     state.start(producer).await;
-    let mut events =
-        SseEventStream::new(response, opts.signal.clone()).with_idle_timeout(idle_timeout);
+    let mut events = SseEventStream::new(response, opts.signal.clone())
+        .with_idle_timeout(idle_timeout)
+        .with_semantic_idle_timeout(opts.semantic_idle_timeout);
     loop {
         match events.next_event().await {
+            // Named keepalives and empty data frames carry no JSON payload.
+            // Their bytes still refresh the shared SSE idle watchdog.
+            Ok(Some(event)) if event.data.trim().is_empty() || event.is_keepalive() => continue,
             Ok(Some(event)) if event.data.trim() == "[DONE]" => {
                 state.finish(producer, model).await;
                 return;
             }
-            // Named keepalives and empty data frames carry no JSON payload.
-            // Their bytes still refresh the shared SSE idle watchdog.
-            Ok(Some(event)) if event.data.trim().is_empty() => continue,
             Ok(Some(event)) => match serde_json::from_str::<Value>(&event.data) {
                 Ok(chunk) => {
                     if let Some(exchange) = &opts.exchange {
@@ -265,7 +266,17 @@ async fn run_stream(
                         state.error(producer, message.to_string(), false).await;
                         return;
                     }
-                    state.apply_chunk(producer, &chunk).await;
+                    let progress = chat_progress(&chunk, &state);
+                    if let Err(error) = state.apply_chunk(producer, &chunk).await {
+                        if let Some(exchange) = &opts.exchange {
+                            exchange.failed(&error);
+                        }
+                        state.error(producer, error.to_string(), false).await;
+                        return;
+                    }
+                    if progress {
+                        events.record_progress();
+                    }
                 }
                 Err(error) => {
                     state
@@ -303,6 +314,38 @@ async fn run_stream(
             }
         }
     }
+}
+
+fn chat_progress(chunk: &Value, state: &StreamState) -> bool {
+    use super::{nonempty_array, nonempty_text};
+    let choice = &chunk["choices"][0];
+    let delta = &choice["delta"];
+    choice["finish_reason"].as_str().is_some_and(|reason| {
+        !reason.is_empty() && state.output.raw_stop_reason.as_deref() != Some(reason)
+    }) || [
+        "content",
+        "reasoning_content",
+        "reasoning",
+        "reasoning_text",
+        "encrypted_content",
+    ]
+    .iter()
+    .any(|key| nonempty_text(&delta[key]))
+        || nonempty_array(&delta["reasoning_details"])
+        || delta["tool_calls"].as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                let index = tool["index"].as_u64().unwrap_or(0) as usize;
+                nonempty_text(&tool["function"]["arguments"])
+                    || (!state.tools.contains_key(&index)
+                        && (nonempty_text(&tool["id"]) || nonempty_text(&tool["function"]["name"])))
+            })
+        })
+        || matches!(
+            choice["server_tool_event"]["type"].as_str(),
+            Some("call_started" | "call_completed")
+        )
+        || nonempty_array(&delta["server_tool_calls"])
+        || nonempty_array(&chunk["server_tool_calls"])
 }
 
 fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Value {
@@ -947,7 +990,7 @@ impl StreamState {
         &mut self,
         producer: &mut AssistantMessageEventStreamProducer,
         chunk: &Value,
-    ) {
+    ) -> Result<(), crate::ai::AiError> {
         if let Some(id) = chunk.get("id").and_then(Value::as_str) {
             self.output.response_id = Some(id.to_string());
         }
@@ -964,7 +1007,7 @@ impl StreamState {
             .and_then(|choices| choices.first())
         else {
             producer.commit_metadata(&self.output);
-            return;
+            return Ok(());
         };
         if chunk.get("usage").is_none_or(Value::is_null) {
             if let Some(usage) = choice.get("usage").filter(|v| !v.is_null()) {
@@ -993,7 +1036,7 @@ impl StreamState {
         }
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for tool in tool_calls {
-                self.push_tool_delta(producer, tool).await;
+                self.push_tool_delta(producer, tool).await?;
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
@@ -1008,6 +1051,7 @@ impl StreamState {
             }
         }
         producer.commit_metadata(&self.output);
+        Ok(())
     }
 
     async fn push_content_delta(
@@ -1121,7 +1165,7 @@ impl StreamState {
         &mut self,
         producer: &mut AssistantMessageEventStreamProducer,
         value: &Value,
-    ) {
+    ) -> Result<(), crate::ai::AiError> {
         // A tool-call block starts a new channel; flush what is batched so the
         // consumer never sees tool events before the text that preceded them.
         self.flush_think_tags(producer).await;
@@ -1180,6 +1224,7 @@ impl StreamState {
             .and_then(|v| v.get("arguments"))
             .and_then(Value::as_str)
             .unwrap_or_default();
+        super::check_tool_argument_bytes(tool.arguments.len(), arguments.len())?;
         tool.arguments.push_str(arguments);
         if let Some(Content::ToolCall(call)) = self.output.content.get_mut(tool.content_index) {
             call.id = tool.id.clone();
@@ -1195,6 +1240,7 @@ impl StreamState {
                 })
                 .await;
         }
+        Ok(())
     }
 
     async fn finish(&mut self, producer: &mut AssistantMessageEventStreamProducer, model: &Model) {
@@ -1429,7 +1475,10 @@ mod tests {
         let mut state = StreamState::new(&model);
         state.start(&mut producer).await;
 
-        state.apply_chunk(&mut producer, &text_chunk("a")).await;
+        state
+            .apply_chunk(&mut producer, &text_chunk("a"))
+            .await
+            .unwrap();
         assert_eq!(
             state.pending_text, "a",
             "a single byte well inside the interval must stay batched (no event)"
@@ -1439,13 +1488,19 @@ mod tests {
         state.last_flush = Instant::now()
             .checked_sub(DELTA_FLUSH_INTERVAL + Duration::from_millis(5))
             .expect("instant arithmetic");
-        state.apply_chunk(&mut producer, &text_chunk("b")).await;
+        state
+            .apply_chunk(&mut producer, &text_chunk("b"))
+            .await
+            .unwrap();
         assert!(
             state.pending_text.is_empty(),
             "an aged batch must be emitted even though it is under the byte threshold"
         );
 
-        state.apply_chunk(&mut producer, &stop_chunk()).await;
+        state
+            .apply_chunk(&mut producer, &stop_chunk())
+            .await
+            .unwrap();
         state.finish(&mut producer, &model).await;
         // Flushing early must not lose or duplicate anything.
         assert_eq!(
@@ -1468,7 +1523,10 @@ mod tests {
         let produce = async {
             state.start(&mut producer).await;
             for _ in 0..total {
-                state.apply_chunk(&mut producer, &text_chunk("x")).await;
+                state
+                    .apply_chunk(&mut producer, &text_chunk("x"))
+                    .await
+                    .unwrap();
             }
             state.finish(&mut producer, &model).await;
         };
@@ -1494,8 +1552,14 @@ mod tests {
         // reach the consumer, via the boundary flush in `finish`.
         let short = "hi";
         assert!(short.len() < DELTA_FLUSH_BYTES);
-        state.apply_chunk(&mut producer, &text_chunk(short)).await;
-        state.apply_chunk(&mut producer, &stop_chunk()).await;
+        state
+            .apply_chunk(&mut producer, &text_chunk(short))
+            .await
+            .unwrap();
+        state
+            .apply_chunk(&mut producer, &stop_chunk())
+            .await
+            .unwrap();
         state.finish(&mut producer, &model).await;
 
         let events = drain(&mut stream).await;
@@ -1531,10 +1595,14 @@ mod tests {
         let mut state = StreamState::new(&model);
         state.start(&mut producer).await;
 
-        state.apply_chunk(&mut producer, &text_chunk("abc")).await;
+        state
+            .apply_chunk(&mut producer, &text_chunk("abc"))
+            .await
+            .unwrap();
         state
             .apply_chunk(&mut producer, &thinking_chunk("reasoning"))
-            .await;
+            .await
+            .unwrap();
         state.finish(&mut producer, &model).await;
 
         let events = drain(&mut stream).await;
@@ -1567,7 +1635,10 @@ mod tests {
 
         let total = 500usize;
         for _ in 0..total {
-            state.apply_chunk(&mut producer, &thinking_chunk("y")).await;
+            state
+                .apply_chunk(&mut producer, &thinking_chunk("y"))
+                .await
+                .unwrap();
         }
         state.finish(&mut producer, &model).await;
 
@@ -1599,7 +1670,8 @@ mod tests {
 
         state
             .apply_chunk(&mut producer, &text_chunk("partial"))
-            .await;
+            .await
+            .unwrap();
         state.error(&mut producer, "boom".to_string(), false).await;
 
         let events = drain(&mut stream).await;
@@ -2089,7 +2161,8 @@ mod tests {
                     "choices": [{"delta": {"content": "hello"}, "finish_reason": null}]
                 }),
             )
-            .await;
+            .await
+            .unwrap();
         state
             .apply_chunk(
                 &mut producer,
@@ -2102,7 +2175,8 @@ mod tests {
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
                 }),
             )
-            .await;
+            .await
+            .unwrap();
         state.finish(&mut producer, &model).await;
         assert_eq!(state.output.stop_reason, StopReason::ToolUse);
         assert_eq!(state.output.response_id.as_deref(), Some("chat-1"));
@@ -2127,7 +2201,7 @@ mod tests {
                 "choices": [{"delta":{"tool_calls":[{
                     "index":0, "id":"call", "function":{"name":"echo", "arguments":r#"{"message":"hello","format":tru"#}
                 }]}, "finish_reason":reason}]
-            })).await;
+            })).await.unwrap();
             assert!(matches!(&state.output.content[0], Content::ToolCall(call)
                 if call.arguments == json!({"message":"hello"})));
             state.finish(&mut producer, &model).await;
@@ -2172,7 +2246,8 @@ mod tests {
                     "choices": [{"delta": {}, "finish_reason": "content_filter"}]
                 }),
             )
-            .await;
+            .await
+            .unwrap();
         state.finish(&mut producer, &model).await;
         assert_eq!(state.output.stop_reason, StopReason::Error);
         assert_eq!(
@@ -2246,7 +2321,8 @@ mod tests {
         stream.next().await.unwrap();
         state
             .apply_chunk(&mut producer, &text_chunk("accepted"))
-            .await;
+            .await
+            .unwrap();
         stream.next().await.unwrap(); // TextStart
         state.flush_pending(&mut producer).await; // fills the queue with accepted content
         state
@@ -2254,13 +2330,14 @@ mod tests {
                 &mut producer,
                 &json!({ "id": "accepted-id", "choices": [], "usage": { "prompt_tokens": 42 } }),
             )
-            .await;
+            .await
+            .unwrap();
 
         let rejected = json!({ "id": "rejected-id", "choices": [{ "delta": { "content": "x".repeat(DELTA_FLUSH_BYTES) } }] });
         let mut blocked = Box::pin(state.apply_chunk(&mut producer, &rejected));
         assert!(futures::poll!(&mut blocked).is_pending());
         parent.cancel();
-        blocked.await;
+        blocked.await.unwrap();
         state.error(&mut producer, "cancelled".into(), true).await;
         let result = stream.result().await.unwrap();
         assert_eq!(result.content, vec![Content::text("accepted")]);
@@ -2285,7 +2362,8 @@ mod tests {
                         "function": {"name": "read", "arguments": ""}
                     }]}, "finish_reason": null}]}),
                 )
-                .await;
+                .await
+                .unwrap();
         }
         state
             .apply_chunk(
@@ -2295,7 +2373,8 @@ mod tests {
                     "function": {"arguments": "{\"path\":\"a\"}"}
                 }]}, "finish_reason": "tool_calls"}]}),
             )
-            .await;
+            .await
+            .unwrap();
         state.finish(&mut producer, &model).await;
         let call = match &state.output.content[0] {
             Content::ToolCall(call) => call,
@@ -2327,14 +2406,16 @@ mod tests {
                     &mut producer,
                     &json!({"choices": [{"delta": {"content": delta}, "finish_reason": null}]}),
                 )
-                .await;
+                .await
+                .unwrap();
         }
         state
             .apply_chunk(
                 &mut producer,
                 &json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
             )
-            .await;
+            .await
+            .unwrap();
         state.finish(&mut producer, &model).await;
         drop(producer);
         let mut thinking_deltas = String::new();
@@ -2370,13 +2451,13 @@ mod tests {
                 &mut producer,
                 &json!({"choices": [{"delta": {"reasoning_content": "real thought"}, "finish_reason": null}]}),
             )
-            .await;
+            .await.unwrap();
         state
             .apply_chunk(
                 &mut producer,
                 &json!({"choices": [{"delta": {"content": "use <think> tags"}, "finish_reason": "stop"}]}),
             )
-            .await;
+            .await.unwrap();
         state.finish(&mut producer, &model).await;
         assert_eq!(
             state.output.content,

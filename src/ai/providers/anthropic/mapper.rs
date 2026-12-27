@@ -204,7 +204,15 @@ impl MapperState {
         let checkpoint_metadata = matches!(event_type.as_str(), "message_start" | "message_delta");
         match event_type.as_str() {
             "message_start" => self.apply_message_start(payload, prod).await,
-            "content_block_start" => self.apply_content_block_start(payload, prod).await,
+            "content_block_start" => {
+                let block = &payload["content_block"];
+                if block["type"] == "tool_use" {
+                    if let Some(input) = block.get("input") {
+                        crate::ai::providers::check_tool_argument_json(input)?;
+                    }
+                }
+                self.apply_content_block_start(payload, prod).await;
+            }
             "content_block_delta" => self.apply_content_block_delta(payload, prod).await?,
             "content_block_stop" => self.apply_content_block_stop(payload, prod).await,
             "message_delta" => self.apply_message_delta(payload, prod).await,
@@ -512,6 +520,10 @@ impl MapperState {
                 if scratch.tool_ended {
                     return Ok(());
                 }
+                crate::ai::providers::check_tool_argument_bytes(
+                    scratch.partial_json.len(),
+                    partial.len(),
+                )?;
                 scratch.partial_json.push_str(&partial);
                 // Re-parse the accumulated partial JSON on every delta so the
                 // partial assistant message renders args live. Mirrors the TS
@@ -815,6 +827,9 @@ async fn run_mapper_impl<F>(
                 if let Some(diagnostics) = diagnostics.as_deref_mut() {
                     diagnostics.sse_events += 1;
                 }
+                if sse_frame.is_keepalive() || sse_frame.data.trim().is_empty() {
+                    continue;
+                }
                 let parse_started = diagnostics.is_some().then(Instant::now);
                 let event =
                     match crate::ai::providers::anthropic::sse::parse_anthropic_event(&sse_frame) {
@@ -833,8 +848,12 @@ async fn run_mapper_impl<F>(
                 if let Some(diagnostics) = diagnostics.as_deref_mut() {
                     diagnostics.parse_ns += elapsed_ns(parse_started);
                 }
+                let progress = anthropic_progress(&event, state);
                 let apply_started = diagnostics.is_some().then(Instant::now);
                 if let Err(err) = state.apply(&event, prod).await {
+                    if let Some(exchange) = &state.exchange {
+                        exchange.failed(&err);
+                    }
                     if let Some(diagnostics) = diagnostics.as_deref_mut() {
                         diagnostics.apply_ns += elapsed_ns(apply_started);
                     }
@@ -843,6 +862,9 @@ async fn run_mapper_impl<F>(
                 }
                 if let Some(diagnostics) = diagnostics.as_deref_mut() {
                     diagnostics.apply_ns += elapsed_ns(apply_started);
+                }
+                if progress {
+                    stream.record_progress();
                 }
                 // `message_stop` is Anthropic's protocol-level terminal
                 // marker. A few proxies leave the HTTP body open or emit an
@@ -864,6 +886,51 @@ async fn run_mapper_impl<F>(
     }
 
     finalize_mapper(prod, state, cost_fn).await;
+}
+
+fn anthropic_progress(event: &AnthropicEvent, state: &MapperState) -> bool {
+    use crate::ai::providers::nonempty_text;
+    let Some(payload) = event.payload() else {
+        return false;
+    };
+    let index = payload["index"].as_i64().unwrap_or(0);
+    let block = &payload["content_block"];
+    let delta = &payload["delta"];
+    match event.event_type() {
+        Some("content_block_start") => {
+            nonempty_text(&block["text"])
+                || nonempty_text(&block["thinking"])
+                || nonempty_text(&block["signature"])
+                || matches!(
+                    block["type"].as_str(),
+                    Some(
+                        "tool_use"
+                            | "redacted_thinking"
+                            | "server_tool_use"
+                            | "web_search_tool_result"
+                            | "web_fetch_tool_result"
+                    )
+                )
+        }
+        Some("content_block_delta") => {
+            matches!(
+                delta["type"].as_str(),
+                Some("text_delta" | "thinking_delta" | "signature_delta" | "input_json_delta")
+            ) && ["text", "thinking", "signature", "partial_json"]
+                .iter()
+                .any(|key| nonempty_text(&delta[key]))
+        }
+        Some("content_block_stop") => {
+            state
+                .find_block_by_anthropic_index(index)
+                .is_some_and(|slot| {
+                    state.blocks[slot].kind == BlockKind::ToolCall && !state.blocks[slot].tool_ended
+                })
+        }
+        Some("message_delta") => nonempty_text(&delta["stop_reason"]),
+        Some("message_stop") => true,
+        _ => false,
+    }
 }
 
 fn elapsed_ns(started: Option<Instant>) -> u64 {

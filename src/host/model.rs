@@ -718,6 +718,7 @@ impl Turn {
         if let Some(idle_ms) = config.stream_idle_timeout_ms {
             opts.stream_idle_timeout = Some(Duration::from_millis(idle_ms));
         }
+        opts.semantic_idle_timeout = config.semantic_idle_timeout_ms.map(Duration::from_millis);
         if !summary {
             opts.headers = config.cache_headers();
         }

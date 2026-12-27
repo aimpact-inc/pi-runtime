@@ -833,8 +833,15 @@ impl ProviderExchange for Exchange {
                 );
                 Fault::Connection
             }
-            AiError::Timeout { .. } => {
-                state.reason = Some("provider request timed out".into());
+            AiError::Timeout { message } => {
+                state.reason = Some(
+                    if message == crate::ai::providers::SEMANTIC_IDLE {
+                        crate::ai::providers::SEMANTIC_IDLE
+                    } else {
+                        "provider request timed out"
+                    }
+                    .into(),
+                );
                 Fault::Timeout
             }
             AiError::Interrupted { .. } => {
@@ -865,8 +872,15 @@ impl ProviderExchange for Exchange {
                     }
                 }
             }
-            AiError::Sse { .. } => {
-                state.reason = Some("provider event stream error".into());
+            AiError::Sse { message } => {
+                state.reason = Some(
+                    if message == crate::ai::providers::TOOL_ARGUMENTS_TOO_LARGE {
+                        crate::ai::providers::TOOL_ARGUMENTS_TOO_LARGE
+                    } else {
+                        "provider event stream error"
+                    }
+                    .into(),
+                );
                 Fault::Terminal
             }
             AiError::Auth { .. } => {
