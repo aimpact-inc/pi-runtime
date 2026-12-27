@@ -5700,3 +5700,68 @@ async fn host_constraint_revisions_survive_compaction_and_recovery() {
     settle(&mut p).await;
     p.stop().await;
 }
+
+#[tokio::test]
+async fn pinned_prompts_can_compact_only_older_host_constraint_projections() {
+    for manual in [false, true] {
+        let mut fixture = Fixture::new("openai-completions", "local").await;
+        fixture.config["contextWindow"] = json!(if manual { 8000 } else { 1600 });
+        fixture.config["maxTokens"] = json!(128);
+        let before = "crimson".repeat(485);
+        let after = "cobalt".repeat(566);
+        let mut p = Peer::spawn(&fixture, false).await;
+        p.ok(json!({"type":"prompt","message":"Keep this opening input.",
+            "constraintSnapshot":{"revision":1,"entries":[{"key":"layout","value":before}]}}))
+            .await;
+        let (socket, _, body) = fixture.request().await;
+        assert!(body.to_string().contains(&before));
+        p.child.kill().await.unwrap();
+        drop(socket);
+
+        let mut p = Peer::spawn(&fixture, false).await;
+        assert_eq!(
+            p.ok(json!({"type":"discard_turn"})).await["discarded"],
+            true
+        );
+        p.ok(json!({"type":"prompt","message":"Keep the revised input.",
+            "constraintSnapshot":{"revision":2,"entries":[{"key":"layout","value":after}]}}))
+            .await;
+        let (socket, _, body) = fixture.request().await;
+        let wire = body.to_string();
+        assert_eq!(wire.contains(&before), manual);
+        assert!(wire.contains(&after));
+        assert!(wire.contains("Keep this opening input."));
+        assert!(wire.contains("Keep the revised input."));
+        finish(socket, "done").await;
+        settle(&mut p).await;
+        if manual {
+            p.ok(json!({"type":"compact"})).await;
+            settle(&mut p).await;
+        }
+        assert_eq!(p.nth("compaction_start", 0).await["manual"], manual);
+        assert_eq!(p.nth("compaction_end", 0).await["success"], true);
+        let state = p.ok(json!({"type":"get_messages"})).await;
+        assert_eq!(state["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(state["messages"][0]["content"], "Keep this opening input.");
+        assert_eq!(state["messages"][1]["content"], "Keep the revised input.");
+
+        p.stop().await;
+        let mut p = Peer::spawn(&fixture, false).await;
+        p.ok(json!({"type":"compact"})).await;
+        let settled = p.wait("agent_settled").await;
+        assert_eq!(settled["outcome"], "failed");
+        assert!(settled["error"]
+            .as_str()
+            .unwrap()
+            .contains("no complete history segment"));
+        assert_eq!(p.ok(json!({"type":"get_messages"})).await, state);
+
+        p.prompt("Continue.").await;
+        let (socket, _, body) = fixture.request().await;
+        let wire = body.to_string();
+        assert!(!wire.contains(&before) && wire.contains(&after));
+        finish(socket, "done").await;
+        settle(&mut p).await;
+        p.stop().await;
+    }
+}

@@ -157,15 +157,16 @@ fn latest_snapshot(records: &[Record]) -> Option<i64> {
         .map(|r| r.seq)
 }
 
-fn project_constraints(shared: &super::Shared, records: &mut [Record]) -> Result<()> {
-    use crate::constraints::{Snapshot, FLOOR, SNAPSHOT};
-    // Commit the cutoff with the checkpoint that invalidates the cached prefix.
-    // This retires even snapshots attached to the pinned opening message.
-    let floor = records
+fn constraint_floor(records: &[Record]) -> i64 {
+    records
         .iter()
-        .filter_map(|r| r.metadata[FLOOR].as_i64())
+        .filter_map(|r| r.metadata[crate::constraints::FLOOR].as_i64())
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn project_constraints(shared: &super::Shared, records: &mut [Record], floor: i64) -> Result<()> {
+    use crate::constraints::{Snapshot, SNAPSHOT};
     for record in records {
         if record.seq < floor {
             continue;
@@ -629,8 +630,27 @@ impl Turn {
             return Err("cannot compact pending operations".into());
         }
         let records = super::carry::visible(s, s.journal.history()?)?;
-        let (begin, end) = segment(&records)?;
         let snapshot = latest_snapshot(&records);
+        let (begin, end) = match segment(&records) {
+            Ok(segment) => segment,
+            Err(error) => {
+                // The opening and newest input can both be pinned. A new
+                // snapshot may still fit once old projections leave the prefix.
+                if let Some(seq) = snapshot {
+                    let floor = constraint_floor(&records);
+                    if seq > floor {
+                        let mut before = records.clone();
+                        project_constraints(s, &mut before, floor)?;
+                        let mut after = records;
+                        project_constraints(s, &mut after, seq)?;
+                        if !self.signal.is_cancelled() && size(&after) < size(&before) {
+                            return s.journal.compact_constraint_projection(seq);
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         let (end, history, identifiers) = if snapshot.is_some() {
             let mut identifiers = Identifiers::default();
             for record in &records[begin..end] {
@@ -733,9 +753,6 @@ impl Turn {
             return Err("compaction did not reduce the context; previous history retained".into());
         }
         let mut summary_meta = json!({"summary":true,"receipts":receipts});
-        if let Some(seq) = snapshot {
-            summary_meta[crate::constraints::FLOOR] = json!(seq);
-        }
         if let Some(turn_id) = uniform_turn {
             summary_meta["turnId"] = json!(turn_id);
         }
@@ -752,6 +769,7 @@ impl Turn {
             records[end - 1].seq,
             &message,
             &summary_meta,
+            snapshot,
         )
     }
 
@@ -797,7 +815,8 @@ impl Turn {
                 if !shared.journal.pending()?.is_empty() {
                     return Err("waiting for host tool reconciliation".into());
                 }
-                project_constraints(shared, &mut records)?;
+                let floor = constraint_floor(&records);
+                project_constraints(shared, &mut records, floor)?;
                 let prompt_tokens = ctx.system_prompt.as_deref().map_or(0, estimate_tokens);
                 let extra =
                     prompt_tokens + serde_json::to_vec(&ctx.tools)?.len().div_ceil(4) as u64;

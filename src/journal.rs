@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
-    constraints::{Snapshot, SNAPSHOT},
+    constraints::{Snapshot, FLOOR, SNAPSHOT},
     external::valid_tool_name,
     Result,
 };
@@ -405,17 +405,46 @@ impl Journal {
         })
     }
 
+    /// A compaction can shorten the provider prefix by retiring old
+    /// projections even when all stored messages still need to be visible.
+    pub(crate) fn compact_constraint_projection(&self, floor: i64) -> Result<()> {
+        self.transaction(|tx| {
+            Self::check_compaction(tx)?;
+            Self::retire_old_constraint_projections(tx, floor)
+        })
+    }
+
+    fn check_compaction(tx: &Transaction<'_>) -> Result<()> {
+        if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
+            return Err("cannot compact unresolved operations".into());
+        }
+        Ok(())
+    }
+
+    fn retire_old_constraint_projections(tx: &Transaction<'_>, floor: i64) -> Result<()> {
+        // The latest snapshot remains active. When compaction removes an
+        // earlier cutoff row, this update carries its cutoff forward.
+        let changed = tx.execute(
+            "UPDATE messages SET metadata=json_set(metadata, ?, ?)
+             WHERE active=1 AND seq=? AND json_type(metadata, ?)='object'",
+            params![format!("$.{FLOOR}"), floor, floor, format!("$.{SNAPSHOT}")],
+        )?;
+        if changed != 1 {
+            return Err("compaction lost the latest constraintSnapshot".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn compact(
         &self,
         from: i64,
         through: i64,
         summary: &AgentMessage,
         metadata: &Value,
+        constraint_floor: Option<i64>,
     ) -> Result<()> {
         self.transaction(|tx| {
-            if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
-                return Err("cannot compact unresolved operations".into());
-            }
+            Self::check_compaction(tx)?;
             let changed = tx.execute(
                 "UPDATE messages SET active=0 WHERE active=1 AND seq BETWEEN ? AND ?",
                 [from, through],
@@ -435,6 +464,9 @@ impl Journal {
                     through
                 ],
             )?;
+            if let Some(floor) = constraint_floor {
+                Self::retire_old_constraint_projections(tx, floor)?;
+            }
             Ok(())
         })
     }
@@ -533,10 +565,10 @@ impl Journal {
             if let Some(snapshot) = snapshot {
                 let prior: Option<i64> = tx
                     .query_row(
-                        "SELECT json_extract(metadata, '$.constraintSnapshot.revision')
-                         FROM messages WHERE json_type(metadata, '$.constraintSnapshot') IS NOT NULL
+                        "SELECT json_extract(metadata, ?)
+                         FROM messages WHERE json_type(metadata, ?) IS NOT NULL
                          ORDER BY seq DESC LIMIT 1",
-                        [],
+                        params![format!("$.{SNAPSHOT}.revision"), format!("$.{SNAPSHOT}")],
                         |r| r.get(0),
                     )
                     .optional()?;
