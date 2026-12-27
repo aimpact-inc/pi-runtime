@@ -373,7 +373,10 @@ impl ResponsesStreamState {
                     }
                     Ok(())
                 }
-                _ => Ok(()),
+                // Do not let an omitted or unexpected discriminator exempt a
+                // complete argument field. Matching and decoding remain the
+                // job of the mapper.
+                _ => super::check_tool_argument_bytes(0, args.len()),
             }
         };
         match event {
@@ -885,7 +888,29 @@ impl ResponsesStreamState {
         item: &Value,
         out: &mut AssistantMessage,
         p: &mut AssistantMessageEventStreamProducer,
-    ) {
+    ) -> Result<(), crate::ai::AiError> {
+        // Validate the destination slot before consuming any replacement.
+        // Terminal payloads may have an omitted or inconsistent discriminator.
+        if let Some(slot) = self
+            .slots
+            .get(&index)
+            .filter(|slot| slot.kind == ResponseSlotKind::ToolCall && !slot.ended)
+        {
+            let args = item
+                .get("arguments")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if slot.custom {
+                let property = slot.custom_input_property.as_deref().unwrap_or("input");
+                check_custom_input(property, args, "")?;
+                if let Some(input) = item["input"].as_str().filter(|input| *input != args) {
+                    check_custom_input(property, input, "")?;
+                }
+            } else {
+                super::check_tool_argument_bytes(0, args.len())?;
+            }
+        }
         // Item boundary: the batched tail must be emitted before the `*End`
         // event that closes this item, otherwise it would appear in the final
         // message but never in the delta stream.
@@ -908,7 +933,7 @@ impl ResponsesStreamState {
                 .await;
         }
         let Some(slot) = self.slots.get_mut(&index) else {
-            return;
+            return Ok(());
         };
         if slot.ended {
             // Azure and a few compatible gateways omit encrypted reasoning
@@ -931,7 +956,7 @@ impl ResponsesStreamState {
                     }
                 }
             }
-            return;
+            return Ok(());
         }
         match slot.kind {
             ResponseSlotKind::Thinking => {
@@ -1029,7 +1054,7 @@ impl ResponsesStreamState {
                     let Ok(arguments) = parse_final_tool_arguments(&slot.arguments) else {
                         // A terminal snapshot can replace an incomplete item.
                         // Keep it open until we know the response ended.
-                        return;
+                        return Ok(());
                     };
                     arguments
                 };
@@ -1054,6 +1079,7 @@ impl ResponsesStreamState {
             }
         }
         slot.ended = true;
+        Ok(())
     }
 
     async fn reconcile_terminal_output(
@@ -1061,7 +1087,7 @@ impl ResponsesStreamState {
         items: &[Value],
         out: &mut AssistantMessage,
         p: &mut AssistantMessageEventStreamProducer,
-    ) {
+    ) -> Result<(), crate::ai::AiError> {
         for (output_index, item) in items.iter().enumerate() {
             let Some(kind) = response_slot_kind(item.get("type").and_then(Value::as_str)) else {
                 continue;
@@ -1074,8 +1100,9 @@ impl ResponsesStreamState {
             } else if self.slots.get(&index).map(|slot| slot.kind) != Some(kind) {
                 continue;
             }
-            self.finish_item(index, item, out, p).await;
+            self.finish_item(index, item, out, p).await?;
         }
+        Ok(())
     }
 
     async fn finish_response(
@@ -1086,7 +1113,10 @@ impl ResponsesStreamState {
         status: Option<&str>,
         incomplete_reason: Option<&str>,
     ) {
-        self.finish_open_slots(&mut out, p).await;
+        if let Err(error) = self.finish_open_slots(&mut out, p).await {
+            emit_error(p, &mut out, error.to_string(), false).await;
+            return;
+        }
         if !matches!(
             status,
             Some("incomplete" | "failed" | "cancelled" | "canceled")
@@ -1112,7 +1142,7 @@ impl ResponsesStreamState {
         &mut self,
         out: &mut AssistantMessage,
         p: &mut AssistantMessageEventStreamProducer,
-    ) {
+    ) -> Result<(), crate::ai::AiError> {
         self.flush_pending(out, p).await;
         let mut indexes: Vec<usize> = self
             .slots
@@ -1134,8 +1164,9 @@ impl ResponsesStreamState {
                     })
                 })
                 .unwrap_or_else(|| json!({}));
-            self.finish_item(index, &item, out, p).await;
+            self.finish_item(index, &item, out, p).await?;
         }
+        Ok(())
     }
 }
 
@@ -1197,7 +1228,7 @@ fn grammar_tool_input_property(tool: &Tool) -> Option<String> {
     Some(property.to_string())
 }
 
-fn responses_progress(kind: &str, frame: &Value) -> bool {
+fn responses_progress(state: &ResponsesStreamState, kind: &str, frame: &Value) -> bool {
     use super::{nonempty_array, nonempty_text};
     match kind {
         "response.output_text.delta"
@@ -1211,10 +1242,31 @@ fn responses_progress(kind: &str, frame: &Value) -> bool {
         "response.output_item.added" | "response.output_item.done" => {
             let item = &frame["item"];
             match item["type"].as_str() {
+                Some("function_call" | "custom_tool_call") => {
+                    let index = frame["output_index"].as_u64().map(|i| i as usize);
+                    let existing = state
+                        .find_for_item(item, index)
+                        .and_then(|i| state.slots.get(&i));
+                    match existing {
+                        Some(slot) if kind == "response.output_item.done" => !slot.ended,
+                        Some(slot) => {
+                            let changed = |key, old| {
+                                item[key]
+                                    .as_str()
+                                    .is_some_and(|new| !new.is_empty() && Some(new) != old)
+                            };
+                            changed("name", Some(slot.name.as_str()))
+                                || changed("id", slot.item_id.as_deref())
+                                || changed("call_id", slot.call_id.as_deref())
+                                || (slot.custom && changed("input", Some(slot.arguments.as_str())))
+                        }
+                        None => ["name", "id", "call_id", "arguments", "input"]
+                            .iter()
+                            .any(|key| nonempty_text(&item[key])),
+                    }
+                }
                 Some(
-                    "function_call"
-                    | "custom_tool_call"
-                    | "web_search_call"
+                    "web_search_call"
                     | "file_search_call"
                     | "deepseek_web_search"
                     | "deepseek_read_url",
@@ -1526,6 +1578,7 @@ async fn run_stream(
                     emit_error(p, &mut out, error.to_string(), false).await;
                     return;
                 }
+                let progress = responses_progress(&state, kind, &value);
                 match kind {
                     "response.created" => {
                         if let Some(response) = value.get("response") {
@@ -1764,7 +1817,13 @@ async fn run_stream(
                             if !state.slots.contains_key(&index) {
                                 state.add_item(index, item, &mut out, p).await;
                             }
-                            state.finish_item(index, item, &mut out, p).await;
+                            if let Err(error) = state.finish_item(index, item, &mut out, p).await {
+                                if let Some(exchange) = &opts.exchange {
+                                    exchange.failed(&error);
+                                }
+                                emit_error(p, &mut out, error.to_string(), false).await;
+                                return;
+                            }
                         }
                     }
                     "response.completed" | "response.done" | "response.incomplete" => {
@@ -1774,7 +1833,15 @@ async fn run_stream(
                         let resp = value.get("response").unwrap_or(&value);
                         apply_response_metadata(&mut out, resp);
                         if let Some(items) = resp.get("output").and_then(Value::as_array) {
-                            state.reconcile_terminal_output(items, &mut out, p).await;
+                            if let Err(error) =
+                                state.reconcile_terminal_output(items, &mut out, p).await
+                            {
+                                if let Some(exchange) = &opts.exchange {
+                                    exchange.failed(&error);
+                                }
+                                emit_error(p, &mut out, error.to_string(), false).await;
+                                return;
+                            }
                         }
                         state.terminal = true;
                         let status = response_terminal_status(kind, resp, &value);
@@ -1796,7 +1863,7 @@ async fn run_stream(
                     }
                     _ => {}
                 }
-                if responses_progress(kind, &value) {
+                if progress {
                     events.record_progress();
                 }
                 p.commit_metadata(&out);
@@ -3195,7 +3262,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
 
         drop(producer);
         let mut receiver = stream;
@@ -3269,7 +3337,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
 
         drop(producer);
         let mut receiver = stream;
@@ -3285,6 +3354,40 @@ mod tests {
             Content::ToolCall(call) if call.arguments == json!({"payload": "a\"\nb"})
         ));
         assert!(state.slots.get(&0).is_some_and(|slot| slot.ended));
+    }
+
+    #[tokio::test]
+    async fn final_replacement_respects_matched_custom_slot_without_item_type() {
+        let tool = grammar_tool();
+        let (mut producer, _stream) = create_assistant_message_event_stream();
+        let mut state =
+            ResponsesStreamState::with_tools(grammar_tool_properties(&grammar_model(), &[tool]));
+        let mut output = AssistantMessage::empty(Api::OpenaiResponses, "openai", "gpt-test", 1);
+        state
+            .add_item(
+                0,
+                &json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"run_grammar"}),
+                &mut output,
+                &mut producer,
+            )
+            .await;
+        let error = state
+            .finish_item(
+                0,
+                &json!({"arguments":"\"".repeat(2 * 1024 * 1024)}),
+                &mut output,
+                &mut producer,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "sse error: provider tool arguments exceed 4 MiB"
+        );
+        assert!(state
+            .slots
+            .get(&0)
+            .is_some_and(|slot| slot.arguments.is_empty() && !slot.ended));
     }
 
     #[test]
@@ -3353,13 +3456,15 @@ mod tests {
                 if call.arguments == json!({"message":"hello"})));
             state
                 .finish_item(0, &item, &mut output, &mut producer)
-                .await;
+                .await
+                .unwrap();
             if replace {
                 let mut terminal_item = item;
                 terminal_item["arguments"] = json!(r#"{"message":"hello","format":true}"#);
                 state
                     .reconcile_terminal_output(&[terminal_item], &mut output, &mut producer)
-                    .await;
+                    .await
+                    .unwrap();
             }
             state
                 .finish_response(&mut producer, output, &model, Some(status), None)
@@ -3414,7 +3519,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
 
         drop(stream);
         assert_eq!(
@@ -4063,7 +4169,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
         assert!(matches!(&output.content[0], Content::Text(text) if text.text == "first"));
         assert!(matches!(&output.content[1], Content::Text(text) if text.text == "second"));
     }
@@ -4088,7 +4195,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
         state
             .reconcile_terminal_output(
                 &[json!({
@@ -4100,7 +4208,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
         let Content::Thinking(thinking) = &output.content[0] else {
             panic!("expected thinking content");
         };
@@ -4138,7 +4247,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
         state
             .reconcile_terminal_output(
                 &[json!({
@@ -4151,7 +4261,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
 
         drop(stream);
         // The slot is ended after the first item; terminal reconciliation must
@@ -4225,7 +4336,8 @@ mod tests {
                 &mut output,
                 &mut producer,
             )
-            .await;
+            .await
+            .unwrap();
         assert!(matches!(
             &output.content[0],
             Content::Thinking(thinking) if thinking.thinking == "from content"

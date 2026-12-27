@@ -935,6 +935,8 @@ async fn responses_argument_limit_covers_final_replacements_and_custom_input() {
     for frame in [
         json!({"type":"response.function_call_arguments.done","name":"lookup","output_index":0,
             "arguments":json!({"text":"x".repeat(4 * 1024 * 1024)}).to_string()}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"id":"fc_big","arguments":"x".repeat(4 * 1024 * 1024 + 1)}]}}),
         json!({"type":"response.output_item.done","output_index":0,
             "item":{"type":"custom_tool_call","name":"lookup","id":"fc_big","call_id":"big",
                 "input":"\"".repeat(2 * 1024 * 1024)}}),
@@ -958,4 +960,47 @@ async fn responses_argument_limit_covers_final_replacements_and_custom_input() {
             .any(|e| e["type"] == "external_tool_request"));
         f.stop().await;
     }
+}
+
+#[tokio::test]
+async fn gemini_inert_function_continuations_do_not_extend_semantic_idle() {
+    let api = Protocol::Gemini;
+    let mut f = Fixture::new(
+        api,
+        json!({"semanticIdleTimeoutMs":250,"streamIdleTimeoutMs":300,"timeoutMs":2000}),
+    )
+    .await;
+    f.prompt().await;
+    let (mut socket, _) = f.request().await;
+    let serve = async {
+        socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+        let start = gemini(
+            json!({"functionCall":{"name":"lookup","id":"inert",
+                "willContinue":true,"partialArgs":[{"jsonPath":"$.n","numberValue":1}]}
+            }),
+            false,
+        );
+        socket.write_all(start.as_bytes()).await.unwrap();
+        let idle = gemini(json!({"functionCall":{"willContinue":true}}), false);
+        for _ in 0..9 {
+            sleep(Duration::from_millis(90)).await;
+            if socket.write_all(idle.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+        let _ = socket
+            .write_all(gemini(json!({"functionCall":{"willContinue":false}}), true).as_bytes())
+            .await;
+        let _ = socket.shutdown().await;
+    };
+    let (end, ()) = tokio::join!(f.settled("failed"), serve);
+    assert_eq!(
+        end["error"],
+        "provider stream timed out waiting for model progress"
+    );
+    assert!(!f
+        .events
+        .iter()
+        .any(|e| e["type"] == "external_tool_request"));
+    f.stop().await;
 }

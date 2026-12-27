@@ -320,16 +320,17 @@ fn chat_progress(chunk: &Value, state: &StreamState) -> bool {
     use super::{nonempty_array, nonempty_text};
     let choice = &chunk["choices"][0];
     let delta = &choice["delta"];
-    nonempty_text(&choice["finish_reason"])
-        || [
-            "content",
-            "reasoning_content",
-            "reasoning",
-            "reasoning_text",
-            "encrypted_content",
-        ]
-        .iter()
-        .any(|key| nonempty_text(&delta[key]))
+    choice["finish_reason"].as_str().is_some_and(|reason| {
+        !reason.is_empty() && state.output.raw_stop_reason.as_deref() != Some(reason)
+    }) || [
+        "content",
+        "reasoning_content",
+        "reasoning",
+        "reasoning_text",
+        "encrypted_content",
+    ]
+    .iter()
+    .any(|key| nonempty_text(&delta[key]))
         || nonempty_array(&delta["reasoning_details"])
         || delta["tool_calls"].as_array().is_some_and(|tools| {
             tools.iter().any(|tool| {
