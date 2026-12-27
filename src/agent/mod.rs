@@ -22,6 +22,7 @@ pub mod events;
 pub mod hooks;
 pub mod message;
 pub mod queue;
+mod repeat_monitor;
 pub mod stream_fn;
 pub mod tool_execution_scope;
 pub mod tool_program;
