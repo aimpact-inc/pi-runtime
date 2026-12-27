@@ -7,6 +7,7 @@ use crate::external::{
 use crate::{
     client_requests::MAX_PENDING,
     config::{Config, Target},
+    constraints::{Snapshot, SNAPSHOT},
     exchange::{Failure, Fault},
     external_tools::{ExternalTools, ImagePolicy},
     framing::read_frame,
@@ -396,6 +397,9 @@ impl Host {
         if self.active.is_some() {
             return Err("a run is already active".into());
         }
+        if msg["type"] != "prompt" && msg.get(SNAPSHOT).is_some() {
+            return Err("constraintSnapshot requires prompt".into());
+        }
         let pending = db.active_turn()?;
         let mut turn_id = id();
         let mut expected_digest = None;
@@ -421,7 +425,14 @@ impl Host {
                     return Err("interrupted turn must be resolved first".into());
                 }
                 let (qid, text) = db.next_queued("followUp")?.ok_or("no follow-up queued")?;
-                db.admit_prompt(&turn_id, text, Some(&qid), None, &self.shared.target.config)?;
+                db.admit_prompt(
+                    &turn_id,
+                    text,
+                    Some(&qid),
+                    None,
+                    &self.shared.target.config,
+                    None,
+                )?;
                 db.pause(false)?;
                 Action::Prompt
             }
@@ -458,12 +469,14 @@ impl Host {
                     .input
                     .contains(&crate::ai::InputModality::Image);
                 let content = parse_user_content(msg, allow_images)?;
+                let snapshot = msg.get(SNAPSHOT).map(Snapshot::parse).transpose()?;
                 match db.admit_prompt(
                     &turn_id,
                     content,
                     None,
                     request_id,
                     &self.shared.target.config,
+                    snapshot,
                 )? {
                     PromptAdmission::Started => Action::Prompt,
                     PromptAdmission::DuplicateSettled { turn_id, settled } => {
@@ -558,6 +571,9 @@ impl Host {
                 Ok(json!({"aborted":!idle,"queuePaused":true}))
             }
             "queue_message" => {
+                if msg.get(SNAPSHOT).is_some() {
+                    return Err("constraintSnapshot requires prompt".into());
+                }
                 let kind = match msg
                     .get("deliverAs")
                     .and_then(Value::as_str)
@@ -666,7 +682,14 @@ impl Host {
         if result == "completed" && !db.paused()? {
             if let Some((qid, text)) = db.next_queued("followUp")? {
                 let next = id();
-                db.admit_prompt(&next, text, Some(&qid), None, &self.shared.target.config)?;
+                db.admit_prompt(
+                    &next,
+                    text,
+                    Some(&qid),
+                    None,
+                    &self.shared.target.config,
+                    None,
+                )?;
                 self.begin(
                     Turn::new(self.shared.clone(), self.registry.clone(), next, None),
                     drive::Action::Prompt,
@@ -712,7 +735,7 @@ async fn run_prepare(input: Value) -> Result<()> {
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "tools" | "appendSystemPrompt" | "history" | "message" | "content"
+            "tools" | "appendSystemPrompt" | "history" | "message" | "content" | SNAPSHOT
         ) {
             return Err(format!("unexpected prepare field: {key}").into());
         }
@@ -729,7 +752,10 @@ async fn run_prepare(input: Value) -> Result<()> {
         .model
         .input
         .contains(&crate::ai::InputModality::Image);
-    let content = parse_user_content(&msg, allow_images)?;
+    let mut content = parse_user_content(&msg, allow_images)?;
+    if let Some(snapshot) = msg.get(SNAPSHOT) {
+        Snapshot::parse(snapshot)?.project(&mut content)?;
+    }
     let mut messages = build_history_messages(history, &target.model);
     messages.push(crate::agent::AgentMessage::User(crate::ai::UserMessage {
         role: crate::ai::types::UserRole,

@@ -608,3 +608,35 @@ async fn seed_history_rejects_non_empty_sessions_and_invalid_inputs() {
 
     p.stop().await;
 }
+
+#[tokio::test]
+async fn prepare_and_rpc_bind_the_same_constraint_snapshot() {
+    let fixture = Fixture::new("openai-completions", "prepared-constraints").await;
+    let snapshot = json!({"revision":1,"entries":[
+        {"key":"layout","value":"cobalt"}, {"key":"currency","value":"HKD"}
+    ]});
+    let prepared = run_prepare(
+        &fixture,
+        &json!({
+            "message":"live prompt", "constraintSnapshot":snapshot,
+        }),
+    )
+    .await;
+    let without = run_prepare(&fixture, &json!({"message":"live prompt"})).await;
+    assert_ne!(without["bodySha256"], prepared["bodySha256"]);
+    let p = &mut Peer::spawn(&fixture).await;
+    let mut reordered = snapshot;
+    reordered["entries"].as_array_mut().unwrap().reverse();
+    p.ok(json!({
+        "type":"prompt", "message":"live prompt", "constraintSnapshot":reordered,
+        "expectedRequestBodySha256":prepared["bodySha256"]
+    }))
+    .await;
+    let (socket, raw) = fixture.accept_raw().await;
+    assert_eq!(sha256_hex(&raw), prepared["bodySha256"].as_str().unwrap());
+    assert_eq!(raw.len() as u64, prepared["bodyBytes"].as_u64().unwrap());
+    let wire = String::from_utf8(raw).unwrap();
+    assert!(wire.contains("cobalt") && wire.contains("HKD"));
+    reply_sse(socket, &chat_sse()).await;
+    assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+}

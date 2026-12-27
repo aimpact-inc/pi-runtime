@@ -11,7 +11,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-use crate::{external::valid_tool_name, Result};
+use crate::{
+    constraints::{Snapshot, FLOOR, SNAPSHOT},
+    external::valid_tool_name,
+    Result,
+};
 
 pub(crate) fn id() -> String {
     Uuid::now_v7().to_string()
@@ -401,6 +405,32 @@ impl Journal {
         })
     }
 
+    /// A compaction can shorten the provider prefix by retiring old
+    /// projections even when all stored messages still need to be visible.
+    pub(crate) fn compact_constraint_projection(&self, floor: i64) -> Result<()> {
+        self.transaction(|tx| {
+            Self::check_compaction(tx)?;
+            // The newest snapshot remains active, and its cutoff survives
+            // removal of any older snapshot during later compaction.
+            let changed = tx.execute(
+                "UPDATE messages SET metadata=json_set(metadata, ?, ?)
+                 WHERE active=1 AND seq=? AND json_type(metadata, ?)='object'",
+                params![format!("$.{FLOOR}"), floor, floor, format!("$.{SNAPSHOT}")],
+            )?;
+            if changed != 1 {
+                return Err("compaction lost the latest constraintSnapshot".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn check_compaction(tx: &Transaction<'_>) -> Result<()> {
+        if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
+            return Err("cannot compact unresolved operations".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn compact(
         &self,
         from: i64,
@@ -409,9 +439,7 @@ impl Journal {
         metadata: &Value,
     ) -> Result<()> {
         self.transaction(|tx| {
-            if tx.prepare("SELECT 1 FROM operations LIMIT 1")?.exists([])? {
-                return Err("cannot compact unresolved operations".into());
-            }
+            Self::check_compaction(tx)?;
             let changed = tx.execute(
                 "UPDATE messages SET active=0 WHERE active=1 AND seq BETWEEN ? AND ?",
                 [from, through],
@@ -474,10 +502,18 @@ impl Journal {
         queued: Option<&str>,
         request_id: Option<&str>,
         config: &crate::config::Config,
+        snapshot: Option<Snapshot>,
     ) -> Result<PromptAdmission> {
-        let content_digest = request_id
-            .map(|_| serde_json::to_value(&content).map(|v| digest(&v)))
-            .transpose()?;
+        let content_digest = if request_id.is_some() {
+            let body = serde_json::to_value(&content)?;
+            let digest_input = match &snapshot {
+                Some(snapshot) => serde_json::json!({"content":body,"constraintSnapshot":snapshot}),
+                None => body,
+            };
+            Some(digest(&digest_input))
+        } else {
+            None
+        };
         let user = AgentMessage::User(crate::ai::UserMessage {
             role: crate::ai::types::UserRole,
             content,
@@ -517,6 +553,22 @@ impl Journal {
                     });
                 }
             }
+            let mut metadata = serde_json::json!({"turnId":turn});
+            if let Some(snapshot) = snapshot {
+                let prior: Option<i64> = tx
+                    .query_row(
+                        "SELECT json_extract(metadata, ?)
+                         FROM messages WHERE json_type(metadata, ?) IS NOT NULL
+                         ORDER BY seq DESC LIMIT 1",
+                        params![format!("$.{SNAPSHOT}.revision"), format!("$.{SNAPSHOT}")],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if prior.is_some_and(|revision| snapshot.revision() <= revision) {
+                    return Err("constraintSnapshot revision must advance".into());
+                }
+                metadata[SNAPSHOT] = serde_json::to_value(snapshot)?;
+            }
             if tx.execute(
                 "UPDATE turn_state SET turn=? WHERE id=1 AND turn IS NULL",
                 [turn],
@@ -543,7 +595,7 @@ impl Journal {
                 "INSERT INTO messages(body,metadata) VALUES (?,?)",
                 params![
                     serde_json::to_string(&user)?,
-                    serde_json::json!({"turnId":turn}).to_string()
+                    metadata.to_string()
                 ],
             )?;
             if let (Some(req_id), Some(expected_digest)) = (request_id, content_digest.as_deref()) {
