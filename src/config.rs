@@ -188,6 +188,8 @@ pub(crate) struct Config {
     pub token_limit: Option<u64>,
     pub max_retries: Option<u32>,
     pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub stop_on_tool_loop: bool,
     pub timeout_ms: Option<u64>,
     pub stream_idle_timeout_ms: Option<u64>,
     pub input_modalities: Option<Vec<InputModality>>,

@@ -283,119 +283,6 @@ pub fn set_http_header(headers: &mut BTreeMap<String, String>, name: &str, value
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{SimpleStreamOptions, DEFAULT_LLM_API_TIMEOUT};
-    use std::time::Duration;
-
-    #[test]
-    fn header_patches_replace_and_delete_names_without_case_sensitivity() {
-        let mut options = super::SimpleStreamOptions {
-            headers: Some(std::collections::BTreeMap::from([
-                ("Authorization".into(), "Bearer Old".into()),
-                ("X-Tenant".into(), "tenant".into()),
-            ])),
-            ..Default::default()
-        };
-        super::SimpleStreamOptionsPatch {
-            headers: Some(std::collections::BTreeMap::from([
-                ("authorization".into(), Some("Bearer New".into())),
-                ("x-tenant".into(), None),
-            ])),
-            ..Default::default()
-        }
-        .apply(&mut options);
-        assert_eq!(
-            options.headers,
-            Some(std::collections::BTreeMap::from([(
-                "authorization".into(),
-                "Bearer New".into()
-            )]))
-        );
-    }
-
-    #[test]
-    fn llm_api_timeout_defaults_to_ten_minutes() {
-        let options = SimpleStreamOptions::default();
-        assert_eq!(options.timeout, Some(Duration::from_secs(600)));
-        assert_eq!(options.request_timeout(), DEFAULT_LLM_API_TIMEOUT);
-    }
-
-    #[test]
-    fn stream_idle_timeout_is_independent_and_can_be_disabled_or_reset() {
-        let mut options = SimpleStreamOptions::default();
-        assert_eq!(
-            options.stream_idle_timeout(),
-            Some(Duration::from_secs(300))
-        );
-        super::SimpleStreamOptionsPatch {
-            stream_idle_timeout: Some(Some(Duration::ZERO)),
-            ..Default::default()
-        }
-        .apply(&mut options);
-        assert_eq!(options.stream_idle_timeout(), None);
-        assert_eq!(options.request_timeout(), Duration::from_secs(600));
-        super::SimpleStreamOptionsPatch {
-            stream_idle_timeout: Some(None),
-            ..Default::default()
-        }
-        .apply(&mut options);
-        assert_eq!(
-            options.stream_idle_timeout(),
-            Some(Duration::from_secs(300))
-        );
-    }
-
-    #[test]
-    fn debug_output_redacts_api_key_and_sensitive_headers() {
-        let options = SimpleStreamOptions {
-            api_key: Some("sk-live-SECRET-KEY".into()),
-            headers: Some(std::collections::BTreeMap::from([
-                ("Authorization".into(), "Bearer SECRET-BEARER".into()),
-                ("x-api-key".into(), "SECRET-XAPIKEY".into()),
-                ("Proxy-Authorization".into(), "SECRET-PROXY".into()),
-                ("Cookie".into(), "SECRET-COOKIE".into()),
-                ("x-session-token".into(), "SECRET-TOKEN".into()),
-                ("x-client-secret".into(), "SECRET-CLIENT".into()),
-                ("X-Tenant".into(), "tenant-visible".into()),
-            ])),
-            max_retries: Some(3),
-            ..Default::default()
-        };
-        let debug = format!("{options:?}");
-        for secret in [
-            "SECRET-KEY",
-            "SECRET-BEARER",
-            "SECRET-XAPIKEY",
-            "SECRET-PROXY",
-            "SECRET-COOKIE",
-            "SECRET-TOKEN",
-            "SECRET-CLIENT",
-        ] {
-            assert!(!debug.contains(secret), "leaked {secret} in {debug}");
-        }
-        assert!(debug.contains("api_key: Some(\"<redacted>\")"), "{debug}");
-        assert!(
-            debug.contains("\"X-Tenant\": \"tenant-visible\""),
-            "{debug}"
-        );
-        assert!(debug.contains("max_retries: Some(3)"), "{debug}");
-        assert!(debug.contains("stream_idle_timeout"), "{debug}");
-    }
-
-    #[test]
-    fn llm_api_timeout_allows_override_and_none_uses_provider_fallback() {
-        let mut options = SimpleStreamOptions {
-            timeout: Some(Duration::from_secs(15)),
-            ..Default::default()
-        };
-        assert_eq!(options.request_timeout(), Duration::from_secs(15));
-
-        options.timeout = None;
-        assert_eq!(options.request_timeout(), Duration::from_secs(600));
-    }
-}
-
 /// The trait seam. The arrow `pi-agent → pi-ai` means the agent loop depends on
 /// this trait alone — provider crates are pluggable behind it.
 ///
@@ -680,5 +567,118 @@ impl SimpleStreamOptionsPatch {
         if let Some(v) = &self.session_id {
             opts.session_id = v.clone();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SimpleStreamOptions, DEFAULT_LLM_API_TIMEOUT};
+    use std::time::Duration;
+
+    #[test]
+    fn header_patches_replace_and_delete_names_without_case_sensitivity() {
+        let mut options = super::SimpleStreamOptions {
+            headers: Some(std::collections::BTreeMap::from([
+                ("Authorization".into(), "Bearer Old".into()),
+                ("X-Tenant".into(), "tenant".into()),
+            ])),
+            ..Default::default()
+        };
+        super::SimpleStreamOptionsPatch {
+            headers: Some(std::collections::BTreeMap::from([
+                ("authorization".into(), Some("Bearer New".into())),
+                ("x-tenant".into(), None),
+            ])),
+            ..Default::default()
+        }
+        .apply(&mut options);
+        assert_eq!(
+            options.headers,
+            Some(std::collections::BTreeMap::from([(
+                "authorization".into(),
+                "Bearer New".into()
+            )]))
+        );
+    }
+
+    #[test]
+    fn llm_api_timeout_defaults_to_ten_minutes() {
+        let options = SimpleStreamOptions::default();
+        assert_eq!(options.timeout, Some(Duration::from_secs(600)));
+        assert_eq!(options.request_timeout(), DEFAULT_LLM_API_TIMEOUT);
+    }
+
+    #[test]
+    fn stream_idle_timeout_is_independent_and_can_be_disabled_or_reset() {
+        let mut options = SimpleStreamOptions::default();
+        assert_eq!(
+            options.stream_idle_timeout(),
+            Some(Duration::from_secs(300))
+        );
+        super::SimpleStreamOptionsPatch {
+            stream_idle_timeout: Some(Some(Duration::ZERO)),
+            ..Default::default()
+        }
+        .apply(&mut options);
+        assert_eq!(options.stream_idle_timeout(), None);
+        assert_eq!(options.request_timeout(), Duration::from_secs(600));
+        super::SimpleStreamOptionsPatch {
+            stream_idle_timeout: Some(None),
+            ..Default::default()
+        }
+        .apply(&mut options);
+        assert_eq!(
+            options.stream_idle_timeout(),
+            Some(Duration::from_secs(300))
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_api_key_and_sensitive_headers() {
+        let options = SimpleStreamOptions {
+            api_key: Some("sk-live-SECRET-KEY".into()),
+            headers: Some(std::collections::BTreeMap::from([
+                ("Authorization".into(), "Bearer SECRET-BEARER".into()),
+                ("x-api-key".into(), "SECRET-XAPIKEY".into()),
+                ("Proxy-Authorization".into(), "SECRET-PROXY".into()),
+                ("Cookie".into(), "SECRET-COOKIE".into()),
+                ("x-session-token".into(), "SECRET-TOKEN".into()),
+                ("x-client-secret".into(), "SECRET-CLIENT".into()),
+                ("X-Tenant".into(), "tenant-visible".into()),
+            ])),
+            max_retries: Some(3),
+            ..Default::default()
+        };
+        let debug = format!("{options:?}");
+        for secret in [
+            "SECRET-KEY",
+            "SECRET-BEARER",
+            "SECRET-XAPIKEY",
+            "SECRET-PROXY",
+            "SECRET-COOKIE",
+            "SECRET-TOKEN",
+            "SECRET-CLIENT",
+        ] {
+            assert!(!debug.contains(secret), "leaked {secret} in {debug}");
+        }
+        assert!(debug.contains("api_key: Some(\"<redacted>\")"), "{debug}");
+        assert!(
+            debug.contains("\"X-Tenant\": \"tenant-visible\""),
+            "{debug}"
+        );
+        assert!(debug.contains("max_retries: Some(3)"), "{debug}");
+        assert!(debug.contains("stream_idle_timeout"), "{debug}");
+    }
+
+    #[test]
+    fn llm_api_timeout_allows_override_and_none_uses_provider_fallback() {
+        let mut options = SimpleStreamOptions {
+            timeout: Some(Duration::from_secs(15)),
+            ..Default::default()
+        };
+        assert_eq!(options.request_timeout(), Duration::from_secs(15));
+
+        options.timeout = None;
+        assert_eq!(options.request_timeout(), Duration::from_secs(600));
     }
 }

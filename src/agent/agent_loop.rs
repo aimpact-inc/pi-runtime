@@ -25,6 +25,7 @@ use crate::agent::error::AgentError;
 use crate::agent::events::{AgentEmitter, AgentEvent};
 use crate::agent::hooks::AgentLoopConfig;
 use crate::agent::message::AgentMessage;
+use crate::agent::repeat_monitor::RepeatMonitor;
 use crate::agent::stream_fn::{StreamFn, StreamSource};
 use crate::agent::types::{
     AfterToolCallContext, AgentContext, AgentToolResult, BeforeToolCallContext, TextContentOrImage,
@@ -98,6 +99,17 @@ pub async fn run_agent_loop_with_stream(
     emit: Arc<dyn AgentEmitter>,
     stream_fn: StreamSource,
 ) -> Result<NewMessages, AgentError> {
+    run_prompt_with_tool_loop_policy(prompts, context, config, emit, stream_fn, false).await
+}
+
+pub(crate) async fn run_prompt_with_tool_loop_policy(
+    prompts: Vec<AgentMessage>,
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: Arc<dyn AgentEmitter>,
+    stream_fn: StreamSource,
+    stop_on_tool_loop: bool,
+) -> Result<NewMessages, AgentError> {
     let mut new_messages: Vec<AgentMessage> = prompts.clone();
     // The caller transferred ownership. Only prompts need a separate copy for
     // the returned additions; the existing history can move into the loop.
@@ -132,6 +144,7 @@ pub async fn run_agent_loop_with_stream(
         &emit,
         &stream_fn,
         None,
+        stop_on_tool_loop,
     )
     .await?;
     Ok(new_messages)
@@ -155,6 +168,16 @@ pub async fn run_agent_loop_continue_with_stream(
     config: AgentLoopConfig,
     emit: Arc<dyn AgentEmitter>,
     stream_fn: StreamSource,
+) -> Result<NewMessages, AgentError> {
+    continue_with_tool_loop_policy(context, config, emit, stream_fn, false).await
+}
+
+pub(crate) async fn continue_with_tool_loop_policy(
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: Arc<dyn AgentEmitter>,
+    stream_fn: StreamSource,
+    stop_on_tool_loop: bool,
 ) -> Result<NewMessages, AgentError> {
     if context.messages.is_empty() {
         return Err(AgentError::State(
@@ -180,6 +203,7 @@ pub async fn run_agent_loop_continue_with_stream(
         &emit,
         &stream_fn,
         None,
+        stop_on_tool_loop,
     )
     .await?;
     Ok(new_messages)
@@ -233,6 +257,7 @@ pub async fn run_agent_loop_from_assistant_with_stream(
         &emit,
         &stream_fn,
         Some(*assistant),
+        false,
     )
     .await?;
     Ok(new_messages)
@@ -269,10 +294,12 @@ async fn run_loop(
     // tools instead of calling the provider — and does *not* push it into
     // `new_messages`, because it is already in the transcript.
     pending_assistant: Option<AssistantMessage>,
+    stop_on_tool_loop: bool,
 ) -> Result<LoopOutcome, AgentError> {
     let mut pending_assistant = pending_assistant;
     let mut provider_cache = ProviderMessageCache::new();
     let mut first_turn = true;
+    let mut repeat_monitor = RepeatMonitor::default();
     // Check for steering messages at start (user may have typed while waiting).
     let mut pending_messages = drain_steering(config).await;
 
@@ -291,6 +318,7 @@ async fn run_loop(
 
             // Inject pending (steering/follow-up) messages before the next LLM call.
             if !pending_messages.is_empty() {
+                repeat_monitor = RepeatMonitor::default();
                 // Steering/follow-up hooks may return any AgentMessage, not
                 // only append-safe user messages. In particular, an injected
                 // ToolResult can be orphaned; the full converter is responsible
@@ -366,10 +394,12 @@ async fn run_loop(
                 .collect();
 
             let mut tool_results: Vec<ToolResultMessage> = Vec::new();
+            let mut stop_on_repeat = false;
             has_more_tool_calls = false;
             if !tool_calls.is_empty() {
                 let batch = if matches!(message.stop_reason, StopReason::Length) {
-                    // Truncate-fail invariant: Length → fail ALL without executing.
+                    // The synthetic error receipts break the streak of executed calls.
+                    repeat_monitor = RepeatMonitor::default();
                     fail_tool_calls_from_truncated_message(&tool_calls, emit).await?
                 } else {
                     execute_tool_calls(current_context, &message, &tool_calls, config, emit).await?
@@ -381,6 +411,18 @@ async fn run_loop(
                     let am = AgentMessage::ToolResult(Box::new(result.clone()));
                     current_context.messages.push(am.clone());
                     new_messages.push(am);
+                }
+            }
+
+            if !config.signal.is_cancelled() && message.stop_reason != StopReason::Length {
+                // The batch has settled. Observe receipts in source order, regardless of
+                // the order in which parallel calls completed.
+                for (call, result) in tool_calls.iter().zip(&tool_results) {
+                    debug_assert_eq!(call.id, result.tool_call_id);
+                    if let Some((pattern, count)) = repeat_monitor.observe(call, result) {
+                        emit_event(emit, AgentEvent::ToolLoopWarning { pattern, count }).await;
+                        stop_on_repeat |= stop_on_tool_loop;
+                    }
                 }
             }
 
@@ -430,14 +472,15 @@ async fn run_loop(
                 }
             }
 
-            if should_stop_after_turn(
-                config,
-                &message,
-                &tool_results,
-                current_context,
-                new_messages,
-            )
-            .await
+            if !stop_on_repeat
+                && should_stop_after_turn(
+                    config,
+                    &message,
+                    &tool_results,
+                    current_context,
+                    new_messages,
+                )
+                .await
                 && !(config.signal.is_cancelled() && !tool_calls.is_empty())
             {
                 emit_event(
@@ -450,27 +493,37 @@ async fn run_loop(
                 return Ok(LoopOutcome::Completed);
             }
 
-            // Retain steering queued during the tool batch even on abort. A
-            // cancelled tool continuation must end with a NEW terminal assistant:
-            // public callers return messages, not LoopOutcome, and the harness
-            // derives/persists its authoritative outcome from that assistant.
-            pending_messages = drain_steering(config).await;
-            if config.signal.is_cancelled() && !tool_calls.is_empty() {
+            // RPC reports a queued steer as unapplied if the loop guard stops
+            // before a provider request. Keep it in the queue for that report.
+            if !stop_on_repeat {
+                pending_messages = drain_steering(config).await;
+            }
+            let stop = if config.signal.is_cancelled() && !tool_calls.is_empty() {
+                Some((StopReason::Aborted, "Operation aborted"))
+            } else if stop_on_repeat {
+                Some((
+                    StopReason::Error,
+                    "Tool loop detected. Stopped before the next model request.",
+                ))
+            } else {
+                None
+            };
+            if let Some((reason, detail)) = stop {
                 emit_event(emit, AgentEvent::TurnStart).await;
-                let aborted = AgentMessage::Assistant(Box::new(AssistantMessage::terminal(
+                let terminal = AgentMessage::Assistant(Box::new(AssistantMessage::terminal(
                     message.api.clone(),
                     message.provider.clone(),
                     message.model.clone(),
-                    StopReason::Aborted,
-                    "Operation aborted",
+                    reason,
+                    detail,
                     crate::agent::clock::now_ms(),
                 )));
-                // Do not call a provider just to manufacture an abort, or mutate
-                // the original tool-call assistant and its settled tool results.
+                // A local stop needs a new terminal assistant. Callers derive
+                // the outcome from messages. The completed calls are already logged.
                 let queued_count = pending_messages.len();
                 for (ordinal, message) in pending_messages
                     .drain(..)
-                    .chain(std::iter::once(aborted.clone()))
+                    .chain(std::iter::once(terminal.clone()))
                     .enumerate()
                 {
                     let start = AgentEvent::MessageStart {
@@ -496,7 +549,7 @@ async fn run_loop(
                 emit_event(
                     emit,
                     AgentEvent::TurnEnd {
-                        message: aborted,
+                        message: terminal,
                         tool_results: Vec::new(),
                         // 上游新加的 abort 收尾路径也要带上排队计数，否则
                         // 远程 UI 在这条路径上看到的是「没有排队」。
@@ -511,7 +564,7 @@ async fn run_loop(
                     },
                 )
                 .await;
-                return Ok(LoopOutcome::Aborted);
+                return Ok(LoopOutcome::from_stop(reason));
             }
         }
 

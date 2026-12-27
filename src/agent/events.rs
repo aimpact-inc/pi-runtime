@@ -25,6 +25,14 @@ pub enum UiNotificationLevel {
     Error,
 }
 
+/// Pattern detected among consecutive, fully settled tool results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLoopPattern {
+    Repeated,
+    Alternating,
+}
+
 /// An event emitted by the agent loop. Mirrors TS `AgentEvent` (tagged on
 /// `type`). `AgentMessage` payloads are owned (cloned) so broadcast subscribers
 /// get independent copies — except [`AgentEvent::MessageUpdate`], which carries
@@ -45,6 +53,12 @@ pub enum AgentEvent {
         delay_ms: u64,
         /// Diagnostic from the failed provider request.
         error: String,
+    },
+    /// The current run has a repeated or alternating sequence of tool results.
+    ToolLoopWarning {
+        pattern: ToolLoopPattern,
+        /// Number of consecutive results in the sequence.
+        count: u8,
     },
     /// Emitted at the start of each turn (a turn = one assistant response + its
     /// tool calls/results).
@@ -123,6 +137,7 @@ impl AgentEvent {
             AgentEvent::AgentStart => "agent_start",
             AgentEvent::AgentEnd { .. } => "agent_end",
             AgentEvent::RetryScheduled { .. } => "retry_scheduled",
+            AgentEvent::ToolLoopWarning { .. } => "tool_loop_warning",
             AgentEvent::TurnStart => "turn_start",
             AgentEvent::TurnEnd { .. } => "turn_end",
             AgentEvent::MessageStart { .. } => "message_start",
