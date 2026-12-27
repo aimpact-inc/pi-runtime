@@ -150,9 +150,44 @@ fn size(records: &[Record]) -> u64 {
         .sum()
 }
 
+fn latest_snapshot(records: &[Record]) -> Option<i64> {
+    records
+        .iter()
+        .rfind(|r| !r.metadata[crate::constraints::SNAPSHOT].is_null())
+        .map(|r| r.seq)
+}
+
+fn project_constraints(shared: &super::Shared, records: &mut [Record]) -> Result<()> {
+    use crate::constraints::{Snapshot, FLOOR, SNAPSHOT};
+    // Commit the cutoff with the checkpoint that invalidates the cached prefix.
+    // This retires even snapshots attached to the pinned opening message.
+    let floor = records
+        .iter()
+        .filter_map(|r| r.metadata[FLOOR].as_i64())
+        .max()
+        .unwrap_or(0);
+    for record in records {
+        if record.seq < floor {
+            continue;
+        }
+        let Some(raw) = record.metadata.get(SNAPSHOT) else {
+            continue;
+        };
+        if shared.target.contains_secret(raw) {
+            return Err("constraintSnapshot contains private credential material".into());
+        }
+        let AgentMessage::User(user) = &mut record.message else {
+            return Err("constraintSnapshot must belong to a user prompt".into());
+        };
+        Snapshot::parse(raw)?.project(&mut user.content)?;
+    }
+    Ok(())
+}
+
 // Only compact intact groups. Keep the verbatim opening goal, current task,
-// steering input, paused continuations, and signed server-tool exchanges.
+// newest constraints, steering input, paused continuations and signed exchanges.
 fn segment(records: &[Record]) -> Result<(usize, usize)> {
+    let latest_snapshot = latest_snapshot(records);
     let newest = records
         .iter()
         .rposition(|r| {
@@ -171,6 +206,7 @@ fn segment(records: &[Record]) -> Result<(usize, usize)> {
             i += 1;
         }
         let keep = start == newest
+            || latest_snapshot == Some(records[start].seq)
             || (i == records.len() && i == start + 1)
             || records[start..i].iter().any(|r| {
                 r.metadata["steering"] == true
@@ -594,8 +630,20 @@ impl Turn {
         }
         let records = super::carry::visible(s, s.journal.history()?)?;
         let (begin, end) = segment(&records)?;
-        let (end, history, identifiers) =
-            excerpt(&records, begin, end, s).inspect_err(|_| self.blame(Fault::Overflow.into()))?;
+        let snapshot = latest_snapshot(&records);
+        let (end, history, identifiers) = if snapshot.is_some() {
+            let mut identifiers = Identifiers::default();
+            for record in &records[begin..end] {
+                let data = summary_record(record, s.journal.carried_through)?;
+                check_summary_input(s, &data)?;
+                identifiers.collect(&data);
+            }
+            (end, None, identifiers)
+        } else {
+            let (end, history, identifiers) = excerpt(&records, begin, end, s)
+                .inspect_err(|_| self.blame(Fault::Overflow.into()))?;
+            (end, Some(history), identifiers)
+        };
         // Summaries receive only model-visible text and the association between
         // tool calls and committed results. Never send host-private result details.
         let mut receipts = Vec::new();
@@ -626,38 +674,42 @@ impl Turn {
                 }
             }
         }
-        let mut context = Context::new(vec![crate::ai::Message::User(UserMessage::new(
-            history,
-            now_ms(),
-        ))]);
-        context.system_prompt = Some(SUMMARY_PROMPT.into());
-        let stream = self.start_stream(
-            context,
-            SimpleStreamOptions {
-                cache_retention: CacheRetention::None,
-                ..Default::default()
-            },
-            true,
-        );
-        let result = stream
-            .result()
-            .await
-            .map_err(|_| "compaction interrupted")?;
-        if result.stop_reason != StopReason::Stop {
-            let detail = result
-                .error_message
-                .as_deref()
-                .unwrap_or("summary did not finish");
-            return Err(format!("{detail} (previous history retained)").into());
-        }
-        let summary = result
-            .content
-            .iter()
-            .filter_map(|c| match c {
-                crate::ai::Content::Text(t) => Some(t.text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
+        let summary = if let Some(history) = history {
+            let mut context = Context::new(vec![crate::ai::Message::User(UserMessage::new(
+                history,
+                now_ms(),
+            ))]);
+            context.system_prompt = Some(SUMMARY_PROMPT.into());
+            let stream = self.start_stream(
+                context,
+                SimpleStreamOptions {
+                    cache_retention: CacheRetention::None,
+                    ..Default::default()
+                },
+                true,
+            );
+            let result = stream
+                .result()
+                .await
+                .map_err(|_| "compaction interrupted")?;
+            if result.stop_reason != StopReason::Stop {
+                let detail = result
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("summary did not finish");
+                return Err(format!("{detail} (previous history retained)").into());
+            }
+            result
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    crate::ai::Content::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        } else {
+            "Earlier prose was compacted. Retained references and recorded outcomes are historical evidence. The latest Host constraint snapshot supplies current constraints.".into()
+        };
         if self.signal.is_cancelled() || summary.trim().is_empty() {
             return Err("no usable summary".into());
         }
@@ -681,6 +733,9 @@ impl Turn {
             return Err("compaction did not reduce the context; previous history retained".into());
         }
         let mut summary_meta = json!({"summary":true,"receipts":receipts});
+        if let Some(seq) = snapshot {
+            summary_meta[crate::constraints::FLOOR] = json!(seq);
+        }
         if let Some(turn_id) = uniform_turn {
             summary_meta["turnId"] = json!(turn_id);
         }
@@ -733,7 +788,7 @@ impl Turn {
             if opts.signal.is_cancelled() {
                 return Err("run cancelled".into());
             }
-            let records = if summary {
+            let mut records = if summary {
                 Vec::new()
             } else {
                 super::carry::visible(shared, shared.journal.history()?)?
@@ -742,6 +797,7 @@ impl Turn {
                 if !shared.journal.pending()?.is_empty() {
                     return Err("waiting for host tool reconciliation".into());
                 }
+                project_constraints(shared, &mut records)?;
                 let prompt_tokens = ctx.system_prompt.as_deref().map_or(0, estimate_tokens);
                 let extra =
                     prompt_tokens + serde_json::to_vec(&ctx.tools)?.len().div_ceil(4) as u64;

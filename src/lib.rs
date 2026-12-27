@@ -51,6 +51,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 mod cache;
 mod catalog;
 mod config;
+mod constraints;
 mod exchange;
 mod host;
 mod journal;

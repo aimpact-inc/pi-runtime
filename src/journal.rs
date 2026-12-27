@@ -11,7 +11,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-use crate::{external::valid_tool_name, Result};
+use crate::{
+    constraints::{Snapshot, SNAPSHOT},
+    external::valid_tool_name,
+    Result,
+};
 
 pub(crate) fn id() -> String {
     Uuid::now_v7().to_string()
@@ -474,10 +478,18 @@ impl Journal {
         queued: Option<&str>,
         request_id: Option<&str>,
         config: &crate::config::Config,
+        snapshot: Option<Snapshot>,
     ) -> Result<PromptAdmission> {
-        let content_digest = request_id
-            .map(|_| serde_json::to_value(&content).map(|v| digest(&v)))
-            .transpose()?;
+        let content_digest = if request_id.is_some() {
+            let body = serde_json::to_value(&content)?;
+            let digest_input = match &snapshot {
+                Some(snapshot) => serde_json::json!({"content":body,"constraintSnapshot":snapshot}),
+                None => body,
+            };
+            Some(digest(&digest_input))
+        } else {
+            None
+        };
         let user = AgentMessage::User(crate::ai::UserMessage {
             role: crate::ai::types::UserRole,
             content,
@@ -517,6 +529,22 @@ impl Journal {
                     });
                 }
             }
+            let mut metadata = serde_json::json!({"turnId":turn});
+            if let Some(snapshot) = snapshot {
+                let prior: Option<i64> = tx
+                    .query_row(
+                        "SELECT json_extract(metadata, '$.constraintSnapshot.revision')
+                         FROM messages WHERE json_type(metadata, '$.constraintSnapshot') IS NOT NULL
+                         ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if prior.is_some_and(|revision| snapshot.revision() <= revision) {
+                    return Err("constraintSnapshot revision must advance".into());
+                }
+                metadata[SNAPSHOT] = serde_json::to_value(snapshot)?;
+            }
             if tx.execute(
                 "UPDATE turn_state SET turn=? WHERE id=1 AND turn IS NULL",
                 [turn],
@@ -543,7 +571,7 @@ impl Journal {
                 "INSERT INTO messages(body,metadata) VALUES (?,?)",
                 params![
                     serde_json::to_string(&user)?,
-                    serde_json::json!({"turnId":turn}).to_string()
+                    metadata.to_string()
                 ],
             )?;
             if let (Some(req_id), Some(expected_digest)) = (request_id, content_digest.as_deref()) {

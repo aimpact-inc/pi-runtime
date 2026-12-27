@@ -5512,3 +5512,191 @@ async fn model_searcher_reuses_native_collector_strips_replay_and_rejects_unsear
     assert_eq!(end2["outcome"], "completed");
     p.stop().await;
 }
+
+#[tokio::test]
+async fn host_constraint_revisions_survive_compaction_and_recovery() {
+    let fixture = Fixture::new("openai-completions", "local").await;
+    let mut p = Peer::spawn(&fixture, true).await;
+    p.register().await;
+    let opening = json!({"type":"prompt","requestId":"initial","message":"Build a report.",
+    "constraintSnapshot":{"revision":1,"entries":[
+        {"key":"layout","value":"crimson"}, {"key":"currency","value":"HKD"}
+    ]}});
+    let first = p.ok(opening.clone()).await;
+    let (socket, _, body) = fixture.request().await;
+    let opening_wire = body["messages"][1].clone();
+    assert!(opening_wire.to_string().contains("crimson"));
+    chat(socket, vec![tool()]).await;
+    let op = p.wait("external_tool_request").await;
+    p.ok(json!({"type":"external_tool_response","requestId":op["requestId"],"result":{
+        "content":[{"type":"text","text":format!("Saved `report-7`. {}", "evidence ".repeat(400))}],
+        "_meta":{"hidden":"private-tool-id"}
+    }})).await;
+    finish(
+        fixture.request().await.0,
+        &"The active layout is crimson. ".repeat(350),
+    )
+    .await;
+    settle(&mut p).await;
+
+    p.ok(json!({"type":"prompt","message":"Revise the report.",
+    "constraintSnapshot":{"revision":2,"entries":[
+        {"key":"currency","value":"HKD"}, {"key":"layout","value":"cobalt"}
+    ]}}))
+    .await;
+    let (socket, _, body) = fixture.request().await;
+    assert_eq!(body["messages"][1], opening_wire);
+    assert!(body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string()
+        .contains("cobalt"));
+    finish(socket, &"Report revised. ".repeat(350)).await;
+    settle(&mut p).await;
+
+    p.ok(json!({"type":"compact"})).await;
+    settle(&mut p).await;
+    let state = p.ok(json!({"type":"get_messages"})).await;
+    let state = state.to_string();
+    assert!(
+        state.contains("report-7") && state.contains("[Recorded tool outcomes]"),
+        "{state}"
+    );
+    for private in ["private-tool-id", "constraintSnapshot", "crimson", "cobalt"] {
+        assert!(
+            !state.contains(private),
+            "{private} leaked into compacted history: {state}"
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(50), fixture.listener.accept())
+            .await
+            .is_err(),
+        "checkpoint should not ask a model to summarize"
+    );
+    p.stop().await;
+
+    let mut p = Peer::spawn(&fixture, true).await;
+    p.register().await;
+    let duplicate = p.ok(opening.clone()).await;
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["turnId"], first["turnId"]);
+    let mut changed = opening;
+    changed["constraintSnapshot"]["entries"][0]["value"] = json!("different");
+    let conflict = p.command(changed).await;
+    assert!(conflict["error"].as_str().unwrap().contains("requestId"));
+    for (snapshot, error) in [
+        (json!({"revision":2,"entries":[]}), "revision must advance"),
+        (json!({"revision":1,"entries":[]}), "revision must advance"),
+        (Value::Null, "invalid constraintSnapshot"),
+        (
+            json!({"revision":3,"entries":[{"key":"k","value":"a"},{"key":"k","value":"b"}]}),
+            "duplicate constraintSnapshot key",
+        ),
+        (
+            json!({"revision":3,"entries":[{"key":"k","value":"a".repeat(4096)}]}),
+            "exceeds 4096",
+        ),
+    ] {
+        let response = p
+            .command(json!({"type":"prompt","message":"Rejected.",
+            "constraintSnapshot":snapshot}))
+            .await;
+        assert_eq!(response["success"], false, "{response}");
+        assert!(
+            response["error"].as_str().unwrap().contains(error),
+            "{response}"
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(50), fixture.listener.accept())
+            .await
+            .is_err()
+    );
+
+    let stdin = p.child.stdin.as_mut().unwrap();
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"type":"prompt","message":"Rejected secret.",
+        "constraintSnapshot":{"revision":3,"entries":[{"key":"k","value":KEY}]}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let denied = p.wait("response").await;
+    assert_eq!(denied["error"], "credential material rejected");
+    assert!(!p
+        .ok(json!({"type":"get_messages"}))
+        .await
+        .to_string()
+        .contains("Rejected secret."));
+
+    p.prompt("Check a detail.").await;
+    let (socket, _, body) = fixture.request().await;
+    let rendered = body.to_string();
+    assert!(
+        rendered.contains("cobalt") && rendered.contains("HKD") && rendered.contains("report-7")
+    );
+    assert!(!rendered.contains("crimson"));
+    finish(socket, &"Unrelated response. ".repeat(350)).await;
+    settle(&mut p).await;
+
+    p.ok(
+        json!({"type":"prompt","message":"Finish without constraints.",
+        "constraintSnapshot":{"revision":3,"entries":[]}}),
+    )
+    .await;
+    let (socket, _, body) = fixture.request().await;
+    assert!(body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string()
+        .contains(r#"\"entries\":[]"#));
+    p.child.kill().await.unwrap();
+    drop(socket);
+    let mut p = Peer::spawn(&fixture, true).await;
+    p.register().await;
+    p.ok(json!({"type":"resume_pending"})).await;
+    let (socket, _, body) = fixture.request().await;
+    assert!(body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string()
+        .contains(r#"\"entries\":[]"#));
+    finish(socket, &"Finished without constraints. ".repeat(350)).await;
+    settle(&mut p).await;
+
+    p.ok(json!({"type":"compact"})).await;
+    settle(&mut p).await;
+    assert!(
+        timeout(Duration::from_millis(50), fixture.listener.accept())
+            .await
+            .is_err()
+    );
+    p.prompt("Report the result.").await;
+    let (socket, _, body) = fixture.request().await;
+    let rendered = body.to_string();
+    assert_eq!(
+        rendered.matches("[Host constraint snapshot.").count(),
+        1,
+        "{rendered}"
+    );
+    assert!(rendered.contains(r#"\"revision\":3"#));
+    assert!(rendered.contains("report-7") && rendered.contains("[Recorded tool outcomes]"));
+    assert!(
+        !rendered.contains("crimson") && !rendered.contains("cobalt") && !rendered.contains("HKD")
+    );
+    finish(socket, "done").await;
+    settle(&mut p).await;
+    p.stop().await;
+}

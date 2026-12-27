@@ -20,7 +20,7 @@ Pin the archive digest before starting the process. Check the expected package v
 
 For model selection before opening a session, use [discovery](providers.md#选择与发现). `--list-providers` is local. `--list-models --host-config <absolute path>` accepts the startup credential flag and exits after its `models` frame. It does not open a session or send prompts.
 
-For offline request-body inspection before opening a session, run `pi-runtime --mode prepare --host-config /absolute/path/to/config.json` (startup credential flags are rejected). Write one UTF-8 JSON object (at most 4 MiB) to stdin with `message` (or multimodal `content`) and optional `tools`, `appendSystemPrompt`, and ordered `history` (`[{"role":"user"|"assistant","text":"..."}]`); unknown fields are rejected. It reuses the exact provider serialization path with no API key, no network I/O, and no session written to disk, prints one `prepared_request` line with `bodySha256` (64 lowercase hex characters) and `bodyBytes`, and exits `0`.
+For offline request-body inspection before opening a session, run `pi-runtime --mode prepare --host-config /absolute/path/to/config.json` (startup credential flags are rejected). Write one UTF-8 JSON object (at most 4 MiB) to stdin with `message` (or multimodal `content`) and optional `tools`, `appendSystemPrompt`, `constraintSnapshot`, and ordered `history` (`[{"role":"user"|"assistant","text":"..."}]`); unknown fields are rejected. It reuses the exact provider serialization path with no API key, no network I/O, and no session written to disk, prints one `prepared_request` line with `bodySha256` (64 lowercase hex characters) and `bodyBytes`, and exits `0`.
 
 ```json
 {"type":"prepared_request","protocol":"rpi","version":1,"contractVersion":1,"bodySha256":"<64 lowercase hex>","bodyBytes":1234}
@@ -98,6 +98,20 @@ Check `cacheRead` and `cacheWrite` in `request_usage` to see what the vendor rep
 ```
 
 `external_tool_request` carries `requestId`, `operationId`, `toolCallId`, `toolName`, `arguments` and `argumentsSha256`. The transport request ID expires with its waiter. The model's tool call ID may repeat. The runtime reserves its own operation ID before execution. The digest covers the JSON argument value with object keys sorted recursively. Store both runtime fields verbatim.
+
+### Host constraint snapshots
+
+A host can send a complete versioned constraint set with a `prompt`. Use a positive JavaScript-safe integer for `revision`, strictly greater than the last admitted revision in the session. The entries array accepts up to 32 unique keys of 1–64 ASCII alphanumeric, dot, hyphen or underscore bytes, each with a nonblank string value. The object may occupy at most 4,096 bytes in compact JSON.
+
+```json
+{"type":"prompt","requestId":"render-2","message":"Render the report.","constraintSnapshot":{"revision":2,"entries":[{"key":"layout","value":"cobalt"},{"key":"currency","value":"HKD"}]}}
+```
+
+Omit `constraintSnapshot` to keep the current revision, or submit a higher revision with `entries: []` to clear it. A queued message cannot update the set. Admission commits the version with the opening prompt. The version survives cancellation, an interrupted turn and reopen. A matching settled request ID can still be replayed after newer revisions are accepted. Changing its snapshot is a request-ID conflict. Entry order is canonicalized by key. `get_messages` returns the original message content. The runtime reads constraints from admitted prompt metadata.
+
+The provider sees a snapshot appended to the user message that supplied it. Each snapshot supersedes all earlier snapshots in that session. Older snapshot projections stay in the cached prefix until compaction. When a session has a snapshot, compaction keeps the opening input, latest request and latest snapshot intact, retires older snapshot projections and builds a deterministic checkpoint from bounded references, recorded tool outcomes and stored search evidence. Free-form text in the compacted segment may be omitted. The provider is not asked to rewrite the constraints. Ordinary conversation can still mention past values as history. The host decides the meaning of free-form requests and submits an updated set when that meaning changes.
+
+For prepared input in an empty session, give `--mode prepare` the same `constraintSnapshot` as the first RPC prompt. It uses the same projection, so the snapshot participates in the encoded request body digest. Prepare does not load a saved session or its snapshot.
 
 ### Parallel tool calls
 
