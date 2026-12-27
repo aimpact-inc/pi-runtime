@@ -410,7 +410,17 @@ impl Journal {
     pub(crate) fn compact_constraint_projection(&self, floor: i64) -> Result<()> {
         self.transaction(|tx| {
             Self::check_compaction(tx)?;
-            Self::retire_old_constraint_projections(tx, floor)
+            // The newest snapshot remains active, and its cutoff survives
+            // removal of any older snapshot during later compaction.
+            let changed = tx.execute(
+                "UPDATE messages SET metadata=json_set(metadata, ?, ?)
+                 WHERE active=1 AND seq=? AND json_type(metadata, ?)='object'",
+                params![format!("$.{FLOOR}"), floor, floor, format!("$.{SNAPSHOT}")],
+            )?;
+            if changed != 1 {
+                return Err("compaction lost the latest constraintSnapshot".into());
+            }
+            Ok(())
         })
     }
 
@@ -421,27 +431,12 @@ impl Journal {
         Ok(())
     }
 
-    fn retire_old_constraint_projections(tx: &Transaction<'_>, floor: i64) -> Result<()> {
-        // The latest snapshot remains active. When compaction removes an
-        // earlier cutoff row, this update carries its cutoff forward.
-        let changed = tx.execute(
-            "UPDATE messages SET metadata=json_set(metadata, ?, ?)
-             WHERE active=1 AND seq=? AND json_type(metadata, ?)='object'",
-            params![format!("$.{FLOOR}"), floor, floor, format!("$.{SNAPSHOT}")],
-        )?;
-        if changed != 1 {
-            return Err("compaction lost the latest constraintSnapshot".into());
-        }
-        Ok(())
-    }
-
     pub(crate) fn compact(
         &self,
         from: i64,
         through: i64,
         summary: &AgentMessage,
         metadata: &Value,
-        constraint_floor: Option<i64>,
     ) -> Result<()> {
         self.transaction(|tx| {
             Self::check_compaction(tx)?;
@@ -464,9 +459,6 @@ impl Journal {
                     through
                 ],
             )?;
-            if let Some(floor) = constraint_floor {
-                Self::retire_old_constraint_projections(tx, floor)?;
-            }
             Ok(())
         })
     }

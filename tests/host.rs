@@ -5556,6 +5556,10 @@ async fn host_constraint_revisions_survive_compaction_and_recovery() {
     finish(socket, &"Report revised. ".repeat(350)).await;
     settle(&mut p).await;
 
+    let original = p.ok(json!({"type":"get_messages"})).await;
+    p.ok(json!({"type":"compact"})).await;
+    settle(&mut p).await;
+    assert_eq!(p.ok(json!({"type":"get_messages"})).await, original);
     p.ok(json!({"type":"compact"})).await;
     settle(&mut p).await;
     let state = p.ok(json!({"type":"get_messages"})).await;
@@ -5676,6 +5680,10 @@ async fn host_constraint_revisions_survive_compaction_and_recovery() {
     finish(socket, &"Finished without constraints. ".repeat(350)).await;
     settle(&mut p).await;
 
+    let original = p.ok(json!({"type":"get_messages"})).await;
+    p.ok(json!({"type":"compact"})).await;
+    settle(&mut p).await;
+    assert_eq!(p.ok(json!({"type":"get_messages"})).await, original);
     p.ok(json!({"type":"compact"})).await;
     settle(&mut p).await;
     assert!(
@@ -5703,7 +5711,7 @@ async fn host_constraint_revisions_survive_compaction_and_recovery() {
 
 #[tokio::test]
 async fn pinned_prompts_can_compact_only_older_host_constraint_projections() {
-    for manual in [false, true] {
+    for (manual, discarded_gap) in [(false, false), (false, true), (true, false)] {
         let mut fixture = Fixture::new("openai-completions", "local").await;
         fixture.config["contextWindow"] = json!(if manual { 8000 } else { 1600 });
         fixture.config["maxTokens"] = json!(128);
@@ -5723,6 +5731,18 @@ async fn pinned_prompts_can_compact_only_older_host_constraint_projections() {
             p.ok(json!({"type":"discard_turn"})).await["discarded"],
             true
         );
+        if discarded_gap {
+            p.prompt("Go").await;
+            let (socket, _, body) = fixture.request().await;
+            assert!(body.to_string().contains(&before));
+            p.child.kill().await.unwrap();
+            drop(socket);
+            p = Peer::spawn(&fixture, false).await;
+            assert_eq!(
+                p.ok(json!({"type":"discard_turn"})).await["discarded"],
+                true
+            );
+        }
         p.ok(json!({"type":"prompt","message":"Keep the revised input.",
             "constraintSnapshot":{"revision":2,"entries":[{"key":"layout","value":after}]}}))
             .await;
@@ -5741,19 +5761,31 @@ async fn pinned_prompts_can_compact_only_older_host_constraint_projections() {
         assert_eq!(p.nth("compaction_start", 0).await["manual"], manual);
         assert_eq!(p.nth("compaction_end", 0).await["success"], true);
         let state = p.ok(json!({"type":"get_messages"})).await;
-        assert_eq!(state["messages"].as_array().unwrap().len(), 3);
-        assert_eq!(state["messages"][0]["content"], "Keep this opening input.");
-        assert_eq!(state["messages"][1]["content"], "Keep the revised input.");
+        let messages = state["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), if discarded_gap { 4 } else { 3 });
+        assert_eq!(messages[0]["content"], "Keep this opening input.");
+        if discarded_gap {
+            assert_eq!(messages[1]["content"], "Go");
+        }
+        assert_eq!(
+            messages[if discarded_gap { 2 } else { 1 }]["content"],
+            "Keep the revised input."
+        );
 
         p.stop().await;
         let mut p = Peer::spawn(&fixture, false).await;
         p.ok(json!({"type":"compact"})).await;
         let settled = p.wait("agent_settled").await;
         assert_eq!(settled["outcome"], "failed");
-        assert!(settled["error"]
-            .as_str()
-            .unwrap()
-            .contains("no complete history segment"));
+        let error = settled["error"].as_str().unwrap();
+        assert!(
+            error.contains(if discarded_gap {
+                "compaction did not reduce"
+            } else {
+                "no complete history segment"
+            }),
+            "{settled}"
+        );
         assert_eq!(p.ok(json!({"type":"get_messages"})).await, state);
 
         p.prompt("Continue.").await;

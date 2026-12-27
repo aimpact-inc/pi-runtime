@@ -631,26 +631,25 @@ impl Turn {
         }
         let records = super::carry::visible(s, s.journal.history()?)?;
         let snapshot = latest_snapshot(&records);
-        let (begin, end) = match segment(&records) {
-            Ok(segment) => segment,
-            Err(error) => {
-                // The opening and newest input can both be pinned. A new
-                // snapshot may still fit once old projections leave the prefix.
-                if let Some(seq) = snapshot {
-                    let floor = constraint_floor(&records);
-                    if seq > floor {
-                        let mut before = records.clone();
-                        project_constraints(s, &mut before, floor)?;
-                        let mut after = records;
-                        project_constraints(s, &mut after, seq)?;
-                        if !self.signal.is_cancelled() && size(&after) < size(&before) {
-                            return s.journal.compact_constraint_projection(seq);
-                        }
-                    }
+        if let Some(seq) = snapshot {
+            let floor = constraint_floor(&records);
+            if records.iter().any(|r| {
+                (floor..seq).contains(&r.seq)
+                    && r.metadata.get(crate::constraints::SNAPSHOT).is_some()
+            }) {
+                let mut before = records.clone();
+                project_constraints(s, &mut before, floor)?;
+                let mut after = records.clone();
+                project_constraints(s, &mut after, seq)?;
+                if self.signal.is_cancelled() {
+                    return Err("compaction interrupted".into());
                 }
-                return Err(error);
+                if size(&after) < size(&before) {
+                    return s.journal.compact_constraint_projection(seq);
+                }
             }
-        };
+        }
+        let (begin, end) = segment(&records)?;
         let (end, history, identifiers) = if snapshot.is_some() {
             let mut identifiers = Identifiers::default();
             for record in &records[begin..end] {
@@ -769,7 +768,6 @@ impl Turn {
             records[end - 1].seq,
             &message,
             &summary_meta,
-            snapshot,
         )
     }
 
