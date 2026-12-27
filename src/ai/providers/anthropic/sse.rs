@@ -43,6 +43,15 @@ pub struct ServerSentEvent {
     pub raw: Vec<String>,
 }
 
+impl ServerSentEvent {
+    pub(crate) fn is_keepalive(&self) -> bool {
+        matches!(
+            self.event.as_deref(),
+            Some("ping" | "keepalive" | "heartbeat")
+        )
+    }
+}
+
 /// Accumulator state for the line-buffered decoder. Mirrors `SseDecoderState`.
 #[derive(Debug, Default)]
 pub struct SseDecoderState {
@@ -127,6 +136,8 @@ pub struct SseEventStream {
     signal: CancellationToken,
     idle_timeout: Option<std::time::Duration>,
     last_bytes_at: tokio::time::Instant,
+    semantic_timeout: Option<std::time::Duration>,
+    last_semantic_event_at: tokio::time::Instant,
     done: bool,
     started: bool,
     document: Option<Vec<u8>>,
@@ -163,6 +174,8 @@ impl SseEventStream {
             signal,
             idle_timeout: Some(crate::ai::provider::DEFAULT_STREAM_IDLE_TIMEOUT),
             last_bytes_at: tokio::time::Instant::now(),
+            semantic_timeout: None,
+            last_semantic_event_at: tokio::time::Instant::now(),
             done: false,
             started: false,
             document: None,
@@ -177,6 +190,31 @@ impl SseEventStream {
     pub fn with_idle_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.idle_timeout = timeout.filter(|value| !value.is_zero());
         self
+    }
+
+    pub(crate) fn with_semantic_idle_timeout(
+        mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> Self {
+        self.semantic_timeout = timeout.filter(|value| !value.is_zero());
+        self
+    }
+
+    pub(crate) fn record_progress(&mut self) {
+        if self.semantic_timeout.is_some() {
+            self.last_semantic_event_at = tokio::time::Instant::now();
+        }
+    }
+
+    fn semantic_deadline(&self) -> Option<tokio::time::Instant> {
+        self.semantic_timeout
+            .and_then(|timeout| self.last_semantic_event_at.checked_add(timeout))
+    }
+
+    fn semantic_timeout_error() -> AiError {
+        AiError::Timeout {
+            message: crate::ai::providers::SEMANTIC_IDLE.into(),
+        }
     }
 
     /// Enable optional timing of the first decoded SSE event. Disabled by
@@ -282,6 +320,10 @@ impl SseEventStream {
                     message: "Request was aborted".to_string(),
                 });
             }
+            let semantic_deadline = self.semantic_deadline();
+            if semantic_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                return Err(Self::semantic_timeout_error());
+            }
             if let Some(event) = self.decode_buffered_event() {
                 // An event proves a stream, whatever its first line was.
                 self.document = None;
@@ -315,6 +357,12 @@ impl SseEventStream {
                         message: "Request was aborted".to_string(),
                     });
                 }
+                _ = async {
+                    match semantic_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => return Err(Self::semantic_timeout_error()),
                 next = self.bytes_stream.next() => next,
                 _ = async {
                     match self.idle_timeout.and_then(|timeout| self.last_bytes_at.checked_add(timeout)) {
@@ -529,6 +577,8 @@ mod tests {
             signal: CancellationToken::new(),
             idle_timeout: Some(std::time::Duration::from_secs(5)),
             last_bytes_at: tokio::time::Instant::now(),
+            semantic_timeout: None,
+            last_semantic_event_at: tokio::time::Instant::now(),
             done: false,
             started: false,
             document: None,

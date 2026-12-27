@@ -222,8 +222,10 @@ fn apply_partial_arg(
         let s = text
             .as_str()
             .ok_or_else(|| invalid("invalid Gemini partialArg stringValue"))?;
+        super::check_tool_argument_bytes(0, s.len())?;
         if continuing.contains(path) {
             if let Value::String(existing) = cursor {
+                super::check_tool_argument_bytes(existing.len(), s.len())?;
                 existing.push_str(s);
             } else {
                 *cursor = Value::String(s.to_owned());
@@ -266,11 +268,13 @@ fn apply_partial_args(
             .ok_or_else(|| invalid("invalid Gemini partialArgs"))?;
         for item in items {
             apply_partial_arg(args, item, continuing)?;
+            super::check_tool_argument_json(args)?;
         }
     } else if let Some(explicit) = call.get("args") {
         if !explicit.is_object() {
             return Err(invalid("invalid Gemini function arguments"));
         }
+        super::check_tool_argument_json(explicit)?;
         *args = explicit.clone();
     }
     Ok(())
@@ -620,6 +624,9 @@ impl Provider for GoogleProvider {
                         ref code,
                         ref message,
                     } if code == "invalid_gemini_message" => message.as_str(),
+                    AiError::Sse { ref message } if message == super::TOOL_ARGUMENTS_TOO_LARGE => {
+                        message.as_str()
+                    }
                     _ => "Gemini request failed",
                 };
                 let error = AssistantMessage::terminal(
@@ -635,6 +642,24 @@ impl Provider for GoogleProvider {
         });
         stream
     }
+}
+
+fn gemini_progress(candidate: &Value) -> bool {
+    use super::{nonempty_array, nonempty_text};
+    nonempty_text(&candidate["finishReason"])
+        || nonempty_array(&candidate["groundingMetadata"]["groundingChunks"])
+        || nonempty_array(&candidate["groundingMetadata"]["webSearchQueries"])
+        || candidate["content"]["parts"]
+            .as_array()
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    nonempty_text(&part["text"])
+                        || nonempty_text(&part["thoughtSignature"])
+                        || part["functionCall"]
+                            .as_object()
+                            .is_some_and(|call| !call.is_empty())
+                })
+            })
 }
 
 struct ActiveFunctionCall {
@@ -681,7 +706,9 @@ async fn run(
         &opts.signal,
     )
     .await?;
-    let mut frames = SseEventStream::new(response, opts.signal.clone()).with_idle_timeout(idle);
+    let mut frames = SseEventStream::new(response, opts.signal.clone())
+        .with_idle_timeout(idle)
+        .with_semantic_idle_timeout(opts.semantic_idle_timeout);
     let mut message = AssistantMessage::empty(
         model.api.clone(),
         model.provider.clone(),
@@ -696,7 +723,7 @@ async fn run(
     })
     .await;
     while let Some(event) = frames.next_event().await? {
-        if event.data.trim().is_empty() {
+        if event.data.trim().is_empty() || event.is_keepalive() {
             continue;
         }
         let value: Value =
@@ -828,6 +855,9 @@ async fn run(
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| invalid("missing Gemini function name"))?;
+                    if let Some(args) = call.get("args") {
+                        super::check_tool_argument_json(args)?;
+                    }
                     let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                     if !args.is_object() {
                         return Err(invalid("invalid Gemini function arguments"));
@@ -949,6 +979,9 @@ async fn run(
                 "MAX_TOKENS" => DoneReason::Length,
                 _ => return Err(invalid("Gemini returned a blocked or incomplete response")),
             });
+        }
+        if gemini_progress(candidate) {
+            frames.record_progress();
         }
     }
     if active_call.is_some() {

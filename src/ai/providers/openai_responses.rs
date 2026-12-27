@@ -337,6 +337,66 @@ impl ResponsesStreamState {
         .await;
     }
 
+    fn check_complete_tool_arguments(
+        &self,
+        event: &str,
+        frame: &Value,
+    ) -> Result<(), crate::ai::AiError> {
+        let check_item = |item: &Value, index: Option<usize>| {
+            let args = item
+                .get("arguments")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match item["type"].as_str() {
+                Some("function_call") => super::check_tool_argument_bytes(0, args.len()),
+                Some("custom_tool_call") => {
+                    let property = item["name"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .map(|name| self.custom_property_for(name));
+                    let known = self
+                        .find_for_item(item, index)
+                        .and_then(|i| self.slots.get(&i))
+                        .and_then(|slot| slot.custom_input_property.as_deref());
+                    let property = if event == "response.output_item.added" {
+                        property.as_deref().or(known)
+                    } else {
+                        known.or(property.as_deref())
+                    }
+                    .unwrap_or("input");
+                    check_custom_input(property, args, "")?;
+                    // A separate input field can supply the final custom delta
+                    // before the generic item snapshot is reconciled.
+                    if let Some(input) = item["input"].as_str().filter(|input| *input != args) {
+                        check_custom_input(property, input, "")?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        };
+        match event {
+            "response.output_item.added" | "response.output_item.done" => check_item(
+                &frame["item"],
+                frame["output_index"].as_u64().map(|i| i as usize),
+            ),
+            "response.completed" | "response.done" | "response.incomplete" => {
+                if let Some(items) = frame.get("response").unwrap_or(frame)["output"].as_array() {
+                    for (index, item) in items.iter().enumerate() {
+                        check_item(item, Some(index))?;
+                    }
+                }
+                Ok(())
+            }
+            "response.function_call_arguments.done" => super::check_tool_argument_bytes(
+                0,
+                frame["arguments"].as_str().unwrap_or_default().len(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn custom_property_for(&self, name: &str) -> String {
         self.custom_tool_properties
             .get(name)
@@ -1137,6 +1197,76 @@ fn grammar_tool_input_property(tool: &Tool) -> Option<String> {
     Some(property.to_string())
 }
 
+fn responses_progress(kind: &str, frame: &Value) -> bool {
+    use super::{nonempty_array, nonempty_text};
+    match kind {
+        "response.output_text.delta"
+        | "response.refusal.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.reasoning_text.delta"
+        | "response.function_call_arguments.delta"
+        | "response.custom_tool_call_input.delta" => nonempty_text(&frame["delta"]),
+        "response.function_call_arguments.done" => nonempty_text(&frame["arguments"]),
+        "response.custom_tool_call_input.done" => frame["input"].is_string(),
+        "response.output_item.added" | "response.output_item.done" => {
+            let item = &frame["item"];
+            match item["type"].as_str() {
+                Some(
+                    "function_call"
+                    | "custom_tool_call"
+                    | "web_search_call"
+                    | "file_search_call"
+                    | "deepseek_web_search"
+                    | "deepseek_read_url",
+                ) => true,
+                Some("reasoning") => {
+                    nonempty_text(&item["encrypted_content"]) || nonempty_array(&item["summary"])
+                }
+                Some("message") => item["content"].as_array().is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|p| nonempty_text(&p["text"]) || nonempty_text(&p["refusal"]))
+                }),
+                _ => false,
+            }
+        }
+        "response.web_search_call.in_progress"
+        | "response.web_search_call.searching"
+        | "response.web_search_call.completed"
+        | "response.file_search_call.in_progress"
+        | "response.file_search_call.searching"
+        | "response.file_search_call.completed"
+        | "response.completed"
+        | "response.incomplete"
+        | "response.done" => true,
+        _ => false,
+    }
+}
+
+fn check_custom_delta(
+    slot: Option<&ResponseSlot>,
+    prefix: &str,
+    suffix: &str,
+) -> Result<(), crate::ai::AiError> {
+    let property = slot
+        .and_then(|s| s.custom_input_property.as_deref())
+        .unwrap_or("input");
+    check_custom_input(property, prefix, suffix)
+}
+
+fn check_custom_input(
+    property: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Result<(), crate::ai::AiError> {
+    // [key,prefix,suffix] encodes the same bytes as {"key":"prefixsuffix"}
+    // with three extra syntax bytes: one comma and two string delimiters.
+    super::check_json_bytes(
+        &(property, prefix, suffix),
+        super::MAX_TOOL_ARGUMENT_BYTES + 3,
+    )
+}
+
 fn custom_tool_arguments(property: &str, input: &str) -> Value {
     let mut arguments = serde_json::Map::new();
     arguments.insert(property.to_string(), Value::String(input.to_string()));
@@ -1332,8 +1462,9 @@ async fn run_stream(
             return;
         }
     };
-    let mut events =
-        SseEventStream::new(response, opts.signal.clone()).with_idle_timeout(idle_timeout);
+    let mut events = SseEventStream::new(response, opts.signal.clone())
+        .with_idle_timeout(idle_timeout)
+        .with_semantic_idle_timeout(opts.semantic_idle_timeout);
     let mut state = ResponsesStreamState::with_tools(custom_tool_properties);
     state.flush_first_text = opts.exchange.is_some();
     // The stream contract exposes a pending assistant message immediately after
@@ -1345,6 +1476,9 @@ async fn run_stream(
     loop {
         match events.next_event().await {
             Ok(Some(ev)) => {
+                if ev.data.trim().is_empty() || ev.is_keepalive() {
+                    continue;
+                }
                 // A few OpenAI-compatible gateways still terminate with the
                 // Chat Completions-style `[DONE]` sentinel.  Treat it as a
                 // normal terminal marker, but surface every other malformed
@@ -1354,9 +1488,6 @@ async fn run_stream(
                     state.terminal = true;
                     state.finish_response(p, out, model, None, None).await;
                     return;
-                }
-                if ev.data.trim().is_empty() {
-                    continue;
                 }
                 let value: Value = match serde_json::from_str(&ev.data) {
                     Ok(v) => v,
@@ -1386,6 +1517,14 @@ async fn run_stream(
                 let kind = response_event_kind(ev.event.as_deref(), &value);
                 if let Some(exchange) = &opts.exchange {
                     exchange.observe(kind, &value);
+                }
+                let limit = state.check_complete_tool_arguments(kind, &value);
+                if let Err(error) = limit {
+                    if let Some(exchange) = &opts.exchange {
+                        exchange.failed(&error);
+                    }
+                    emit_error(p, &mut out, error.to_string(), false).await;
+                    return;
                 }
                 match kind {
                     "response.created" => {
@@ -1492,6 +1631,19 @@ async fn run_stream(
                                 )
                                 .await
                             {
+                                let previous = state
+                                    .slots
+                                    .get(&index)
+                                    .map_or(0, |slot| slot.arguments.len());
+                                if let Err(error) =
+                                    super::check_tool_argument_bytes(previous, delta.len())
+                                {
+                                    if let Some(exchange) = &opts.exchange {
+                                        exchange.failed(&error);
+                                    }
+                                    emit_error(p, &mut out, error.to_string(), false).await;
+                                    return;
+                                }
                                 state.append_tool_delta(index, delta, &mut out, p).await;
                             }
                         }
@@ -1554,6 +1706,15 @@ async fn run_stream(
                             .get(&index)
                             .map(|slot| slot.arguments.clone())
                             .unwrap_or_default();
+                        if let Err(error) =
+                            check_custom_delta(state.slots.get(&index), &current, delta)
+                        {
+                            if let Some(exchange) = &opts.exchange {
+                                exchange.failed(&error);
+                            }
+                            emit_error(p, &mut out, error.to_string(), false).await;
+                            return;
+                        }
                         let mut next = current;
                         next.push_str(delta);
                         state
@@ -1579,6 +1740,14 @@ async fn run_stream(
                             .map(str::to_string)
                             .or_else(|| state.slots.get(&index).map(|slot| slot.arguments.clone()))
                             .unwrap_or_default();
+                        if let Err(error) = check_custom_delta(state.slots.get(&index), &input, "")
+                        {
+                            if let Some(exchange) = &opts.exchange {
+                                exchange.failed(&error);
+                            }
+                            emit_error(p, &mut out, error.to_string(), false).await;
+                            return;
+                        }
                         state
                             .append_custom_tool_input(index, &input, true, &mut out, p)
                             .await;
@@ -1626,6 +1795,9 @@ async fn run_stream(
                         return;
                     }
                     _ => {}
+                }
+                if responses_progress(kind, &value) {
+                    events.record_progress();
                 }
                 p.commit_metadata(&out);
             }

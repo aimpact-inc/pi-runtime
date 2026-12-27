@@ -684,3 +684,278 @@ async fn parallel_tools_count_in_model_order_after_the_batch_settles() {
     assert_eq!(f.warnings(), [(20, "alternating", 20)]);
     f.stop().await;
 }
+
+#[tokio::test]
+async fn semantic_idle_ignores_comments_pings_and_empty_frames() {
+    for api in Protocol::ALL {
+        let mut f = Fixture::new(
+            api,
+            json!({"streamIdleTimeoutMs":200,"semanticIdleTimeoutMs":450,"timeoutMs":3000}),
+        )
+        .await;
+        f.prompt().await;
+        let (mut socket, _) = f.request().await;
+        socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+        let started = Instant::now();
+        let beats = async {
+            loop {
+                if socket
+                    .write_all(b": heartbeat\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\nevent: keepalive\ndata:\n\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        };
+        let end = tokio::select! {
+            biased;
+            end = f.settled("failed") => end,
+            () = beats => f.settled("failed").await,
+        };
+        assert_eq!(end["failure"]["kind"], "timeout", "{api:?}: {end}");
+        assert_eq!(
+            end["error"],
+            "provider stream timed out waiting for model progress"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(400), "{api:?}");
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn reasoning_progress_extends_opt_in_deadline() {
+    use Protocol::*;
+    for api in Protocol::ALL {
+        let mut f = Fixture::new(
+            api,
+            json!({"streamIdleTimeoutMs":1000,"semanticIdleTimeoutMs":500,"timeoutMs":3500}),
+        )
+        .await;
+        f.prompt().await;
+        let (mut socket, _) = f.request().await;
+        socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+
+        let produce = async {
+            if matches!(api, Messages) {
+                socket
+                    .write_all(
+                        sse(&[
+                            anthropic_start(),
+                            anthropic_block(json!({
+                                "type":"thinking","thinking":"","signature":""
+                            })),
+                        ])
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            for n in 1..=5 {
+                sleep(Duration::from_millis(175)).await;
+                let progress = match api {
+                    Completions => {
+                        sse(&[json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]})])
+                    }
+                    Responses => sse(&[
+                        json!({"type":"response.reasoning_text.delta","output_index":0,"delta":"thinking","sequence_number":n}),
+                    ]),
+                    Messages => sse(&[json!({"type":"content_block_delta","index":0,
+                        "delta":{"type":"signature_delta","signature":"abc"}})]),
+                    Gemini => gemini(json!({"thought":true,"text":"thinking"}), false),
+                };
+                socket.write_all(progress.as_bytes()).await.unwrap();
+            }
+            let finish = if matches!(api, Messages) {
+                sse(&[
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"finished"}}),
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    json!({"type":"message_stop"}),
+                ])
+            } else {
+                api.body(Reply::Answer)
+            };
+            socket.write_all(finish.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        tokio::join!(produce, f.settled("completed"));
+        f.stop().await;
+    }
+}
+
+fn oversized_fragments(api: Protocol) -> String {
+    // Count UTF-8 bytes, not Unicode scalar values.
+    let half = "界".repeat(750_000);
+    let start = format!("{{\"text\":\"{half}");
+    let end = format!("{half}\"}}");
+    match api {
+        Protocol::Completions => {
+            sse(&[
+                json!({"choices":[{"delta":chat_tool(json!("large"), start)}]}),
+                chat(chat_tool(json!("large"), end), "tool_calls"),
+            ]) + "data: [DONE]\n\n"
+        }
+        Protocol::Responses => sse(&[
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","name":"lookup","id":"fc_big","call_id":"big","arguments":start}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                "item_id":"fc_big","delta":end}),
+        ]),
+        Protocol::Messages => sse(&[
+            anthropic_start(),
+            anthropic_block(json!({"type":"tool_use","name":"lookup","id":"large","input":{}})),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":start}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":end}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ]),
+        Protocol::Gemini => {
+            gemini(
+                json!({"functionCall":{"name":"lookup","id":"large",
+                    "willContinue":true,"partialArgs":[{"jsonPath":"$.text","stringValue":half,"willContinue":true}]
+                }}),
+                false,
+            ) + &gemini(
+                json!({"functionCall":{"id":"large",
+                    "partialArgs":[{"jsonPath":"$.text","stringValue":half}]
+                }}),
+                true,
+            )
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_tool_arguments_are_terminal_before_any_tool_runs() {
+    for api in Protocol::ALL {
+        for fragmented in [false, true] {
+            let mut f = Fixture::new(api, json!({})).await;
+            f.prompt().await;
+            let (mut socket, _) = f.request().await;
+            let body = if fragmented {
+                oversized_fragments(api)
+            } else {
+                api.body(Reply::Tool {
+                    id: 1,
+                    args: json!({"text":"界".repeat(1_500_000)}),
+                })
+            };
+            let serve = async {
+                socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+                let _ = socket.write_all(body.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            };
+            let (end, ()) = tokio::join!(f.settled("failed"), serve);
+            assert_eq!(
+                end["error"], "provider tool arguments exceed 4 MiB",
+                "{api:?}: {end}"
+            );
+            assert_eq!(end["failure"]["retryable"], false, "{api:?}: {end}");
+            assert!(
+                !f.events
+                    .iter()
+                    .any(|e| e["type"] == "external_tool_request"),
+                "{api:?}"
+            );
+            f.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn periodic_json_arguments_within_the_cap_run_normally() {
+    let text = "time".repeat(6000);
+    for api in Protocol::ALL {
+        let mut f = Fixture::new(api, json!({})).await;
+        f.prompt().await;
+        f.reply(Reply::Tool {
+            id: 1,
+            args: json!({"text":text}),
+        })
+        .await;
+        let request = f.wait_kind("external_tool_request").await;
+        assert_eq!(request["arguments"]["text"], text);
+        f.settle_read(request, json!({"ok":true}), 1).await;
+        f.reply(Reply::Answer).await;
+        f.settled("completed").await;
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn semantic_timeout_keeps_the_existing_retry_budget() {
+    let api = Protocol::Completions;
+    for published in [false, true] {
+        let mut f = Fixture::new(
+            api,
+            json!({"streamIdleTimeoutMs":1200,"semanticIdleTimeoutMs":300,"timeoutMs":3500,"maxRetries":5}),
+        )
+        .await;
+        f.prompt().await;
+        let (mut socket, _) = f.request().await;
+        socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+        if published {
+            socket
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"visible\"}}]}\n\n")
+                .await
+                .unwrap();
+            f.wait_kind("message_update").await;
+        } else {
+            socket.write_all(b": heartbeat\n\n").await.unwrap();
+            f.wait_kind("retry_scheduled").await;
+            let (retry, _) = f.request().await;
+            socket = retry;
+            socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+            socket.write_all(b": heartbeat\n\n").await.unwrap();
+        }
+        let end = f.settled("failed").await;
+        assert_eq!(end["failure"]["kind"], "timeout");
+        assert_eq!(
+            f.events
+                .iter()
+                .filter(|e| e["type"] == "retry_scheduled")
+                .count(),
+            usize::from(!published)
+        );
+        assert!(timeout(Duration::from_millis(100), f.listener.accept())
+            .await
+            .is_err());
+        drop(socket);
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn responses_argument_limit_covers_final_replacements_and_custom_input() {
+    let api = Protocol::Responses;
+    for frame in [
+        json!({"type":"response.function_call_arguments.done","name":"lookup","output_index":0,
+            "arguments":json!({"text":"x".repeat(4 * 1024 * 1024)}).to_string()}),
+        json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"custom_tool_call","name":"lookup","id":"fc_big","call_id":"big",
+                "input":"\"".repeat(2 * 1024 * 1024)}}),
+    ] {
+        let mut f = Fixture::new(api, json!({})).await;
+        f.prompt().await;
+        let (mut socket, _) = f.request().await;
+        let serve = async {
+            socket.write_all(SSE_HEADER.as_bytes()).await.unwrap();
+            let _ = socket.write_all(sse(&[frame]).as_bytes()).await;
+            let _ = socket.shutdown().await;
+        };
+        let (end, ()) = tokio::join!(f.settled("failed"), serve);
+        assert_eq!(
+            end["error"], "provider tool arguments exceed 4 MiB",
+            "{end}"
+        );
+        assert!(!f
+            .events
+            .iter()
+            .any(|e| e["type"] == "external_tool_request"));
+        f.stop().await;
+    }
+}
