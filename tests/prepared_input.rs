@@ -640,3 +640,97 @@ async fn prepare_and_rpc_bind_the_same_constraint_snapshot() {
     reply_sse(socket, &chat_sse()).await;
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
 }
+
+fn gemini_sse() -> String {
+    let c = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}});
+    format!("data: {c}\n\n")
+}
+
+fn host_tool(name: &str, varies: Option<bool>) -> Value {
+    let mut tool = json!({"name":name,"description":"host tool","inputSchema":{"type":"object"}});
+    if let Some(varies) = varies {
+        tool["variesBySession"] = json!(varies);
+    }
+    tool
+}
+
+/// The tool names of an encoded request, in the order the provider reads them.
+fn sent_tools(api: &str, body: &Value) -> Vec<String> {
+    let tools = match api {
+        "google-generative-ai" => &body["tools"][0]["functionDeclarations"],
+        _ => &body["tools"],
+    };
+    let name = |tool: &Value| match api {
+        "openai-completions" => tool["function"]["name"].as_str().unwrap().to_owned(),
+        _ => tool["name"].as_str().unwrap().to_owned(),
+    };
+    tools.as_array().unwrap().iter().map(name).collect()
+}
+
+#[tokio::test]
+async fn tools_that_vary_by_session_follow_the_shared_ones_on_every_protocol() {
+    // Messages requests have always had the search tool among the host's tools.
+    for (api, sse) in [
+        ("openai-completions", chat_sse()),
+        ("openai-responses", responses_sse()),
+        ("anthropic-messages", anthropic_sse()),
+        ("google-generative-ai", gemini_sse()),
+    ] {
+        let (declared_order, undeclared_order) = if api == "anthropic-messages" {
+            (
+                ["apply", "web_search", "zoom", "mcp__a", "mcp__b"],
+                ["apply", "mcp__a", "mcp__b", "web_search", "zoom"],
+            )
+        } else {
+            (
+                ["web_search", "apply", "zoom", "mcp__a", "mcp__b"],
+                ["web_search", "apply", "mcp__a", "mcp__b", "zoom"],
+            )
+        };
+        let mut f = Fixture::new(api, "tool-order").await;
+        f.config["search"] = json!({"mode":"auto","independentReason":"notSupported",
+            "fallback":{"type":"host"},"maxSearches":3});
+        if api == "google-generative-ai" {
+            f.config["baseUrl"] = json!(format!(
+                "http://{}/v1beta",
+                f.listener.local_addr().unwrap()
+            ));
+        }
+        let mut tools = vec![
+            host_tool("mcp__b", Some(true)),
+            host_tool("zoom", None),
+            host_tool("mcp__a", Some(true)),
+            host_tool("apply", Some(false)),
+        ];
+        let prepared = run_prepare(&f, &json!({"message":"live prompt","tools":tools})).await;
+        tools.reverse();
+
+        // Registered in the opposite order, the request is still the prepared one.
+        let mut p = Peer::spawn(&f).await;
+        p.ok(json!({"type":"configure_external_tools","tools":tools}))
+            .await;
+        p.ok(json!({"type":"prompt","message":"live prompt",
+            "expectedRequestBodySha256":prepared["bodySha256"]}))
+            .await;
+        let (socket, raw) = f.accept_raw().await;
+        assert_eq!(sha256_hex(&raw), prepared["bodySha256"].as_str().unwrap());
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(sent_tools(api, &body), declared_order, "{api}");
+        assert!(!body.to_string().contains("variesBySession"), "{api}");
+        reply_sse(socket, &sse).await;
+        let settled = p.wait("agent_settled").await;
+        assert_eq!(settled["outcome"], "completed", "{api}: {settled}");
+
+        let undeclared = ["zoom", "mcp__b", "apply", "mcp__a"].map(|name| host_tool(name, None));
+        p.ok(json!({"type":"configure_external_tools","tools":undeclared}))
+            .await;
+        p.ok(json!({"type":"prompt","message":"again"})).await;
+        let (socket, raw) = f.accept_raw().await;
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(sent_tools(api, &body), undeclared_order, "{api}");
+        reply_sse(socket, &sse).await;
+        assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+        p.stop().await;
+    }
+}

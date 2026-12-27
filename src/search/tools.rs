@@ -3,21 +3,19 @@
 use super::{
     independent, magpie, searcher, tool_providers, web_url, Activity, Mode, SearchTerms, Source,
 };
-use crate::agent::{AgentError, AgentTool, AgentToolResult};
-use crate::external::{create_external_tool, ExternalToolBackend, ExternalToolDefinition};
+use crate::agent::{AgentError, AgentToolResult};
+use crate::external::{ExternalToolBackend, ExternalToolDefinition};
 use crate::{host::Turn, journal::Operation, usage::Counts, writer::write_line, Result};
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) fn tools(turn: &Arc<Turn>) -> Result<Vec<Arc<dyn AgentTool>>> {
-    let definitions = turn.search().map(tool_definitions).unwrap_or_default();
-    let backend = Arc::new(SearchTool(turn.clone()));
-    Ok(definitions
-        .into_iter()
-        .map(|definition| create_external_tool(definition, backend.clone()))
-        .collect())
+/// Reserved for the runtime: a host cannot register tools with these names.
+pub(crate) const TOOL_NAMES: [&str; 2] = ["web_search", "web_read"];
+
+pub(crate) fn backend(turn: &Arc<Turn>) -> Arc<dyn ExternalToolBackend> {
+    Arc::new(SearchTool(turn.clone()))
 }
 
 pub(crate) fn tool_definitions(config: &super::SearchConfig) -> Vec<ExternalToolDefinition> {
@@ -68,6 +66,7 @@ pub(crate) fn tool_definitions(config: &super::SearchConfig) -> Vec<ExternalTool
             timeout_ms: None,
             parallel: false,
             host_validates: false,
+            varies_by_session: false,
         });
     }
     definitions
