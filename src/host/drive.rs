@@ -411,7 +411,7 @@ impl Turn {
             self.compact(true).await?;
             return Ok("completed");
         }
-        let tools = self.tools()?;
+        let tools = self.tools();
         if matches!(action, Action::Resume) {
             recovery::dispatch_reserved(&self, &tools).await?;
         }

@@ -27,7 +27,7 @@ pub(crate) use routing::{
 };
 pub(crate) use searcher::{bind as bind_searcher, BoundSearcher};
 pub(crate) use tool_providers::SearchPoolState;
-pub(crate) use tools::{tool_definitions, tools};
+pub(crate) use tools::{backend, tool_definitions, TOOL_NAMES};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

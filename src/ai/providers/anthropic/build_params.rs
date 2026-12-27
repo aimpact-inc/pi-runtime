@@ -968,14 +968,26 @@ pub fn split_deferred_tools(
         };
     }
 
-    // Dedupe tools by normalized name (last wins, matching Map semantics).
-    let mut unique: std::collections::BTreeMap<String, Tool> = std::collections::BTreeMap::new();
+    // Dedupe tools by normalized name, matching Map semantics: the last
+    // definition wins and keeps the position of the first.
+    let mut unique: Vec<(String, Tool)> = Vec::with_capacity(tools.len());
+    let mut positions = std::collections::HashMap::new();
     for tool in tools {
-        unique.insert(normalize_name(&tool.name), tool.clone());
+        let name = normalize_name(&tool.name);
+        match positions.get(&name) {
+            Some(&at) => {
+                let slot: &mut (String, Tool) = &mut unique[at];
+                slot.1 = tool.clone();
+            }
+            None => {
+                positions.insert(name.clone(), unique.len());
+                unique.push((name, tool.clone()));
+            }
+        }
     }
     if !enabled {
         return ToolPlacement {
-            immediate: unique.into_values().collect(),
+            immediate: unique.into_iter().map(|(_, tool)| tool).collect(),
             deferred: Vec::new(),
             deferred_names: BTreeSet::new(),
         };

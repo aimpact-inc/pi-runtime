@@ -43,6 +43,10 @@ pub struct ExternalToolDefinition {
     /// The host checks the arguments itself and gets any JSON object the model sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_validates: bool,
+    /// The host may define this tool differently, or not at all, in another of
+    /// its sessions. Such tools are sent after the ones every session shares.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub varies_by_session: bool,
 }
 
 /// The backend owns any resources it creates and must honor cancellation.
@@ -577,6 +581,7 @@ mod tests {
             timeout_ms: None,
             parallel: false,
             host_validates: false,
+            varies_by_session: false,
         }
     }
 

@@ -74,10 +74,8 @@ impl Registry {
             }
             definitions.push(definition);
         }
-        // Tools open the cached prefix. A host that lists them in another order
-        // after a restart must not pay for the whole conversation again.
-        definitions.sort_by(|a, b| a.name.cmp(&b.name));
-        let reserved = vec!["web_search".to_owned(), "web_read".to_owned()];
+        sort_tools(&mut definitions);
+        let reserved = crate::search::TOOL_NAMES.map(str::to_owned);
         validate_external_tool_definitions(&definitions, &reserved).map_err(|e| e.to_string())?;
         let prompt = msg
             .get("appendSystemPrompt")
@@ -98,6 +96,30 @@ impl Registry {
     fn names(&self) -> Vec<&str> {
         self.definitions.iter().map(|d| d.name.as_str()).collect()
     }
+}
+
+/// Tools open the cached prefix. A host that lists them in another order after
+/// a restart must not pay for the whole conversation again. Tools that differ
+/// between sessions come last, so the others stay a shared prefix.
+fn sort_tools(definitions: &mut [ExternalToolDefinition]) {
+    definitions.sort_by(|a, b| (a.varies_by_session, &a.name).cmp(&(b.varies_by_session, &b.name)));
+}
+
+/// Every tool of a request, in the order the provider reads them. Turns and
+/// prepared input both take it from here, so their digests agree.
+fn offered_tools(config: &Config, registry: &Registry) -> Vec<ExternalToolDefinition> {
+    let mut tools = config
+        .search
+        .as_ref()
+        .map(crate::search::tool_definitions)
+        .unwrap_or_default();
+    tools.extend(registry.definitions.iter().cloned());
+    // Saved Messages sessions have their search tools among the host's tools.
+    // Moving them to the front would invalidate every one of those caches.
+    if config.api == crate::ai::Api::AnthropicMessages {
+        sort_tools(&mut tools);
+    }
+    tools
 }
 
 #[derive(Default)]
@@ -191,16 +213,18 @@ impl Turn {
         }
         self.signal.cancel();
     }
-    fn tools(self: &Arc<Self>) -> Result<Vec<Arc<dyn AgentTool>>> {
-        let mut tools = crate::search::tools(self)?;
-        tools.extend(
-            self.registry
-                .definitions
-                .iter()
-                .cloned()
-                .map(|def| create_external_tool(def, self.clone())),
-        );
-        Ok(tools)
+    fn tools(self: &Arc<Self>) -> Vec<Arc<dyn AgentTool>> {
+        let search = crate::search::backend(self);
+        offered_tools(&self.shared.target.config, &self.registry)
+            .into_iter()
+            .map(|def| {
+                if crate::search::TOOL_NAMES.contains(&def.name.as_str()) {
+                    create_external_tool(def, search.clone())
+                } else {
+                    create_external_tool(def, self.clone())
+                }
+            })
+            .collect()
     }
 }
 
@@ -762,15 +786,10 @@ async fn run_prepare(input: Value) -> Result<()> {
         content,
         timestamp: 0,
     }));
-    let mut tools = Vec::new();
-    if let Some(search) = &target.config.search {
-        tools.extend(
-            crate::search::tool_definitions(search)
-                .into_iter()
-                .map(definition_to_tool),
-        );
-    }
-    tools.extend(registry.definitions.iter().cloned().map(definition_to_tool));
+    let tools = offered_tools(&target.config, &registry)
+        .into_iter()
+        .map(definition_to_tool)
+        .collect();
     let system_prompt = drive::assemble_system_prompt(&target.config, &registry);
     let ctx = crate::ai::Context {
         system_prompt: (!system_prompt.is_empty()).then_some(system_prompt),

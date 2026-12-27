@@ -28,6 +28,7 @@ fn external_test_tool(backend: Arc<ExternalTools>) -> Arc<dyn crate::agent::agen
             timeout_ms: None,
             parallel: false,
             host_validates: false,
+            varies_by_session: false,
         },
         backend,
     )
