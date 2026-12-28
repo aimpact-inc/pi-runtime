@@ -1264,17 +1264,78 @@ async fn a_temperature_that_would_not_take_effect_fails_startup_with_the_reason(
         assert_eq!(refused, !with_thinking, "{api}: {error}");
     }
 
-    // DeepSeek thinks and ignores the value unless thinking is really off.
-    let mut f = Fixture::new("openai-completions", "deepseek").await;
-    f.config["temperature"] = json!(0);
-    let required = "temperature on deepseek requires thinking \"off\"";
-    assert!(startup_error(&f).await.contains(required));
-    f.config["thinking"] = json!("low");
-    assert!(startup_error(&f).await.contains(required));
-    f.config["thinking"] = json!("off");
-    assert_eq!(startup_error(&f).await, "");
-    f.config["thinkingLevelMap"] = json!({"off": null});
-    assert!(startup_error(&f).await.contains(required));
+    // DeepSeek thinks and ignores the value unless the request turns that off.
+    const CHAT: &str = "openai-completions";
+    const MESSAGES: &str = "anthropic-messages";
+    let field = json!({"thinking": "off", "thinkingFormat": "deepseek"});
+    let effort = json!({"thinking": "off", "supportsReasoningEffort": true,
+        "thinkingLevelMap": {"off": "none"}});
+    let off = json!({"thinking": "off"});
+    let null = json!({"thinking": "off", "thinkingLevelMap": {"off": null}});
+    let low = json!({"thinking": "low"});
+    let omitted = json!({});
+    let flash = "deepseek/deepseek-flash";
+    let set_off = "set thinking \"off\"";
+    let other_protocol = "this protocol cannot send that";
+    for (provider, api, model, extra, remedy) in [
+        ("deepseek", CHAT, "deepseek-flash", &omitted, set_off),
+        ("deepseek", CHAT, "deepseek-flash", &low, set_off),
+        ("deepseek", CHAT, "deepseek-flash", &off, ""),
+        ("deepseek", CHAT, "deepseek-flash", &null, "cannot be null"),
+        ("deepseek", "openai-responses", flash, &off, other_protocol),
+        ("magpie", CHAT, flash, &omitted, set_off),
+        ("magpie", CHAT, flash, &off, "set thinkingFormat"),
+        ("magpie", CHAT, flash, &field, ""),
+        ("magpie", CHAT, flash, &effort, ""),
+        ("magpie", MESSAGES, flash, &omitted, set_off),
+        ("magpie", MESSAGES, flash, &off, ""),
+        (
+            "magpie",
+            "google-generative-ai",
+            flash,
+            &off,
+            other_protocol,
+        ),
+        (
+            "openrouter",
+            CHAT,
+            flash,
+            &field,
+            "thinkingLevelMap.off \"none\"",
+        ),
+        ("openrouter", CHAT, flash, &effort, ""),
+        (
+            "custom",
+            CHAT,
+            "deepseek-v4-pro",
+            &off,
+            "set thinkingFormat",
+        ),
+        // Weights that the endpoint runs itself are not the DeepSeek API.
+        (
+            "custom",
+            CHAT,
+            "deepseek-ai/DeepSeek-V4-Flash",
+            &omitted,
+            "",
+        ),
+        ("custom", CHAT, "deepseek-r1:8b", &omitted, ""),
+        ("ollama", CHAT, "deepseek-v4-flash", &omitted, ""),
+    ] {
+        let mut f = Fixture::new(api, provider).await;
+        f.config["temperature"] = json!(0);
+        f.config["model"] = json!(model);
+        for (key, value) in extra.as_object().unwrap() {
+            f.config[key] = value.clone();
+        }
+        let error = startup_error(&f).await;
+        assert_eq!(error.is_empty(), remedy.is_empty(), "{}: {error}", f.config);
+        assert!(error.contains(remedy), "{}: {error}", f.config);
+        assert_eq!(
+            error.contains("DeepSeek ignores temperature"),
+            !remedy.is_empty()
+        );
+    }
 
     // The protocol does not matter: a gateway can serve these over any of them.
     let mut f = Fixture::new("openai-completions", "local").await;

@@ -64,8 +64,20 @@ The runtime never drops the value. It refuses to start, with the reason, in thes
 
 - The value is outside the range of the protocol. JSON has no NaN or infinity, and a file that contains one is refused as invalid JSON. Many serializers write them as `null`, which here means that no temperature is set, so check that the value is finite before writing the file.
 - `thinking` is on with `anthropic-messages` or `openai-responses`. [Claude](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration#sampling-parameters) and [OpenAI](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4) reject a custom temperature while the model reasons. Chat Completions and Gemini send both.
-- `provider` is `deepseek` and `thinking` is not `"off"`, or `thinkingLevelMap.off` is `null`. DeepSeek thinks by default and then [ignores the value](https://api-docs.deepseek.com/guides/thinking_mode).
+- The request goes to the DeepSeek API and does not turn thinking off. DeepSeek thinks by default and then [ignores the value without an error](https://api-docs.deepseek.com/guides/thinking_mode). See the table below.
 - The model ID names a model whose vendor documents that it rejects or ignores a custom temperature, on any protocol and behind any gateway: Claude 4.7 and later, [Gemini 3.5 and later](https://ai.google.dev/gemini-api/docs/whats-new-gemini-3.6#sampling-parameter-deprecation), Claude and Gemini IDs without a version such as `gemini-flash-latest`, and `gemini-2.5-pro` and `gemini-2.5-flash`, which Google [serves with later models](https://ai.google.dev/gemini-api/docs/changelog).
+
+For DeepSeek, set `thinking` to `"off"` and keep `thinkingLevelMap.off` from being `null`. Some routes need more, because `"off"` alone sends nothing there:
+
+| Route | Also needed |
+| --- | --- |
+| `anthropic-messages` | Nothing. The request says `thinking: {"type":"disabled"}` |
+| `openai-completions` with `provider: "deepseek"` | Nothing. It says the same |
+| `openai-completions` through OpenRouter | `supportsReasoningEffort: true` and `thinkingLevelMap: {"off":"none"}`. OpenRouter [reads `reasoning_effort`](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) |
+| `openai-completions` through another gateway or a custom endpoint | `thinkingFormat: "deepseek"`, or the two settings for OpenRouter |
+| `openai-responses`, `google-generative-ai` | Not possible, startup is refused |
+
+This applies to every model of `provider: "deepseek"`. On gateways, OpenRouter, OpenCode Go and endpoints without a preset it applies to the IDs `deepseek-flash`, `deepseek-pro`, `deepseek-v4` and later, with any route before and any suffix after them, such as `deepseek/deepseek-flash`. It does not apply to presets of local servers and other vendors, or to IDs of open weights such as `deepseek-ai/DeepSeek-V4-Flash` and `deepseek-r1:8b`: those run outside the DeepSeek API, and nothing documents that they ignore the value.
 
 The model and `thinking` cannot change while the process runs. Reopening a session checks the new configuration in the same way before the session is changed. The temperature is not part of the session's identity, so a host can reopen a session with another value.
 
