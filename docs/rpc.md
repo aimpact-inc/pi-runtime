@@ -37,6 +37,7 @@ For offline request-body inspection before opening a session, run `pi-runtime --
 | `local` | Explicitly permits local HTTP. Local service and gateway presets default to anonymous access only on loopback |
 | `allowLanHttp` | `false` by default. Requires `local: true`. Explicitly allows plaintext `http://` to RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), ULA (`fc00::/7`), Tailscale (`100.64/10`, `*.ts.net`), and mDNS (`*.local`) hosts |
 | `contextWindow`, `maxTokens` | Positive model context and output limits. Magpie may provide these via discovery. Set `maxTokens` below the context window |
+| `temperature` | Optional sampling temperature, 0 through 1 on `anthropic-messages` and 0 through 2 on the other protocols. When it is omitted or `null`, no temperature is sent. A value that would not take effect fails startup. See [temperature](#temperature) |
 | `inputModalities` | Optional non-empty array of `"text"` and `"image"`, always including `"text"` (defaults to `["text"]`) |
 | `compactAt` | Optional estimated input threshold, capped at the available input window |
 | `cacheRetention` | `short` by default, `long` or `none`. See [prompt caching](#prompt-caching) |
@@ -54,6 +55,32 @@ For offline request-body inspection before opening a session, run `pi-runtime --
 | `search` | Optional [provider search contract](search.md) (object or `false` to disable) |
 
 A session belongs to one model, protocol, provider, plan and endpoint. Opening it with another is refused unless the host [declares the change](#changing-the-model). Gemini replies keep their original signed model parts in this session, including the order and optional IDs of parallel function calls. Only client function calls reach the host. A host should keep the state directory private and separate from the document workspace. The runtime locks a single session and stores prompts, results, provider replay material and accounting there. The host owns retention.
+
+### Temperature
+
+`temperature` is sent with every request to the session's model, and `--mode prepare` includes it in the body digest. This covers the requests that summarize history during compaction: they go to the same model, and some servers substitute their own default when the field is missing. An auxiliary [model searcher](search.md) is another model and never receives it. `top_p` has no configuration field.
+
+The runtime never drops the value. It refuses to start, with the reason, in these cases:
+
+- The value is outside the range of the protocol. JSON has no NaN or infinity, and a file that contains one is refused as invalid JSON. Many serializers write them as `null`, which here means that no temperature is set, so check that the value is finite before writing the file.
+- `thinking` is on with `anthropic-messages` or `openai-responses`. [Claude](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration#sampling-parameters) and [OpenAI](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4) reject a custom temperature while the model reasons. Chat Completions and Gemini send both.
+- The request goes to the DeepSeek API and does not turn thinking off. DeepSeek thinks by default and then [ignores the value without an error](https://api-docs.deepseek.com/guides/thinking_mode). See the table below.
+- The model ID names a model whose vendor documents that it rejects or ignores a custom temperature, on any protocol and behind any gateway: Claude 4.7 and later, [Gemini 3.5 and later](https://ai.google.dev/gemini-api/docs/whats-new-gemini-3.6#sampling-parameter-deprecation), Claude and Gemini IDs without a version such as `gemini-flash-latest`, and `gemini-2.5-pro` and `gemini-2.5-flash`, which Google [serves with later models](https://ai.google.dev/gemini-api/docs/changelog).
+
+For DeepSeek, set `thinking` to `"off"` and keep `thinkingLevelMap.off` from being `null`. Some routes need more, because `"off"` alone sends nothing there:
+
+| Route | Also needed |
+| --- | --- |
+| `anthropic-messages` | Nothing. The request says `thinking: {"type":"disabled"}` |
+| `openai-completions` with `provider: "deepseek"` | Nothing. It says the same |
+| `openai-completions` through a gateway, OpenRouter or a custom endpoint | `supportsReasoningEffort: true` and `thinkingLevelMap: {"off":"none"}`, which send `reasoning_effort: "none"`. `thinkingFormat: "deepseek"` is not enough: [OpenRouter](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) documents only `reasoning_effort`, and a gateway can lose `thinking` when it translates the request |
+| `openai-responses`, `google-generative-ai` | Not possible, startup is refused |
+
+This applies to every model of `provider: "deepseek"`. On gateways, OpenRouter, OpenCode Go and endpoints without a preset it applies to the IDs `deepseek-flash`, `deepseek-pro`, `deepseek-v4` and later, with any route before and any suffix after them, such as `deepseek/deepseek-flash`. It does not apply to presets of local servers and other vendors, or to IDs of open weights such as `deepseek-ai/DeepSeek-V4-Flash` and `deepseek-r1:8b`: those run outside the DeepSeek API, and nothing documents that they ignore the value.
+
+The model and `thinking` cannot change while the process runs. Reopening a session checks the new configuration in the same way before the session is changed. The temperature is not part of the session's identity, so a host can reopen a session with another value.
+
+Any other model that does not accept a temperature answers with its own error. An OpenAI reasoning model does so unless its effort is `none`, and on `openai-responses` the runtime sends no effort when `thinking` is off, so a model that reasons by default rejects the request.
 
 ### Prompt caching
 

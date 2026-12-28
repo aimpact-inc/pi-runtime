@@ -734,3 +734,42 @@ async fn tools_that_vary_by_session_follow_the_shared_ones_on_every_protocol() {
         p.stop().await;
     }
 }
+
+#[tokio::test]
+async fn a_temperature_is_in_the_prepared_and_the_sent_request_on_every_protocol() {
+    for (api, field, sse) in [
+        ("openai-completions", "/temperature", chat_sse()),
+        ("openai-responses", "/temperature", responses_sse()),
+        ("anthropic-messages", "/temperature", anthropic_sse()),
+        (
+            "google-generative-ai",
+            "/generationConfig/temperature",
+            gemini_sse(),
+        ),
+    ] {
+        let mut f = Fixture::new(api, "temperature").await;
+        let input = json!({"message": "live prompt"});
+        let mut digests = Vec::new();
+        for temperature in [None, Some(0.0)] {
+            f.config["temperature"] = json!(temperature);
+            f.config["sessionId"] = json!(format!("temperature-{}", temperature.is_some()));
+            let prepared = run_prepare(&f, &input).await;
+            let mut p = Peer::spawn(&f).await;
+            p.ok(json!({"type":"prompt","message":"live prompt",
+                "expectedRequestBodySha256":prepared["bodySha256"]}))
+                .await;
+            let (socket, raw) = f.accept_raw().await;
+            let digest = sha256_hex(&raw);
+            assert_eq!(digest, prepared["bodySha256"].as_str().unwrap(), "{api}");
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+            let sent = body.pointer(field);
+            assert_eq!(sent.is_some(), temperature.is_some(), "{api}: {body}");
+            assert_eq!(sent.and_then(Value::as_f64), temperature, "{api}: {body}");
+            digests.push(digest);
+            reply_sse(socket, &sse).await;
+            assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
+            p.stop().await;
+        }
+        assert_ne!(digests[0], digests[1], "{api}");
+    }
+}

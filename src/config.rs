@@ -62,6 +62,68 @@ pub(crate) fn valid_credential_slot(slot: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Major and minor version in a model ID: `claude-opus-4-7`, `gemini-3.6-flash`.
+/// A longer number is a release date.
+fn model_version(id: &str) -> Option<(u32, u32)> {
+    let number = |part: &str| {
+        let end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        (1..=2)
+            .contains(&end)
+            .then(|| part[..end].parse().ok())
+            .flatten()
+    };
+    let mut parts = id.split(['-', '.']);
+    let major = parts.find_map(number)?;
+    Some((major, parts.next().and_then(number).unwrap_or(0)))
+}
+
+/// Whether the vendor documents that the model rejects or ignores a custom
+/// temperature. A gateway may serve the model over any protocol and drop the
+/// value without an error, so this looks at the model ID alone. An ID without
+/// a version follows the newest models.
+/// - Claude 4.7 and later: <https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration#sampling-parameters>
+/// - Gemini 3.5 and later: <https://ai.google.dev/gemini-api/docs/whats-new-gemini-3.6#sampling-parameter-deprecation>
+/// - Gemini 2.5 Pro and Flash, now served by later models: <https://ai.google.dev/gemini-api/docs/changelog>
+fn model_refuses_temperature(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    if let Some(name) = name_in_family(&id, "claude-") {
+        return model_version(name).is_none_or(|version| version >= (4, 7));
+    }
+    if let Some(name) = name_in_family(&id, "gemini-") {
+        return matches!(name, "2.5-pro" | "2.5-flash")
+            || model_version(name).is_none_or(|version| version >= (3, 5));
+    }
+    false
+}
+
+/// The rest of a model ID after its family. A route may precede the family. A
+/// model distilled from Claude only mentions it.
+fn name_in_family<'a>(id: &'a str, family: &str) -> Option<&'a str> {
+    id.match_indices(family)
+        .find(|(at, _)| *at == 0 || id[..*at].ends_with(['/', '.', ':']))
+        .map(|(at, _)| &id[at + family.len()..])
+}
+
+/// Whether the ID names a model of the DeepSeek API that thinks by default:
+/// `deepseek-flash`, `deepseek-v4-pro`, and what gateways derive from them.
+/// Open weights (`deepseek-ai/...`, `deepseek-r1:8b`), V3, `deepseek-prover-v2`
+/// and `deepseek-vl-7b-chat` do not match.
+/// <https://api-docs.deepseek.com/quick_start/pricing>
+fn deepseek_api_model(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    name_in_family(&id, "deepseek-").is_some_and(|name| {
+        matches!(
+            name.split(['-', '.', ':', '@']).next(),
+            Some("flash" | "pro")
+        ) || name.strip_prefix('v').is_some_and(|version| {
+            version.starts_with(|c: char| c.is_ascii_digit())
+                && model_version(version) >= Some((4, 0))
+        })
+    })
+}
+
 fn read_stdin_frame(request_line: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{request_line}").ok()?;
@@ -162,6 +224,7 @@ pub(crate) struct Config {
     pub model: String,
     pub context_window: u64,
     pub max_tokens: u64,
+    pub temperature: Option<f64>,
     #[serde(default)]
     pub local: bool,
     #[serde(default)]
@@ -546,6 +609,99 @@ impl Config {
         )
     }
 
+    /// Other vendors and local servers run the open weights themselves, and
+    /// nothing documents that they ignore a temperature.
+    fn reaches_deepseek_api(&self) -> bool {
+        self.provider == "deepseek"
+            || deepseek_api_model(&self.model)
+                && catalog::preset(&self.provider, self.plan.as_deref()).is_none_or(|preset| {
+                    preset.access == catalog::Access::Gateway
+                        || matches!(self.provider.as_str(), "openrouter" | "opencode-go")
+                })
+    }
+
+    /// DeepSeek thinks unless the request says otherwise, and then ignores the
+    /// temperature without an error. Returns what is missing to turn it off.
+    /// <https://api-docs.deepseek.com/guides/thinking_mode>
+    ///
+    /// On Chat Completions DeepSeek itself reads `thinking` and
+    /// `reasoning_effort`. OpenRouter documents only the second, and Magpie
+    /// reads only that when it translates to another protocol:
+    /// <https://openrouter.ai/docs/guides/best-practices/reasoning-tokens>
+    fn deepseek_keeps_thinking(&self) -> Option<&'static str> {
+        if self.thinking != Some(ThinkingLevel::Off) {
+            return Some("set thinking \"off\"");
+        }
+        if self.off_mapped_to_null() {
+            return Some("thinkingLevelMap.off cannot be null");
+        }
+        match self.api {
+            Api::AnthropicMessages => None,
+            Api::OpenaiCompletions => {
+                let sends_effort_none = self.effective_supports_reasoning_effort() == Some(true)
+                    && self
+                        .thinking_level_map
+                        .as_ref()
+                        .and_then(|map| map.get(&ThinkingLevel::Off))
+                        .and_then(Option::as_deref)
+                        == Some("none");
+                let sends_disabled = matches!(
+                    self.effective_thinking_format(),
+                    Some(OpenaiThinkingFormat::Deepseek | OpenaiThinkingFormat::Zai)
+                );
+                (!sends_effort_none && !(self.provider == "deepseek" && sends_disabled))
+                    .then_some("set supportsReasoningEffort true and thinkingLevelMap.off \"none\"")
+            }
+            _ => {
+                Some("this protocol cannot send that, use openai-completions or anthropic-messages")
+            }
+        }
+    }
+
+    /// A temperature that would not take effect is an error, never dropped.
+    /// The configuration is fixed while the process runs, so this covers every
+    /// request of the session. Reopening it with another model runs it again.
+    fn validate_temperature(&self) -> Result<()> {
+        let Some(temperature) = self.temperature else {
+            return Ok(());
+        };
+        let maximum = if self.api == Api::AnthropicMessages {
+            1.0
+        } else {
+            2.0
+        };
+        if !(0.0..=maximum).contains(&temperature) {
+            return Err(format!(
+                "temperature must be between 0 and {maximum} for {}",
+                self.api.as_str()
+            )
+            .into());
+        }
+        if model_refuses_temperature(&self.model) {
+            return Err(format!("model '{}' does not support temperature", self.model).into());
+        }
+        if self.reaches_deepseek_api() {
+            if let Some(remedy) = self.deepseek_keeps_thinking() {
+                return Err(format!(
+                    "DeepSeek ignores temperature unless the request turns thinking off: {remedy}"
+                )
+                .into());
+            }
+        }
+        // Chat Completions is left out: many servers of that protocol accept
+        // both, and OpenAI answers an unsupported combination with an error.
+        if matches!(self.api, Api::AnthropicMessages | Api::OpenaiResponses)
+            && self.thinking.is_some_and(|t| t != ThinkingLevel::Off)
+        {
+            return Err(format!(
+                "temperature cannot be used with thinking on {}",
+                self.api.as_str()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         endpoint_with_lan(&self.base_url, self.local, self.allow_lan_http)?;
         if self.provider.trim().is_empty()
@@ -565,6 +721,7 @@ impl Config {
                     .into(),
             );
         }
+        self.validate_temperature()?;
         if let Some(modalities) = &self.input_modalities {
             if modalities.is_empty() || !modalities.contains(&InputModality::Text) {
                 return Err("inputModalities must be non-empty and include 'text'".into());

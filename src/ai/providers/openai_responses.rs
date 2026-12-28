@@ -2199,6 +2199,9 @@ fn build_request_with_summary(
         // OpenAI rejects Responses requests with max_output_tokens < 16.
         body["max_output_tokens"] = Value::from(max.max(16));
     }
+    if let Some(temperature) = opts.temperature {
+        body["temperature"] = Value::from(temperature);
+    }
     if model.reasoning {
         let requested = opts.reasoning_level();
         let level = super::request_reasoning_level(model, requested);
