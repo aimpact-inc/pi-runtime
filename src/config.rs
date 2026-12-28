@@ -108,16 +108,19 @@ fn name_in_family<'a>(id: &'a str, family: &str) -> Option<&'a str> {
 
 /// Whether the ID names a model of the DeepSeek API that thinks by default:
 /// `deepseek-flash`, `deepseek-v4-pro`, and what gateways derive from them.
-/// Open weights (`deepseek-ai/...`, `deepseek-r1:8b`) and V3 do not match.
+/// Open weights (`deepseek-ai/...`, `deepseek-r1:8b`), V3, `deepseek-prover-v2`
+/// and `deepseek-vl-7b-chat` do not match.
 /// <https://api-docs.deepseek.com/quick_start/pricing>
 fn deepseek_api_model(model: &str) -> bool {
     let id = model.to_ascii_lowercase();
     name_in_family(&id, "deepseek-").is_some_and(|name| {
-        name.starts_with("flash")
-            || name.starts_with("pro")
-            || name
-                .strip_prefix('v')
-                .is_some_and(|version| model_version(version) >= Some((4, 0)))
+        matches!(
+            name.split(['-', '.', ':', '@']).next(),
+            Some("flash" | "pro")
+        ) || name.strip_prefix('v').is_some_and(|version| {
+            version.starts_with(|c: char| c.is_ascii_digit())
+                && model_version(version) >= Some((4, 0))
+        })
     })
 }
 
@@ -619,9 +622,12 @@ impl Config {
 
     /// DeepSeek thinks unless the request says otherwise, and then ignores the
     /// temperature without an error. Returns what is missing to turn it off.
-    /// - <https://api-docs.deepseek.com/guides/thinking_mode>
-    /// - OpenRouter reads `reasoning_effort` on Chat Completions, not `thinking`:
-    ///   <https://openrouter.ai/docs/guides/best-practices/reasoning-tokens>
+    /// <https://api-docs.deepseek.com/guides/thinking_mode>
+    ///
+    /// On Chat Completions DeepSeek itself reads `thinking` and
+    /// `reasoning_effort`. OpenRouter documents only the second, and Magpie
+    /// reads only that when it translates to another protocol:
+    /// <https://openrouter.ai/docs/guides/best-practices/reasoning-tokens>
     fn deepseek_keeps_thinking(&self) -> Option<&'static str> {
         if self.thinking != Some(ThinkingLevel::Off) {
             return Some("set thinking \"off\"");
@@ -632,25 +638,19 @@ impl Config {
         match self.api {
             Api::AnthropicMessages => None,
             Api::OpenaiCompletions => {
-                let effort_none = self.effective_supports_reasoning_effort() == Some(true)
+                let sends_effort_none = self.effective_supports_reasoning_effort() == Some(true)
                     && self
                         .thinking_level_map
                         .as_ref()
                         .and_then(|map| map.get(&ThinkingLevel::Off))
                         .and_then(Option::as_deref)
                         == Some("none");
-                if effort_none {
-                    None
-                } else if self.provider == "openrouter" {
-                    Some("set supportsReasoningEffort true and thinkingLevelMap.off \"none\"")
-                } else if matches!(
+                let sends_disabled = matches!(
                     self.effective_thinking_format(),
                     Some(OpenaiThinkingFormat::Deepseek | OpenaiThinkingFormat::Zai)
-                ) {
-                    None
-                } else {
-                    Some("set thinkingFormat \"deepseek\"")
-                }
+                );
+                (!sends_effort_none && !(self.provider == "deepseek" && sends_disabled))
+                    .then_some("set supportsReasoningEffort true and thinkingLevelMap.off \"none\"")
             }
             _ => {
                 Some("this protocol cannot send that, use openai-completions or anthropic-messages")

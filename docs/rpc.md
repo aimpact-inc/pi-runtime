@@ -73,8 +73,7 @@ For DeepSeek, set `thinking` to `"off"` and keep `thinkingLevelMap.off` from bei
 | --- | --- |
 | `anthropic-messages` | Nothing. The request says `thinking: {"type":"disabled"}` |
 | `openai-completions` with `provider: "deepseek"` | Nothing. It says the same |
-| `openai-completions` through OpenRouter | `supportsReasoningEffort: true` and `thinkingLevelMap: {"off":"none"}`. OpenRouter [reads `reasoning_effort`](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) |
-| `openai-completions` through another gateway or a custom endpoint | `thinkingFormat: "deepseek"`, or the two settings for OpenRouter |
+| `openai-completions` through a gateway, OpenRouter or a custom endpoint | `supportsReasoningEffort: true` and `thinkingLevelMap: {"off":"none"}`, which send `reasoning_effort: "none"`. `thinkingFormat: "deepseek"` is not enough: [OpenRouter](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) documents only `reasoning_effort`, and a gateway can lose `thinking` when it translates the request |
 | `openai-responses`, `google-generative-ai` | Not possible, startup is refused |
 
 This applies to every model of `provider: "deepseek"`. On gateways, OpenRouter, OpenCode Go and endpoints without a preset it applies to the IDs `deepseek-flash`, `deepseek-pro`, `deepseek-v4` and later, with any route before and any suffix after them, such as `deepseek/deepseek-flash`. It does not apply to presets of local servers and other vendors, or to IDs of open weights such as `deepseek-ai/DeepSeek-V4-Flash` and `deepseek-r1:8b`: those run outside the DeepSeek API, and nothing documents that they ignore the value.

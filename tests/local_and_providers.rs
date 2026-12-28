@@ -1267,6 +1267,7 @@ async fn a_temperature_that_would_not_take_effect_fails_startup_with_the_reason(
     // DeepSeek thinks and ignores the value unless the request turns that off.
     const CHAT: &str = "openai-completions";
     const MESSAGES: &str = "anthropic-messages";
+    const GEMINI: &str = "google-generative-ai";
     let field = json!({"thinking": "off", "thinkingFormat": "deepseek"});
     let effort = json!({"thinking": "off", "supportsReasoningEffort": true,
         "thinkingLevelMap": {"off": "none"}});
@@ -1275,51 +1276,30 @@ async fn a_temperature_that_would_not_take_effect_fails_startup_with_the_reason(
     let low = json!({"thinking": "low"});
     let omitted = json!({});
     let flash = "deepseek/deepseek-flash";
+    let weights = "deepseek-ai/DeepSeek-V4-Flash";
     let set_off = "set thinking \"off\"";
-    let other_protocol = "this protocol cannot send that";
+    let set_effort = "set supportsReasoningEffort true and thinkingLevelMap.off \"none\"";
+    let other = "this protocol cannot send that";
     for (provider, api, model, extra, remedy) in [
         ("deepseek", CHAT, "deepseek-flash", &omitted, set_off),
         ("deepseek", CHAT, "deepseek-flash", &low, set_off),
         ("deepseek", CHAT, "deepseek-flash", &off, ""),
         ("deepseek", CHAT, "deepseek-flash", &null, "cannot be null"),
-        ("deepseek", "openai-responses", flash, &off, other_protocol),
+        ("deepseek", "openai-responses", flash, &off, other),
         ("magpie", CHAT, flash, &omitted, set_off),
-        ("magpie", CHAT, flash, &off, "set thinkingFormat"),
-        ("magpie", CHAT, flash, &field, ""),
+        ("magpie", CHAT, flash, &off, set_effort),
+        ("magpie", CHAT, flash, &field, set_effort),
         ("magpie", CHAT, flash, &effort, ""),
         ("magpie", MESSAGES, flash, &omitted, set_off),
         ("magpie", MESSAGES, flash, &off, ""),
-        (
-            "magpie",
-            "google-generative-ai",
-            flash,
-            &off,
-            other_protocol,
-        ),
-        (
-            "openrouter",
-            CHAT,
-            flash,
-            &field,
-            "thinkingLevelMap.off \"none\"",
-        ),
-        ("openrouter", CHAT, flash, &effort, ""),
-        (
-            "custom",
-            CHAT,
-            "deepseek-v4-pro",
-            &off,
-            "set thinkingFormat",
-        ),
+        ("magpie", GEMINI, flash, &off, other),
+        ("openrouter", CHAT, flash, &off, set_effort),
+        ("custom", CHAT, "deepseek-v4-pro", &off, set_effort),
         // Weights that the endpoint runs itself are not the DeepSeek API.
-        (
-            "custom",
-            CHAT,
-            "deepseek-ai/DeepSeek-V4-Flash",
-            &omitted,
-            "",
-        ),
+        ("custom", CHAT, weights, &omitted, ""),
         ("custom", CHAT, "deepseek-r1:8b", &omitted, ""),
+        ("custom", CHAT, "deepseek-prover-v2", &omitted, ""),
+        ("custom", CHAT, "deepseek-vl-7b-chat", &omitted, ""),
         ("ollama", CHAT, "deepseek-v4-flash", &omitted, ""),
     ] {
         let mut f = Fixture::new(api, provider).await;
