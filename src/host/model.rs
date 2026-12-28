@@ -702,6 +702,7 @@ impl Turn {
             let stream = self.start_stream(
                 context,
                 SimpleStreamOptions {
+                    temperature: s.target.config.temperature,
                     cache_retention: CacheRetention::None,
                     ..Default::default()
                 },

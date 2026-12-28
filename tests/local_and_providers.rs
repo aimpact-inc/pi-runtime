@@ -1222,3 +1222,84 @@ async fn qwen_and_llama_cpp_thinking_formats_and_thinking_budget() {
     assert_eq!(p.wait("agent_settled").await["outcome"], "completed");
     p.stop().await;
 }
+
+async fn startup_error(f: &Fixture) -> String {
+    let path = f.path();
+    let args = ["--mode", "rpc", "--host-config", path.to_str().unwrap()];
+    let out = run_cli(&args, &[], None).await;
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.success(), error.is_empty(), "{error}");
+    assert_eq!(out.stdout.is_empty(), !error.is_empty(), "{error}");
+    error
+}
+
+#[tokio::test]
+async fn a_temperature_that_would_not_take_effect_fails_startup_with_the_reason() {
+    for (api, provider, maximum, with_thinking) in [
+        ("openai-completions", "ollama", 2.0, true),
+        ("google-generative-ai", "local", 2.0, true),
+        ("openai-responses", "local", 2.0, false),
+        ("anthropic-messages", "local", 1.0, false),
+    ] {
+        let mut f = Fixture::new(api, provider).await;
+        for (temperature, accepted) in [
+            (-0.1, false),
+            (0.0, true),
+            (maximum, true),
+            (maximum + 0.1, false),
+        ] {
+            f.config["temperature"] = json!(temperature);
+            let error = startup_error(&f).await;
+            let range = format!("temperature must be between 0 and {maximum} for {api}");
+            assert_eq!(error.is_empty(), accepted, "{api} {temperature}: {error}");
+            assert_eq!(error.contains(&range), !accepted, "{error}");
+        }
+        f.config["temperature"] = json!(1);
+        f.config["thinking"] = json!("off");
+        assert_eq!(startup_error(&f).await, "", "{api}");
+        f.config["thinking"] = json!("low");
+        let error = startup_error(&f).await;
+        let refused = error.contains("temperature cannot be used with thinking on");
+        assert_eq!(error.is_empty(), with_thinking, "{api}: {error}");
+        assert_eq!(refused, !with_thinking, "{api}: {error}");
+    }
+
+    // DeepSeek thinks and ignores the value unless thinking is really off.
+    let mut f = Fixture::new("openai-completions", "deepseek").await;
+    f.config["temperature"] = json!(0);
+    let required = "temperature on deepseek requires thinking \"off\"";
+    assert!(startup_error(&f).await.contains(required));
+    f.config["thinking"] = json!("low");
+    assert!(startup_error(&f).await.contains(required));
+    f.config["thinking"] = json!("off");
+    assert_eq!(startup_error(&f).await, "");
+    f.config["thinkingLevelMap"] = json!({"off": null});
+    assert!(startup_error(&f).await.contains(required));
+
+    // The protocol does not matter: a gateway can serve these over any of them.
+    let mut f = Fixture::new("openai-completions", "local").await;
+    f.config["temperature"] = json!(1);
+    f.config["allowModelChange"] = json!(true);
+    for (model, accepted) in [
+        ("claude-opus-4-20250514", true),
+        ("claude-haiku-4-5-20251001", true),
+        ("claude-opus-4-7", false),
+        ("claude-sonnet-5-20260630", false),
+        ("claude-mythos-preview", false),
+        ("anthropic/claude-opus-4.8", false),
+        ("claude-opus-latest", false),
+        ("qwen3.5-27b-claude-4.7-opus-distilled", true),
+        ("gemini-2.5-flash-lite", true),
+        ("gemini-3.1-pro-preview", true),
+        ("gemini-2.5-pro", false),
+        ("gemini-3.5-flash-lite", false),
+        ("gemini-4-neon", false),
+        ("gemini-flash-latest", false),
+    ] {
+        f.config["model"] = json!(model);
+        let error = startup_error(&f).await;
+        let refused = error.contains(&format!("model '{model}' does not support temperature"));
+        assert_eq!(error.is_empty(), accepted, "{model}: {error}");
+        assert_eq!(refused, !accepted, "{model}: {error}");
+    }
+}

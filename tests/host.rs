@@ -1375,6 +1375,30 @@ async fn single_writer_and_model_binding_protect_a_reopened_session() {
 }
 
 #[tokio::test]
+async fn a_reopened_session_refuses_a_temperature_that_its_new_model_or_reasoning_rejects() {
+    let mut f = Fixture::new("anthropic-messages", "local").await;
+    aim(&mut f, "anthropic-messages", "local", "claude-haiku-4-5");
+    f.config["allowModelChange"] = json!(true);
+    f.config["temperature"] = json!(0.25);
+    let kept = f.config.clone();
+    Peer::spawn(&f, false).await.stop().await;
+
+    f.config["model"] = json!("claude-opus-4-8");
+    let reason = refused(&f).await;
+    assert!(reason.contains("does not support temperature"), "{reason}");
+    f.config = kept.clone();
+    f.config["thinking"] = json!("high");
+    let reason = refused(&f).await;
+    assert!(reason.contains("cannot be used with thinking"), "{reason}");
+
+    // The refusals left the session with its model.
+    f.config = kept;
+    let mut p = Peer::spawn(&f, false).await;
+    assert_eq!(ready(&p)["modelChanged"], false);
+    p.stop().await;
+}
+
+#[tokio::test]
 async fn ordinary_answer_is_not_search_evidence_and_explicit_requirement_is_enforced() {
     for required in [false, true] {
         let mut f = Fixture::new("openai-responses", "openai").await;
@@ -2967,6 +2991,7 @@ async fn gemini_thinking_model_compacts_without_unsupported_level_error() {
         f.listener.local_addr().unwrap()
     ));
     f.config["thinking"] = json!("high");
+    f.config["temperature"] = json!(0.25);
     let mut p = Peer::spawn(&f, true).await;
     let large = "detailed gemini history ".repeat(80);
     for text in ["goal", "old step", "latest"] {
@@ -2989,6 +3014,8 @@ async fn gemini_thinking_model_compacts_without_unsupported_level_error() {
         body["generationConfig"].get("thinkingConfig").is_none(),
         "{body}"
     );
+    // The summary goes to the session's model, so it keeps the temperature.
+    assert_eq!(body["generationConfig"]["temperature"], 0.25);
     gemini_stream(
         sock,
         &[json!({"candidates":[{"content":{"role":"model","parts":[{"text":"short summary"}]},"finishReason":"STOP"}]})],
@@ -5409,6 +5436,7 @@ async fn model_searcher_reuses_native_collector_strips_replay_and_rejects_unsear
             "baseUrl": searcher_base
         }
     });
+    f.config["temperature"] = json!(0.25);
     let searcher_secret = "openai-searcher-secret-444";
     let mut p =
         Peer::spawn_with_search_keys(&f, false, Some(json!({"searcher": searcher_secret}))).await;
@@ -5418,10 +5446,13 @@ async fn model_searcher_reuses_native_collector_strips_replay_and_rejects_unsear
     assert_eq!(ready["searchRoute"]["searcherModel"], "openai/gpt-4.1-mini");
 
     p.prompt("verify fact").await;
-    let (socket, _, _) = f.request().await;
+    let (socket, _, body) = f.request().await;
+    assert_eq!(body["temperature"], 0.25);
     chat(socket, vec![search_calls(1)]).await;
 
     let (s_sock, s_head, s_body) = read_http_req(&searcher).await;
+    // The searcher is another model, and the setting is not for it.
+    assert!(s_body.get("temperature").is_none());
     assert!(s_head
         .to_ascii_lowercase()
         .contains(&format!("authorization: bearer {searcher_secret}")));

@@ -62,6 +62,48 @@ pub(crate) fn valid_credential_slot(slot: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Major and minor version in a model ID: `claude-opus-4-7`, `gemini-3.6-flash`.
+/// A longer number is a release date.
+fn model_version(id: &str) -> Option<(u32, u32)> {
+    let number = |part: &str| {
+        let end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        (1..=2)
+            .contains(&end)
+            .then(|| part[..end].parse().ok())
+            .flatten()
+    };
+    let mut parts = id.split(['-', '.']);
+    let major = parts.find_map(number)?;
+    Some((major, parts.next().and_then(number).unwrap_or(0)))
+}
+
+/// Whether the vendor documents that the model rejects or ignores a custom
+/// temperature. A gateway may serve the model over any protocol and drop the
+/// value without an error, so this looks at the model ID alone. An ID without
+/// a version follows the newest models.
+/// - Claude 4.7 and later: <https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration#sampling-parameters>
+/// - Gemini 3.5 and later: <https://ai.google.dev/gemini-api/docs/whats-new-gemini-3.6#sampling-parameter-deprecation>
+/// - Gemini 2.5 Pro and Flash, now served by later models: <https://ai.google.dev/gemini-api/docs/changelog>
+fn model_refuses_temperature(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    // A route may precede the name. A model distilled from Claude only mentions it.
+    let named = |family: &str| {
+        id.match_indices(family)
+            .find(|(at, _)| *at == 0 || id[..*at].ends_with(['/', '.', ':']))
+            .map(|(at, _)| &id[at..])
+    };
+    if let Some(id) = named("claude-") {
+        return model_version(id).is_none_or(|version| version >= (4, 7));
+    }
+    if let Some(id) = named("gemini-") {
+        return matches!(id, "gemini-2.5-pro" | "gemini-2.5-flash")
+            || model_version(id).is_none_or(|version| version >= (3, 5));
+    }
+    false
+}
+
 fn read_stdin_frame(request_line: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{request_line}").ok()?;
@@ -162,6 +204,7 @@ pub(crate) struct Config {
     pub model: String,
     pub context_window: u64,
     pub max_tokens: u64,
+    pub temperature: Option<f64>,
     #[serde(default)]
     pub local: bool,
     #[serde(default)]
@@ -546,6 +589,49 @@ impl Config {
         )
     }
 
+    /// A temperature that would not take effect is an error, never dropped.
+    /// The configuration is fixed while the process runs, so this covers every
+    /// request of the session. Reopening it with another model runs it again.
+    fn validate_temperature(&self) -> Result<()> {
+        let Some(temperature) = self.temperature else {
+            return Ok(());
+        };
+        let maximum = if self.api == Api::AnthropicMessages {
+            1.0
+        } else {
+            2.0
+        };
+        if !(0.0..=maximum).contains(&temperature) {
+            return Err(format!(
+                "temperature must be between 0 and {maximum} for {}",
+                self.api.as_str()
+            )
+            .into());
+        }
+        if model_refuses_temperature(&self.model) {
+            return Err(format!("model '{}' does not support temperature", self.model).into());
+        }
+        // DeepSeek thinks unless told not to, and then ignores the value.
+        // https://api-docs.deepseek.com/guides/thinking_mode
+        if self.provider == "deepseek"
+            && (self.thinking != Some(ThinkingLevel::Off) || self.off_mapped_to_null())
+        {
+            return Err("temperature on deepseek requires thinking \"off\"".into());
+        }
+        // Chat Completions is left out: many servers of that protocol accept
+        // both, and OpenAI answers an unsupported combination with an error.
+        if matches!(self.api, Api::AnthropicMessages | Api::OpenaiResponses)
+            && self.thinking.is_some_and(|t| t != ThinkingLevel::Off)
+        {
+            return Err(format!(
+                "temperature cannot be used with thinking on {}",
+                self.api.as_str()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         endpoint_with_lan(&self.base_url, self.local, self.allow_lan_http)?;
         if self.provider.trim().is_empty()
@@ -565,6 +651,7 @@ impl Config {
                     .into(),
             );
         }
+        self.validate_temperature()?;
         if let Some(modalities) = &self.input_modalities {
             if modalities.is_empty() || !modalities.contains(&InputModality::Text) {
                 return Err("inputModalities must be non-empty and include 'text'".into());

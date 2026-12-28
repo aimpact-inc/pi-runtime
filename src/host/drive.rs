@@ -124,6 +124,7 @@ pub(super) fn apply_turn_stream_options(
             max: Some(budget),
         });
     }
+    opts.temperature = config.temperature;
     opts.max_retries = Some(0);
     if let Some(timeout) = config.timeout_ms {
         opts.timeout = Some(std::time::Duration::from_millis(timeout));
