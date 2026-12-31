@@ -213,7 +213,7 @@ By default an argument object that fails `inputSchema` validation goes back to t
 | --- | --- |
 | `scope` | `account`: every model of this key draws from the limit |
 | `window` | `five_hour`, `weekly` or `monthly` |
-| `resetAt` | RFC 3339 UTC time of the reset. Absent without `Retry-After`. It is this computer's clock plus that delay, so two failures in one window can differ by some seconds. Do not compare it for equality |
+| `resetAt` | RFC 3339 UTC time of the reset. Absent without `Retry-After` or `retry-after-ms`. It is this computer's clock plus that delay, so two failures in one window can differ by some seconds. Do not compare it for equality |
 
 A limit that the provider describes only in prose has no `limit`. A gateway can use another account for each request, so its failures have none either.
 

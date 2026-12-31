@@ -521,7 +521,7 @@ async fn a_used_up_go_limit_reports_its_window_and_reset() {
             "openai-responses",
             "opencode-go",
             go("weekly"),
-            Some("9000"),
+            Some("5400"),
             account("weekly"),
         ),
         (
@@ -570,6 +570,7 @@ async fn a_used_up_go_limit_reports_its_window_and_reset() {
             "{settled}"
         );
         if let Some(reset) = reset {
+            let delay: u64 = retry_after.unwrap().parse().unwrap();
             let reset = reset.as_str().unwrap();
             assert_eq!((reset.len(), &reset[10..11]), (20, "T"), "{reset}");
             let part = |at: usize| reset[at..at + 2].parse::<u64>().unwrap();
@@ -578,7 +579,7 @@ async fn a_used_up_go_limit_reports_its_window_and_reset() {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
-            let late = (now + 9000 + 86_400 - of_day) % 86_400;
+            let late = (now + delay + 86_400 - of_day) % 86_400;
             assert!(late <= WAIT.as_secs(), "{reset} is {late}s off");
         }
         let failure = &settled["failure"];
