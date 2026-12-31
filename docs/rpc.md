@@ -206,7 +206,16 @@ By default an argument object that fails `inputSchema` validation goes back to t
 | `kind` | One of the values below. Treat an unknown value as `other` |
 | `httpStatus` | Status of the provider's error response. Absent without such a response, and for an error inside a stream |
 | `providerCode` | A provider code of up to 64 ASCII letters, digits, dots, dashes or underscores. Absent for a missing or unsafe value, including one that shares six or more characters in a row with the credential |
+| `limit` | The plan limit that is used up, with the fields below. Present only if the provider names it in fields, which today is OpenCode Go on a direct connection (`provider: "opencode-go"`) |
 | `retryable` | True if the same request can succeed later. The runtime repeats such a request itself, until `maxRetries` is used up. After a timeout, or a stream that broke off after the provider had begun its work, it repeats once. It does not repeat a request once the host has received part of an answer or a search event, or when `maxSearches` or `tokenLimit` forbids another request |
+
+| `limit` field | Meaning |
+| --- | --- |
+| `scope` | `account`: every model of this key draws from the limit |
+| `window` | `five_hour`, `weekly` or `monthly` |
+| `resetAt` | RFC 3339 UTC time of the reset. Absent without `Retry-After` or `retry-after-ms`. It is this computer's clock plus that delay, so two failures in one window can differ by some seconds. Do not compare it for equality |
+
+A limit that the provider describes only in prose has no `limit`. A gateway can use another account for each request, so its failures have none either.
 
 | `kind` | Cause |
 | --- | --- |

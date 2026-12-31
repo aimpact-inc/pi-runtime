@@ -13,6 +13,8 @@ pub mod openai_completions;
 pub mod openai_responses;
 mod request;
 
+pub(crate) use request::rfc3339_after;
+
 pub(crate) const TOOL_ARGUMENTS_TOO_LARGE: &str = "provider tool arguments exceed 4 MiB";
 pub(crate) const SEMANTIC_IDLE: &str = "provider stream timed out waiting for model progress";
 const MAX_TOOL_ARGUMENT_BYTES: usize = 4 * 1024 * 1024;

@@ -3,7 +3,7 @@
 //! before provider normalization loses absent fields and opaque signatures.
 use crate::ai::{
     provider::{ProviderExchange, RateLimits},
-    providers::openai_responses::response_error_payload,
+    providers::{openai_responses::response_error_payload, rfc3339_after},
     AiError, Api,
 };
 use crate::{
@@ -57,6 +57,40 @@ pub(crate) struct Failure {
     pub actual_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Limit>,
+}
+
+/// The plan limit that refused a request. Only a provider that names it in
+/// fields has one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Limit {
+    scope: &'static str,
+    window: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_at: Option<String>,
+}
+
+const GO_USAGE_LIMIT: &str = "GoUsageLimitError";
+
+/// All models of an OpenCode Go key draw from one allowance, so the scope is
+/// the account.
+fn go_limit(v: &Value, retry_after: Option<Duration>) -> Option<Limit> {
+    if v.pointer("/error/type")? != GO_USAGE_LIMIT {
+        return None;
+    }
+    let window = match v.pointer("/metadata/limitName")?.as_str()? {
+        "5 hour" => "five_hour",
+        "weekly" => "weekly",
+        "monthly" => "monthly",
+        _ => return None,
+    };
+    Some(Limit {
+        scope: "account",
+        window,
+        reset_at: retry_after.and_then(rfc3339_after),
+    })
 }
 
 impl From<Fault> for Failure {
@@ -69,6 +103,7 @@ impl From<Fault> for Failure {
             expected_sha256: None,
             actual_sha256: None,
             actual_bytes: None,
+            limit: None,
         }
     }
 }
@@ -115,7 +150,8 @@ impl Fault {
                 | "organization_usage_limit_exceeded"
                 | "enforced_spend_limit_reached"
                 | "contract_spend_limit_reached"
-                | "billing_error" => return Self::Quota,
+                | "billing_error"
+                | GO_USAGE_LIMIT => return Self::Quota,
                 "invalid_api_key"
                 | "authentication_error"
                 | "permission_error"
@@ -174,6 +210,7 @@ struct Observed {
     status: Option<u16>,
     retry_after: Option<Duration>,
     code: Option<String>,
+    limit: Option<Limit>,
     reason: Option<String>,
     digest_mismatch: Option<(String, String, usize)>,
     content: bool,
@@ -575,6 +612,7 @@ impl Exchange {
                 expected_sha256,
                 actual_sha256,
                 actual_bytes,
+                limit: state.limit,
                 ..state.fault.unwrap_or(Fault::Terminal).into()
             },
             retry_after: state.retry_after,
@@ -808,6 +846,10 @@ impl ProviderExchange for Exchange {
                 let raw = serde_json::from_str::<Value>(message).unwrap_or_default();
                 state.code = self.public_code(&raw);
                 let fault = self.classify(Some(*status), &raw);
+                // Behind a gateway the account can change with each request.
+                if self.turn.shared.target.config.provider == "opencode-go" {
+                    state.limit = go_limit(&raw, state.retry_after);
+                }
                 state.reason = Some(match &state.code {
                     _ if fault == Fault::Quota && self.is_zai() => {
                         format!("Z.ai quota unavailable (HTTP {status})")

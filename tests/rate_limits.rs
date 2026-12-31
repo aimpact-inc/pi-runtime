@@ -500,3 +500,94 @@ async fn anthropic_messages_emits_normalized_rate_limits_and_omits_when_absent()
     }
     p.stop().await;
 }
+
+/// OpenCode Go names the used-up limit in `metadata` and its reset in `Retry-After`.
+#[tokio::test]
+async fn a_used_up_go_limit_reports_its_window_and_reset() {
+    let go = |name: &str| {
+        json!({"type":"error","error":{"type":"GoUsageLimitError","message":"weekly limit"},
+            "metadata":{"workspace":"wrk_private","limitName":name}})
+    };
+    let account = |window: &str| json!({"scope":"account","window":window});
+    for (i, (api, provider, body, retry_after, limit)) in [
+        (
+            "openai-completions",
+            "opencode-go",
+            go("5 hour"),
+            Some("9000"),
+            account("five_hour"),
+        ),
+        (
+            "openai-responses",
+            "opencode-go",
+            go("weekly"),
+            Some("5400"),
+            account("weekly"),
+        ),
+        (
+            "anthropic-messages",
+            "opencode-go",
+            go("monthly"),
+            None,
+            account("monthly"),
+        ),
+        // A name that nobody has defined, and an account that nobody knows.
+        (
+            "openai-completions",
+            "opencode-go",
+            go("daily"),
+            Some("9000"),
+            Value::Null,
+        ),
+        (
+            "openai-completions",
+            "magpie",
+            go("5 hour"),
+            Some("9000"),
+            Value::Null,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = Fixture::new(api, provider, &format!("go-{i}")).await;
+        let mut p = Peer::spawn(&f).await;
+        p.ok(json!({"type": "prompt", "message": "hi"})).await;
+        let sock = f.accept().await;
+        let headers: Vec<_> = retry_after
+            .map(|s| ("retry-after", s))
+            .into_iter()
+            .collect();
+        respond(sock, 429, "application/json", &headers, &body.to_string()).await;
+        let mut settled = p.wait("agent_settled").await;
+
+        let reset = settled["failure"]["limit"]
+            .as_object_mut()
+            .and_then(|limit| limit.remove("resetAt"));
+        assert_eq!(
+            reset.is_some(),
+            !limit.is_null() && retry_after.is_some(),
+            "{settled}"
+        );
+        if let Some(reset) = reset {
+            let delay: u64 = retry_after.unwrap().parse().unwrap();
+            let reset = reset.as_str().unwrap();
+            assert_eq!((reset.len(), &reset[10..11]), (20, "T"), "{reset}");
+            let part = |at: usize| reset[at..at + 2].parse::<u64>().unwrap();
+            let of_day = part(11) * 3600 + part(14) * 60 + part(17);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let late = (now + delay + 86_400 - of_day) % 86_400;
+            assert!(late <= WAIT.as_secs(), "{reset} is {late}s off");
+        }
+        let failure = &settled["failure"];
+        assert_eq!(failure["kind"], "quota", "{settled}");
+        assert_eq!(failure["providerCode"], "GoUsageLimitError", "{settled}");
+        assert_eq!(failure["retryable"], false, "{settled}");
+        assert_eq!(failure["limit"], limit, "{settled}");
+        assert!(!settled.to_string().contains("wrk_private"), "{settled}");
+        p.stop().await;
+    }
+}
