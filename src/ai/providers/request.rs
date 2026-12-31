@@ -242,6 +242,12 @@ fn unix_secs_to_rfc3339(secs: u64) -> Option<String> {
     ))
 }
 
+/// The instant `delay` from now, in whole seconds.
+pub(crate) fn rfc3339_after(delay: Duration) -> Option<String> {
+    let at = SystemTime::now().checked_add(delay)?;
+    unix_secs_to_rfc3339(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
 fn parse_rfc3339(raw: &str) -> Option<String> {
     let s = raw.trim();
     if !s.is_ascii() {
